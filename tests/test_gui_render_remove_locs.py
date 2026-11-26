@@ -11,10 +11,13 @@ when it is on, ticking
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import numpy as np
 import pandas as pd
 import pytest
-from PyQt6 import QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 
 from picasso import io
 from picasso.gui import render as gui_render
@@ -28,13 +31,9 @@ def _set_confirm(value) -> None:
     io.save_user_settings(settings)
 
 
-@pytest.fixture
-def window(qt_offscreen, tmp_path, monkeypatch):
-    """A Render window with one channel; ``remove_locs`` only records
-    that it was called."""
-    window = gui_render.Window(plugins_loaded=True)
-    rng = np.random.default_rng(0)
-    locs = pd.DataFrame(
+def _locs(seed: int = 0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
         {
             "frame": np.arange(100, dtype=np.uint32),
             "x": rng.uniform(0, 32 * 130.0, 100).astype(np.float32),
@@ -46,8 +45,19 @@ def window(qt_offscreen, tmp_path, monkeypatch):
             "lpy": np.full(100, 13.0, dtype=np.float32),
         }
     )
+
+
+def _add(window, path, locs: pd.DataFrame) -> None:
     info = [{"Frames": 100, "Width": 32, "Height": 32, "Pixelsize": 130.0}]
-    window.view.add(str(tmp_path / "a.hdf5"), locs, info, render_=False)
+    window.view.add(str(path), locs, info, render_=False)
+
+
+@pytest.fixture
+def window(qt_offscreen, tmp_path, monkeypatch):
+    """A Render window with one channel; ``remove_locs`` only records
+    that it was called."""
+    window = gui_render.Window(plugins_loaded=True)
+    _add(window, tmp_path / "a.hdf5", _locs())
     window.removed = 0
 
     def remove_locs():
@@ -148,3 +158,69 @@ def test_no_question_without_localizations(qt_offscreen, monkeypatch):
     window.ask_remove_locs()
     assert shown == []
     assert calls == [1]
+
+
+# --- memory of the removed localizations ---
+
+
+def _delete_scheduled() -> None:
+    """Delete the widgets scheduled with ``deleteLater`` and run the
+    event loop once, as the application would: only then does PyQt
+    release the Python functions connected to the deleted widgets'
+    signals. Then collect what only they kept."""
+    deferred = QtCore.QEvent.Type.DeferredDelete.value
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    QtWidgets.QApplication.processEvents()
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    gc.collect()
+
+
+def test_remove_locs_frees_the_removed_localizations(qt_offscreen, tmp_path):
+    # the replaced dialogs used to stay as hidden children of the
+    # window, keeping the old view and its localizations in memory
+    # until the window closed (tens of GB after many removals)
+    window = gui_render.Window(plugins_loaded=True)
+    locs = _locs()
+    _add(window, tmp_path / "a.hdf5", locs)
+    removed_locs = weakref.ref(locs)
+    removed_view = weakref.ref(window.view)
+    removed_dialog = weakref.ref(window.display_settings_dlg)
+    del locs
+    window.remove_locs()
+    _delete_scheduled()
+    assert removed_dialog() is None
+    assert removed_view() is None
+    assert removed_locs() is None
+    window.view.stop_render_worker()
+
+
+def test_remove_locs_does_not_accumulate_widgets(qt_offscreen, tmp_path):
+    window = gui_render.Window(plugins_loaded=True)
+    counts = []
+    for i in range(3):
+        _add(window, tmp_path / f"a{i}.hdf5", _locs(seed=i))
+        window.remove_locs()
+        _delete_scheduled()
+        counts.append(len(window.findChildren(QtWidgets.QWidget)))
+    assert counts[0] == counts[1] == counts[2]
+    window.view.stop_render_worker()
+
+
+def test_render_finished_after_remove_locs_is_ignored(qt_offscreen, tmp_path):
+    # a render the worker completed before remove_locs stopped it is
+    # still queued for the old view; applying it read the rebuilt,
+    # empty Files dialog (IndexError in draw_legend)
+    window = gui_render.Window(plugins_loaded=True)
+    _add(window, tmp_path / "a.hdf5", _locs())
+    old_view = window.view
+    window.remove_locs()
+    image = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_ARGB32)
+    old_view._on_render_finished(
+        old_view._render_request_id,
+        old_view.viewport,
+        image,
+        100,
+        (0.0, 1.0),
+        np.zeros((1, 8, 8), dtype=np.float32),
+    )
+    window.view.stop_render_worker()

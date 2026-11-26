@@ -1157,6 +1157,46 @@ def test_resi_canceled_saves_nothing(
     dialog.close()
 
 
+def _resi_dialogs_alive() -> list:
+    """Delete the widgets scheduled for deletion, run the event loop
+    once (PyQt then lets go of the deleted widgets' connections) and
+    return the RESI dialogs still in memory."""
+    import gc
+
+    deferred = QtCore.QEvent.Type.DeferredDelete.value
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    QtWidgets.QApplication.processEvents()
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    gc.collect()
+    return [o for o in gc.get_objects() if type(o) is gui_render.RESIDialog]
+
+
+@pytest.mark.parametrize("how", ["close", "escape"])
+def test_closed_resi_dialogs_are_deleted(how, window2):
+    # each opening built a new dialog that closing only hid, so they
+    # piled up until the window closed
+    for _ in range(3):
+        dialog = _resi_dialog(window2)
+        if how == "close":
+            dialog.close()
+        else:
+            dialog.reject()  # Escape
+    del dialog
+    assert _resi_dialogs_alive() == []
+    assert not any(
+        isinstance(d, gui_render.RESIDialog) for d in window2.dialogs
+    )
+
+
+def test_open_resi_dialog_is_deleted_with_remove_locs(window2):
+    _resi_dialog(window2)
+    window2.remove_locs()
+    assert _resi_dialogs_alive() == []
+    assert not any(
+        isinstance(d, gui_render.RESIDialog) for d in window2.dialogs
+    )
+
+
 # ---------------------------------------------------------------------------
 # Exports
 # ---------------------------------------------------------------------------

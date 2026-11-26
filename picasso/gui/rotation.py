@@ -2086,6 +2086,11 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         later contrast redraws, and its compensated limits are not the
         user's.
         """
+        if self._render_thread is None:
+            # the worker was stopped (the window closed or replaced by
+            # "Remove all localizations"), but a render it finished
+            # before was still queued for this view
+            return
         if (
             request_id == self._render_request_id
             and not self._current_request_interactive

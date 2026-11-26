@@ -547,6 +547,9 @@ class LinkGroup(QtCore.QObject):
         if getattr(window, "_link_attached_view", None) is view:
             return
         window._link_attached_view = view
+        # the channels of a replaced view are not to be compared with
+        # (nor kept in memory for) the new view's
+        self._seen_locs.pop(window, None)
         view.viewport_changed.connect(
             partial(self._on_viewport_changed, window)
         )

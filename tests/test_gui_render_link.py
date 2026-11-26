@@ -302,8 +302,12 @@ def test_first_load_adopts_the_group(linked, tmp_path):
 
 def test_remove_locs_reattaches_the_rebuilt_view(linked, tmp_path):
     group, primary, secondary = linked
+    removed = list(secondary.view.locs)
     secondary.remove_locs()
     assert secondary.link_group is group
+    # the group no longer holds the removed channels
+    seen = group._seen_locs.get(secondary) or []
+    assert not any(locs is old for locs in seen for old in removed)
     _load(secondary, tmp_path, "b2", (128, 128), seed=3)
     primary.view.pan_relative(0.25, 0.0)
     assert _center_scale(secondary.view)[0] == pytest.approx(

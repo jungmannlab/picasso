@@ -16122,6 +16122,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         slightly outdated. Stale results never touch the raw-image
         cache or the contrast spinboxes.
         """
+        if self._render_thread is None:
+            # the worker was stopped (a closed window, or a view
+            # replaced by "Remove all localizations"), but a render it
+            # finished before was still queued for this view
+            return
         if request_id != self._render_request_id:
             # superseded: still fresher than what is on screen — adopt
             # as the blit source, repositioned for the current viewport
@@ -23806,9 +23811,17 @@ class Window(QtWidgets.QMainWindow):
         self.view.stop_render_worker()
         self.window_rot.view_rot.stop_render_worker()
         render.backend.release_uploads()  # GPU memory of the datasets
-        for dialog in self.dialogs:
+        self.view.history.clear()  # its steps hold localizations
+        old_dialogs = list(self.dialogs)
+        for dialog in old_dialogs:
             dialog.close()
         self.initUI(plugins_loaded=True)
+        # the replaced dialogs are children of this window, which
+        # close() only hides: unless deleted, they keep the old view,
+        # and with it every localization loaded so far, alive until the
+        # window closes
+        for dialog in old_dialogs:
+            dialog.deleteLater()
 
     def release_idle_memory(self) -> bool:
         """Drop the memory that is rebuilt on demand, while the GUI is
@@ -24064,9 +24077,19 @@ class Window(QtWidgets.QMainWindow):
         self.info_dialog.update_fit_precision()
 
     def open_resi_dialog(self) -> None:
-        """Open the RESI dialog."""
+        """Open the RESI dialog for the loaded channels. It is deleted
+        once closed (its rows are the channels loaded when it opened),
+        so that each opening does not leave one behind."""
         resi_dialog = RESIDialog(self)
+        resi_dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         self.dialogs.append(resi_dialog)
+
+        def forget() -> None:
+            # absent if "Remove all localizations" rebuilt the list
+            if resi_dialog in self.dialogs:
+                self.dialogs.remove(resi_dialog)
+
+        resi_dialog.destroyed.connect(forget)
         resi_dialog.show()
 
 
