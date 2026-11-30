@@ -316,6 +316,30 @@ def test_test_clusterer_clusters_the_pick(name, test_dialog):
     assert x_min < x < x_max and y_min < y < y_max
 
 
+@pytest.mark.parametrize("shape", ["Square", "Circle"])
+def test_test_clusterer_frames_the_whole_pick(shape, test_dialog):
+    """The view is square and shows the whole pick, uncropped, even
+    when the picked localizations span a non-square region."""
+    view = test_dialog.window.view
+    x, y = _pair_center()
+    view._pick_shape = shape
+    if shape == "Square":
+        test_dialog.window.tools_settings_dialog.pick_side_length.setValue(
+            600.0
+        )
+    view._picks = [(x, y)]
+    _set_test_params(test_dialog, "DBSCAN")
+    test_dialog.test_clusterer()
+    tview = test_dialog.view
+    (y_min, x_min), (y_max, x_max) = tview.viewport
+    assert x_max - x_min == pytest.approx(y_max - y_min)
+    assert x_min < x - 300 and x + 300 < x_max
+    assert y_min < y - 300 and y + 300 < y_max
+    pixmap = tview.pixmap()
+    assert pixmap.width() <= tview._size and pixmap.height() <= tview._size
+    assert max(pixmap.width(), pixmap.height()) == tview._size
+
+
 def test_test_clusterer_needs_one_pick(test_dialog, answers):
     answers.record_messages()
     test_dialog.window.view._picks = []

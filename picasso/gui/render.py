@@ -5115,6 +5115,8 @@ class TestClustererDialog(lib.Dialog):
     pick : list
         Coordinates of the last pick (region of interest) that was
         displayed.
+    pick_shape : str
+        Shape of the pick.
     pick_size : float
         Width (if rectangular) or diameter (if circular) of the pick.
     test_dbscan_params : QWidget
@@ -5138,6 +5140,7 @@ class TestClustererDialog(lib.Dialog):
         self.setWindowIcon(icon)
         self.pick = None
         self.pick_size = None
+        self.pick_shape = None
         self.window = window
         self.view = TestClustererView(self)
         self.view.setToolTip(
@@ -5488,9 +5491,15 @@ class TestClustererDialog(lib.Dialog):
         rendering."""
         pick = self.window.view._picks[0]
         pick_size = self.window.view._pick_sizes[0]
-        if pick != self.pick or pick_size != self.pick_size:
+        pick_shape = self.window.view._pick_shapes[0]
+        if (
+            pick != self.pick
+            or pick_size != self.pick_size
+            or pick_shape != self.pick_shape
+        ):
             self.pick = pick
             self.pick_size = pick_size
+            self.pick_shape = pick_shape
             return True
         else:
             return False
@@ -5963,6 +5972,7 @@ class TestClustererView(QtWidgets.QLabel):
         self._size = 500
         self.setMinimumSize(self._size, self._size)
         self.setMaximumSize(self._size, self._size)
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
     def to_down(self) -> None:
         """Shift viewport downwards."""
@@ -6098,10 +6108,12 @@ class TestClustererView(QtWidgets.QLabel):
             contrast=contrast,
             raw_image_cache=self._raw_image,
         )[0]
+        # fit (not expand) so that no part of the viewport is cropped,
+        # e.g., when the image is a pixel off square after rounding
         qimage = qimage.scaled(
             self._size,
             self._size,
-            QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
         )
         self.setPixmap(QtGui.QPixmap.fromImage(qimage))
 
@@ -6152,18 +6164,26 @@ class TestClustererView(QtWidgets.QLabel):
         return (self._size / min(height, width)) / 1.05
 
     def get_full_fov(self) -> list[tuple[float, float]] | None:
-        """Get viewport that contains all localizations as defined
-        by the pick, with a margin of 5% of their extent."""
-        if not len(self.locs):
+        """Get a square viewport framing the whole pick, with a margin
+        of 5% of its extent.
+
+        The viewport is square because the widget is: a non-square
+        viewport would be cropped when the image is scaled to fill it.
+        """
+        if not len(self.view._picks):
             return
-        # all picked locs
-        locs = self.view.picked_locs(self.dialog.channel)[0]
-        x_min, x_max = locs["x"].min(), locs["x"].max()
-        y_min, y_max = locs["y"].min(), locs["y"].max()
-        margin = TEST_CLUSTERER_MARGIN * max(x_max - x_min, y_max - y_min)
+        x_min, x_max, y_min, y_max = lib.pick_bounds(
+            self.view._picks[0],
+            self.view._pick_shapes[0],
+            self.view._pick_sizes[0],
+        )
+        half = (0.5 + TEST_CLUSTERER_MARGIN) * max(
+            x_max - x_min, y_max - y_min
+        )
+        x_c, y_c = (x_min + x_max) / 2, (y_min + y_max) / 2
         return (
-            [y_min - margin, x_min - margin],
-            [y_max + margin, x_max + margin],
+            [y_c - half, x_c - half],
+            [y_c + half, x_c + half],
         )
 
 
