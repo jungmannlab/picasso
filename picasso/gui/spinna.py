@@ -2335,6 +2335,7 @@ class CompareModelsDialog(lib.Dialog):
             model_button = QtWidgets.QPushButton(
                 os.path.splitext(os.path.basename(path))[0]
             )
+            model_button.setToolTip(f"{path}\nClick to remove this model.")
             model_button.released.connect(partial(self.on_model_clicked, path))
             self.models_box.add_widget(
                 model_button, self.models_box.content_layout.rowCount(), 0
@@ -3165,15 +3166,21 @@ class NNDPlotSettingsDialog(lib.Dialog):
 
 
 def _mark_loaded(
-    buttons: list[QtWidgets.QPushButton], name: str, target: str
+    buttons: list[QtWidgets.QPushButton], name: str, target: str, path: str
 ) -> None:
     """Show on the button called ``name`` among ``buttons`` that the data
-    of ``target`` (molecules or a mask) are loaded."""
+    of ``target`` (molecules or a mask) are loaded from ``path``."""
     for button in buttons:
         if button.objectName() == name:
             theme.set_button_state(button, "ok")
             button.setText(f"{target} loaded")
+            _show_loaded_path(button, path)
             break
+
+
+def _show_loaded_path(button: QtWidgets.QPushButton, path: str) -> None:
+    """Show the loaded file ``path`` in the tooltip of ``button``."""
+    button.setToolTip(f"Loaded: {path}\nClick to load another file.")
 
 
 class SimulationsTab(lib.Dialog):
@@ -3233,6 +3240,9 @@ class SimulationsTab(lib.Dialog):
         Buttons for loading experimental data for each target.
     load_mask_buttons : list of QtWidgets.QPushButton
         Buttons for loading masks for each target.
+    load_search_space_button : QtWidgets.QPushButton
+        Button for loading the search space; its tooltip shows the
+        loaded file.
     load_structures_button : QtWidgets.QPushButton
         Button for loading structures.
     mask_button : QtWidgets.QPushButton
@@ -3559,16 +3569,14 @@ class SimulationsTab(lib.Dialog):
         )
         fitting_layout.addWidget(generate_search_space_button, 0, 0)
 
-        load_search_space_button = QtWidgets.QPushButton(
+        self.load_search_space_button = QtWidgets.QPushButton(
             "Load parameter\nsearch space"
         )
-        load_search_space_button.setIcon(theme.icon("open"))
-        load_search_space_button.setToolTip(
-            "Load a previously generated search space from a .csv file."
-        )
-        load_search_space_button.setFixedHeight(60)
-        load_search_space_button.released.connect(self.load_search_space)
-        fitting_layout.addWidget(load_search_space_button, 0, 1)
+        self.load_search_space_button.setIcon(theme.icon("open"))
+        self._show_search_space_path(None)
+        self.load_search_space_button.setFixedHeight(60)
+        self.load_search_space_button.released.connect(self.load_search_space)
+        fitting_layout.addWidget(self.load_search_space_button, 0, 1)
 
         compare_models_button = QtWidgets.QPushButton("Compare models")
         compare_models_button.setIcon(theme.icon("compare"))
@@ -3711,6 +3719,8 @@ class SimulationsTab(lib.Dialog):
             self.load_single_sim_n_str_widgets()
             self.settings_dialog.update_neighbors_widgets()
             theme.set_button_state(self.load_structures_button, "ok")
+            _show_loaded_path(self.load_structures_button, path)
+            self._show_search_space_path(None)
             self.fit_results_display.setText("  ")
             self.fit_le_button.setVisible(len(self.targets) == 2)
 
@@ -3778,7 +3788,7 @@ class SimulationsTab(lib.Dialog):
             # the histograms of the previous data are outdated
             self.nnd_hist_data_sim = []
             self.nnd_hist_data_exp = []
-            _mark_loaded(self.load_exp_data_buttons, name, target)
+            _mark_loaded(self.load_exp_data_buttons, name, target, path)
 
             # check if all channels have been loaded, if yes, plot NNDs
             # for experimental data only
@@ -3826,7 +3836,7 @@ class SimulationsTab(lib.Dialog):
             self.masks[target] = mask
             self.mask_infos[target] = info
             self.mask_paths[target] = path
-            _mark_loaded(self.load_mask_buttons, name, target)
+            _mark_loaded(self.load_mask_buttons, name, target, path)
 
             # reset search space
             self.granularity = None
@@ -4076,6 +4086,7 @@ class SimulationsTab(lib.Dialog):
             self.window.pwd = os.path.dirname(save)
         self.n_sim_fit = n_sim_fit
         self.granularity = granularity
+        self._show_search_space_path(None)
         self.n_sim_plot_spin.setValue(n_sim_fit)  # save in  NND plot settings
 
         # extract total number of molecules to simulate per target
@@ -4180,6 +4191,17 @@ class SimulationsTab(lib.Dialog):
             return f"{m}m {s:02d}s"
         return f"{s}s"
 
+    def _show_search_space_path(self, path: str | None) -> None:
+        """Show the file the search space was loaded from (``path``) in
+        the tooltip of the load button, or the default tooltip if the
+        search space was not loaded from a file (``None``)."""
+        if path is None:
+            self.load_search_space_button.setToolTip(
+                "Load a previously generated search space from a .csv file."
+            )
+        else:
+            _show_loaded_path(self.load_search_space_button, path)
+
     @check_structures_loaded
     def load_search_space(self) -> None:
         """Load combinations of numbers of structures for fitting."""
@@ -4220,6 +4242,7 @@ class SimulationsTab(lib.Dialog):
                 }
                 self.n_sim_fit = n_sim_fit
                 self.granularity = "loaded from file"
+                self._show_search_space_path(path)
                 # update the generate n structures button
                 n = len(self.N_structures_fit[self.structures[0].title])
                 estimated_time = self.estimate_fit_time(n)

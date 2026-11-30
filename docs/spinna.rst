@@ -126,7 +126,10 @@ Load data and parameters
    Upon loading, new widgets will appear in the GUI.
 2. For each detected molecular target species, load the experimental data,
    which must be saved in .hdf5 format that is compatible with localization
-   files in other Picasso modules, see :ref:`files-hdf5`.
+   files in other Picasso modules, see :ref:`files-hdf5`. Hovering over a
+   load button shows the path of the file it loaded; this applies to the
+   structures, experimental data, masks and search space, as well as to the
+   models in the *Compare models* dialog.
 3. Furthermore, input label uncertainty, labeling efficiency and observed
    density in the *Load data* box. Alternatively, load the mask to simulate a
    heterogeneous distribution by clicking on *Masks* in the bottom left corner
