@@ -892,6 +892,39 @@ converted.
 
    picasso minflux2hdf filepath [--average-traces] [--origin {data,stage}]
 
+.. _cmd-vutara2hdf:
+
+vutara2hdf
+----------
+Convert localization (particles) ``.csv`` files exported by Bruker's Vutara SRX
+software to ``.hdf5``. Experimental, see the note in :ref:`render-open`.
+``-p/--pixelsize`` is the camera pixel size in nm; it is
+required. A file with several probes is saved as one file per probe,
+``<file>_probe<k>_locs.hdf5``. A file without localization precisions
+(``precisionx``, ``precisiony``) needs ``--precision``, one value in nm for all
+localizations; without it, the file is skipped. See
+:func:`picasso.io.import_vutara` for how the columns are converted.
+
+.. code-block:: bash
+
+   picasso vutara2hdf filepath -p pixelsize [--precision nm]
+
+.. _cmd-abbelight2hdf:
+
+abbelight2hdf
+-------------
+Convert localization ``.csv`` files exported by Abbelight's NEO Analysis
+software to ``.hdf5`` (``<file>_locs.hdf5``). Experimental, see the note in
+:ref:`render-open`. ``-p/--pixelsize`` is the camera
+pixel size in nm; it is required. A file without localization precisions
+(``uncertainty_xy [nm]``) needs ``--precision``, one value in nm for all
+localizations; without it, the file is skipped. See
+:func:`picasso.io.import_abbelight` for how the columns are converted.
+
+.. code-block:: bash
+
+   picasso abbelight2hdf filepath -p pixelsize [--precision nm]
+
 .. _cmd-text2hdf:
 
 text2hdf

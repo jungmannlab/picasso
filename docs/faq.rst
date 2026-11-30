@@ -214,7 +214,9 @@ How do I open localizations from other software?
 Render's ``File > Open`` imports ThunderSTORM ``.csv``, SMAP ``_sml.mat``,
 PyME ``.h5r`` and ``.hdf`` and pyMINFLUX (MINFLUX) ``.pmx`` and ``.csv`` files,
 see :ref:`render-open`; on the command line, ``picasso csv2hdf``,
-``smap2hdf``, ``pyme2hdf`` and ``minflux2hdf`` convert them. Text tables of
+``smap2hdf``, ``pyme2hdf`` and ``minflux2hdf`` convert them.
+Bruker Vutara (SRX) and Abbelight NEO ``.csv`` files open in Render, too, and
+``picasso vutara2hdf`` and ``abbelight2hdf`` convert them (experimental). Text tables of
 any other software (``.csv``, ``.tsv``, ``.txt``, ...) open with a dialog
 that maps their columns onto Picasso's (:ref:`text tables <render-open-text>`), or convert
 with ``picasso text2hdf`` (:ref:`cmd-text2hdf`). To write files

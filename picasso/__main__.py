@@ -478,6 +478,83 @@ def _minflux2hdf(
     print("Complete.")
 
 
+def _vutara2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
+    """Convert Bruker Vutara SRX localization .csv files to HDF5 format.
+    A file with several probes is saved as one file per probe,
+    ``<base>_probe<k>_locs.hdf5``, see ``picasso.io.import_vutara``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the Vutara .csv files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
+    """
+    from glob import glob
+    import os.path
+
+    from .io import (
+        import_vutara,
+        save_locs,
+        split_vutara_channels,
+        FileFormatError,
+    )
+
+    paths = sorted(glob(path))
+    for path in paths:
+        try:
+            locs, info = import_vutara(path, pixelsize, precision=precision)
+        except FileFormatError as error:
+            print(f"Skipped: {error}")
+            continue
+        for channel_path, locs, info in split_vutara_channels(
+            path, locs, info
+        ):
+            base, ext = os.path.splitext(channel_path)
+            save_locs(base + "_locs.hdf5", locs, info)
+            print(f"Converted {path} -> {base}_locs.hdf5")
+    print("Complete.")
+
+
+def _abbelight2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
+    """Convert Abbelight NEO localization .csv files to HDF5 format
+    (``<base>_locs.hdf5``), see ``picasso.io.import_abbelight``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the NEO .csv files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
+    """
+    from glob import glob
+    import os.path
+
+    from .io import import_abbelight, save_locs, FileFormatError
+
+    paths = sorted(glob(path))
+    for path in paths:
+        try:
+            locs, info = import_abbelight(path, pixelsize, precision=precision)
+        except FileFormatError as error:
+            print(f"Skipped: {error}")
+            continue
+        base, ext = os.path.splitext(path)
+        save_locs(base + "_locs.hdf5", locs, info)
+        print(f"Converted {path} -> {base}_locs.hdf5")
+    print("Complete.")
+
+
 def _hdf2pyme(path: str) -> None:
     """Convert HDF5 localization files to PyME (python-microscopy)
     .hdf format, one file per input file."""
@@ -7303,6 +7380,40 @@ def _build_parser() -> tuple[
         ),
     )
 
+    for name, software in (
+        ("vutara2hdf", "Bruker Vutara SRX"),
+        ("abbelight2hdf", "Abbelight NEO"),
+    ):
+        vendor_parser = subparsers.add_parser(
+            name,
+            help=(
+                f"convert {software} localization .csv to hdf5 format"
+                " (experimental)"
+            ),
+        )
+        vendor_parser.add_argument(
+            "files",
+            help=(
+                f"one or multiple {software} .csv files specified by a unix"
+                " style pattern"
+            ),
+        )
+        vendor_parser.add_argument(
+            "-p",
+            "--pixelsize",
+            help="camera pixel size in nm",
+            type=float,
+            required=True,
+        )
+        vendor_parser.add_argument(
+            "--precision",
+            type=float,
+            help=(
+                "localization precision in nm of every localization, for"
+                " files that store none (such files are skipped without it)"
+            ),
+        )
+
     hdf2pyme_parser = subparsers.add_parser(
         "hdf2pyme", help="convert hdf5 to PyME .hdf format"
     )
@@ -7887,6 +7998,10 @@ def main():  # noqa: C901
             _hdf2smap(args.files)
         elif args.command == "pyme2hdf":
             _pyme2hdf(args.files, args.pixelsize, args.precision)
+        elif args.command == "vutara2hdf":
+            _vutara2hdf(args.files, args.pixelsize, args.precision)
+        elif args.command == "abbelight2hdf":
+            _abbelight2hdf(args.files, args.pixelsize, args.precision)
         elif args.command == "hdf2pyme":
             _hdf2pyme(args.files)
         elif args.command == "minflux2hdf":

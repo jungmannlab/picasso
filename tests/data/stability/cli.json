@@ -1,4 +1,9 @@
 {
+ "abbelight2hdf": [
+  "--pixelsize",
+  "--precision",
+  "-p"
+ ],
  "aim": [
   "--intersect-distance",
   "--roi-radius",
@@ -471,5 +476,10 @@
   "-f",
   "-s"
  ],
- "undrift-fiducials": []
+ "undrift-fiducials": [],
+ "vutara2hdf": [
+  "--pixelsize",
+  "--precision",
+  "-p"
+ ]
 }

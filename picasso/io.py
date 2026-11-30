@@ -108,6 +108,9 @@ __all__ = [
     "import_text",
     "read_text_table",
     "guess_text_columns",
+    "import_vutara",
+    "split_vutara_channels",
+    "import_abbelight",
     "import_smap",
     "export_smap",
     "import_pyme",
@@ -8777,7 +8780,9 @@ def import_text(
     are not mapped are kept as extra columns, with their names sanitized
     to valid identifiers (e.g., ``"uncertainty_z [nm]"`` ->
     ``uncertainty_z_nm``); columns with missing values are left out, so
-    that no localization is lost for an unused column. Rows with missing
+    that no localization is lost for an unused column, as are columns
+    named like a Picasso column (e.g., an unmapped ``z``), which would
+    be taken for it. Rows with missing
     values in a mapped column are dropped (see above).
     Localizations at negative coordinates are kept, the field of view is
     extended instead (see ``lib.fit_canvas``). The localizations are
@@ -8852,6 +8857,41 @@ def import_text(
         >= 0 or a precision that is not positive, a Picasso column has
         both a column and a value, or ``pixelsize`` is not positive.
     """
+    return _import_text(
+        path,
+        step="text2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        first_frame=first_frame,
+        delimiter=delimiter,
+        header=header,
+        skip_rows=skip_rows,
+        decimal=decimal,
+        comment=comment,
+        keep_other_columns=keep_other_columns,
+    )
+
+
+def _import_text(
+    path: str,
+    *,
+    step: str,
+    pixelsize: float,
+    columns: dict[str, str] | None = None,
+    values: dict[str, float] | None = None,
+    units: dict[str, str] | None = None,
+    first_frame: int = 0,
+    delimiter: str | None = None,
+    header: bool | None = None,
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    comment: str | None = "#",
+    keep_other_columns: bool = True,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """``import_text`` recording ``step`` as the metadata step (e.g.,
+    ``"vutara2hdf"`` for ``import_vutara``)."""
     _check_path_length(path)
     pixelsize = float(pixelsize)
     if not np.isfinite(pixelsize) or pixelsize <= 0:
@@ -9016,7 +9056,9 @@ def import_text(
                 skipped.append(name)
                 continue
             new_name = _sanitize_column_name(name)
-            if new_name in locs.columns:
+            # a column named like a Picasso column that was not mapped
+            # onto it (e.g., "z" of 2D data) would be taken for it
+            if new_name in locs.columns or new_name in TEXT_IMPORT_FIELDS:
                 skipped.append(name)
                 continue
             if column.dtype.kind == "f":
@@ -9025,7 +9067,7 @@ def import_text(
     locs.sort_values(by="frame", kind="stable", inplace=True)
     locs.reset_index(drop=True, inplace=True)
 
-    img_info = lib.step_info("text2hdf")
+    img_info = lib.step_info(step)
     img_info["File"] = path
     img_info["Frames"] = int(locs["frame"].max()) + 1
     img_info["Width"] = _canvas_pixels(locs["x"], pixelsize)
@@ -9082,6 +9124,419 @@ def is_thunderstorm_file(path: str) -> bool:
     except Exception:  # noqa: BLE001 - not a readable csv
         return False
     return set(_TS_COLUMNS) <= names or set(_TS_COLUMNS_3D) <= names
+
+
+def _csv_columns(path: str) -> list[str] | None:
+    """Column names in the first row of the comma-separated file
+    ``path`` (stripped of whitespace and quotes), None if it cannot be
+    read."""
+    try:
+        names = pd.read_csv(path, nrows=0, encoding="utf-8-sig").columns
+    except Exception:  # noqa: BLE001 - not a readable csv
+        return None
+    return [str(name).strip() for name in names]
+
+
+def _vendor_table_options() -> dict:
+    """Keywords of ``_import_text`` for the comma-separated tables with a
+    header row written by microscope software (Vutara SRX, Abbelight
+    NEO)."""
+    return {
+        "delimiter": ",",
+        "header": True,
+        "skip_rows": 0,
+        "decimal": ".",
+        "comment": None,
+        "keep_other_columns": True,
+    }
+
+
+def _vendor_precision(
+    columns: dict, names: list[str], lpx: str, lpy: str, precision, path
+) -> dict:
+    """Map ``lpx``/``lpy`` onto the precision columns ``lpx`` and
+    ``lpy`` of a vendor table (one for both if only one exists), or
+    return them as one value for all localizations (``precision``);
+    MissingPrecisionError without either."""
+    found = [name for name in (lpx, lpy) if name in names]
+    if found:
+        columns["lpx"] = lpx if lpx in names else found[0]
+        columns["lpy"] = lpy if lpy in names else found[0]
+        return {}
+    if precision is None:
+        raise MissingPrecisionError(
+            f"{path} stores no localization precision ({lpx}, {lpy}). "
+            "Give one value for all localizations (nm)."
+        )
+    return {"lpx": precision, "lpy": precision}
+
+
+# Bruker Vutara (SRX software) exports localizations ("particles") as a
+# comma-separated table with one header row. The columns differ between
+# SRX versions and export paths, so they are found by name. Lengths are
+# in nm (without units in the names). ``frame`` restarts at every z-step
+# and cycle; ``image-ID`` is the running camera frame (from 0). Several
+# probes (dyes) share one file, told apart by ``probe`` (``vis-probe`` in
+# newer exports), 0, 1, ... Background and amplitude are in camera
+# counts (ADU), not photons.
+
+#: Columns that identify a Vutara SRX particles ``.csv`` file.
+_VUTARA_COLUMNS = ("image-ID", "x", "y", "photon-count")
+
+#: Columns of a Vutara file that hold the probe (channel) index.
+_VUTARA_PROBE_COLUMNS = ("probe", "vis-probe")
+
+
+def _vutara_is_3d(path: str) -> bool:
+    """Whether the ``z`` column of the Vutara file ``path`` holds any
+    value but 0, i.e., the data is 3D (2D data gets neither ``z`` nor
+    ``lpz``, as SRX writes 0 for both)."""
+    z = pd.read_csv(path, usecols=["z"], encoding="utf-8-sig")["z"]
+    z = pd.to_numeric(z, errors="coerce").to_numpy(dtype=np.float64)
+    return bool(np.any(np.nan_to_num(z) != 0))
+
+
+def is_vutara_file(path: str) -> bool:
+    """Whether ``path`` is a localization (particles) ``.csv`` file
+    exported by Bruker's Vutara SRX software, recognized by its columns
+    ``image-ID``, ``x``, ``y`` and ``photon-count``.
+
+    Parameters
+    ----------
+    path : str
+        Path to a file.
+
+    Returns
+    -------
+    bool
+        True for a Vutara SRX ``.csv`` file.
+    """
+    if not path.lower().endswith(".csv"):
+        return False
+    names = _csv_columns(path)
+    return names is not None and set(_VUTARA_COLUMNS) <= set(names)
+
+
+def import_vutara(
+    path: str, pixelsize: float, *, precision: float | None = None
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Import localizations exported by Bruker's Vutara SRX software (a
+    particles ``.csv`` file). Experimental, see Warnings.
+
+    SRX writes one row per localization with lengths in nm. Its columns
+    differ between SRX versions and are found by name:
+
+    - ``frame``: ``image-ID``, the running camera frame (from 0). SRX's
+      own ``frame`` column restarts at every z-step and cycle; it is not
+      kept, as it would clash with Picasso's ``frame``.
+    - ``x``, ``y``, ``z``: ``x``, ``y``, ``z`` (nm). ``z`` includes the
+      position of the z-step; it is omitted (with ``lpz``) if all values
+      are 0, i.e., for 2D data.
+    - ``lpx``, ``lpy``, ``lpz``: ``precisionx``, ``precisiony``,
+      ``precisionz`` (nm). A file without them needs ``precision``.
+    - ``photons``: ``photon-count``.
+    - Not set: ``bg`` (SRX's ``background11``, ... are in camera counts,
+      not photons) and ``sx``, ``sy`` (SRX's ``psfx``, ``psfy``, ``psfz``
+      are shifts of the calibration PSF, not widths).
+
+    All other numeric columns are kept as extra columns with sanitized
+    names, e.g., ``probe`` (``vis-probe`` of newer exports is renamed
+    ``probe``), ``valid`` and ``fiducial`` (1 for fiducial markers),
+    ``cluster_ID`` (0: not in a cluster), ``particle_ID`` (track, -1: not
+    in one), ``z_step``, ``cycle``, ``photon_count11``, ``background11``
+    and so on. Localizations whose precision is not positive are dropped
+    (logged). Several probes in one file can be split with
+    ``split_vutara_channels``.
+
+    Parameters
+    ----------
+    path : str
+        The path to the Vutara ``.csv`` file.
+    pixelsize : float
+        Camera pixel size in nm, recorded in the metadata; the field of
+        view (``Width`` and ``Height``, camera pixels) is derived from
+        the coordinates with it.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision. Default is None.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The localizations (lengths in nm).
+    info : list of dicts
+        Minimal metadata, including the columns used (``"Columns"``).
+
+    Raises
+    ------
+    FileFormatError
+        If the file cannot be read or lacks ``image-ID``, ``x`` or
+        ``y``.
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
+    ValueError
+        If ``precision`` is not positive.
+
+    Warnings
+    --------
+    Experimental. Bruker does not publish the file format; this importer
+    is based on Bruker's description of the columns and a few public
+    example files, not on files verified by the Picasso developers.
+    Check the imported localizations and report problems at
+    https://github.com/jungmannlab/picasso/issues.
+    """
+    _check_path_length(path)
+    precision = _check_precision(precision)
+    names = _csv_columns(path)
+    if names is None:
+        raise FileFormatError(f"Could not read the table in {path}.")
+    missing = [n for n in ("image-ID", "x", "y") if n not in names]
+    if missing:
+        raise FileFormatError(
+            f"Vutara file {path} lacks the column(s) {', '.join(missing)}."
+        )
+    columns = {"frame": "image-ID", "x": "x", "y": "y"}
+    if "z" in names and _vutara_is_3d(path):
+        columns["z"] = "z"
+    values = _vendor_precision(
+        columns, names, "precisionx", "precisiony", precision, path
+    )
+    if "z" in columns and "precisionz" in names:
+        columns["lpz"] = "precisionz"
+    if "photon-count" in names:
+        columns["photons"] = "photon-count"
+    units = {
+        f: "nm" for f in TEXT_LENGTH_FIELDS if f in columns or f in values
+    }
+    locs, info = _import_text(
+        path,
+        step="vutara2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        **_vendor_table_options(),
+    )
+    if "vis_probe" in locs.columns and "probe" not in locs.columns:
+        locs = locs.rename(columns={"vis_probe": "probe"})
+    return locs, info
+
+
+def split_vutara_channels(
+    path: str, locs: pd.DataFrame, info: list[dict]
+) -> list[tuple[str, pd.DataFrame, list[dict]]]:
+    """Split localizations imported with ``import_vutara`` into one
+    channel per probe (SRX's ``probe`` or ``vis-probe`` column).
+
+    Parameters
+    ----------
+    path : str
+        The path to the Vutara file the localizations were imported
+        from.
+    locs : pd.DataFrame
+        Localizations returned by ``import_vutara``.
+    info : list of dicts
+        Metadata returned by ``import_vutara``.
+
+    Returns
+    -------
+    channels : list of tuples
+        ``(path, locs, info)`` per channel, sorted by probe. With a
+        single probe, the input is returned (without a constant
+        ``probe`` column). Otherwise, each channel's path is
+        ``<base>_probe<k><ext>``, its localizations do not contain the
+        ``probe`` column and its metadata is a copy of ``info`` with the
+        probe added (``"Vutara probe"``).
+    """
+    if "probe" not in locs.columns:
+        return [(path, locs, info)]
+    parts = _split_by_column(locs, "probe")
+    if len(parts) == 1:
+        return [(path, parts[0][1], info)]
+    base, ext = os.path.splitext(path)
+    channels = []
+    for value, channel_locs in parts:
+        channel_info = copy.deepcopy(info)
+        channel_info[-1]["Vutara probe"] = int(value)
+        channels.append(
+            (f"{base}_probe{value}{ext}", channel_locs, channel_info)
+        )
+    return channels
+
+
+# Abbelight's NEO Analysis software exports localizations as a
+# comma-separated table with a quoted header row, lengths in nm (units
+# in the names, as ThunderSTORM's). Each color of a spectral demixing
+# (SAFe 360) is a file of its own (``..._demixed_w1.csv``, ...); there is
+# no channel column, only the photon ratio of the two cameras
+# (``ratio_demixing``). 3D files add ``z [nm]`` (and, for DAISY, ``z_SAF
+# [nm]``, ``z_Astigm [nm]``, ...).
+
+#: Columns that only Abbelight NEO writes; one of them, together with
+#: ``frame``, ``x [nm]`` and ``y [nm]``, identifies a NEO ``.csv`` file
+#: (which otherwise uses ThunderSTORM's column names).
+_ABBELIGHT_COLUMNS = (
+    "amplitude [photon]",
+    "ratio_demixing",
+    "intDemixing [photon]",
+    "ratio_SAF [photon]",
+    "z_SAF [nm]",
+    "z_Astigm [nm]",
+)
+
+
+def is_abbelight_file(path: str) -> bool:
+    """Whether ``path`` is a localization ``.csv`` file exported by
+    Abbelight's NEO Analysis software, recognized by the columns
+    ``frame``, ``x [nm]``, ``y [nm]`` and one that only NEO writes
+    (e.g., ``amplitude [photon]`` or ``ratio_demixing``).
+
+    Parameters
+    ----------
+    path : str
+        Path to a file.
+
+    Returns
+    -------
+    bool
+        True for an Abbelight NEO ``.csv`` file.
+    """
+    if not path.lower().endswith(".csv"):
+        return False
+    names = _csv_columns(path)
+    if names is None or not {"frame", "x [nm]", "y [nm]"} <= set(names):
+        return False
+    return any(name in names for name in _ABBELIGHT_COLUMNS) or any(
+        name.endswith("_AST [nm]") for name in names
+    )
+
+
+def import_abbelight(
+    path: str, pixelsize: float, *, precision: float | None = None
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Import localizations exported by Abbelight's NEO Analysis
+    software (a ``.csv`` coordinate table, e.g., ``CoordTable2D.csv`` or
+    a demixed color ``..._demixed_w1.csv``). Experimental, see Warnings.
+
+    NEO writes lengths in nm, with ThunderSTORM's column names:
+
+    - ``frame``: ``frame``, as it is (NEO counts frames from 0).
+    - ``x``, ``y``, ``z``: ``x [nm]``, ``y [nm]``, ``z [nm]``.
+    - ``lpx``, ``lpy``: ``uncertainty_xy [nm]`` (or ``uncertainty_x
+      [nm]``/``uncertainty_y [nm]``); a file without it needs
+      ``precision``. ``lpz``: ``uncertainty_z [nm]``, if present.
+    - ``photons``: ``intensity [photon]``.
+    - ``bg``: ``offset [photon]``.
+    - ``sx``, ``sy``: ``sigma_x [nm]``/``sigma_y [nm]``, else ``sigma1
+      [nm]``/``sigma2 [nm]``, else ``sigma [nm]`` for both.
+
+    All other numeric columns are kept as extra columns with sanitized
+    names, e.g., ``id``, ``amplitude_photon``, ``bkgstd_photon``,
+    ``ratio_demixing`` (photon ratio of the two cameras of a spectral
+    demixing), ``z_SAF_nm``. Each color of a spectral demixing is a file
+    of its own. Unlike ``import_ts``, the frames and photons are kept as
+    they are. Localizations whose precision is not positive are dropped
+    (logged).
+
+    Parameters
+    ----------
+    path : str
+        The path to the NEO ``.csv`` file.
+    pixelsize : float
+        Camera pixel size in nm, recorded in the metadata; the field of
+        view (``Width`` and ``Height``, camera pixels) is derived from
+        the coordinates with it.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision. Default is None.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The localizations (lengths in nm).
+    info : list of dicts
+        Minimal metadata, including the columns used (``"Columns"``).
+
+    Raises
+    ------
+    FileFormatError
+        If the file cannot be read or lacks ``frame``, ``x [nm]`` or
+        ``y [nm]``.
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
+    ValueError
+        If ``precision`` is not positive.
+
+    Warnings
+    --------
+    Experimental. Abbelight does not publish the file format; this
+    importer is based on a few public example files (2D only; the 3D
+    column names come from third-party code), not on files verified by
+    the Picasso developers. Check the imported localizations and report
+    problems at https://github.com/jungmannlab/picasso/issues.
+    """
+    _check_path_length(path)
+    precision = _check_precision(precision)
+    names = _csv_columns(path)
+    if names is None:
+        raise FileFormatError(f"Could not read the table in {path}.")
+    missing = [n for n in ("frame", "x [nm]", "y [nm]") if n not in names]
+    if missing:
+        raise FileFormatError(
+            f"Abbelight NEO file {path} lacks the column(s) "
+            f"{', '.join(missing)}."
+        )
+    columns = {"frame": "frame", "x": "x [nm]", "y": "y [nm]"}
+    if "z [nm]" in names:
+        columns["z"] = "z [nm]"
+    if "uncertainty_xy [nm]" in names:
+        values = _vendor_precision(
+            columns,
+            names,
+            "uncertainty_xy [nm]",
+            "uncertainty_xy [nm]",
+            precision,
+            path,
+        )
+    else:
+        values = _vendor_precision(
+            columns,
+            names,
+            "uncertainty_x [nm]",
+            "uncertainty_y [nm]",
+            precision,
+            path,
+        )
+    if "z" in columns and "uncertainty_z [nm]" in names:
+        columns["lpz"] = "uncertainty_z [nm]"
+    if "intensity [photon]" in names:
+        columns["photons"] = "intensity [photon]"
+    if "offset [photon]" in names:
+        columns["bg"] = "offset [photon]"
+    for field, candidates in (
+        ("sx", ("sigma_x [nm]", "sigma1 [nm]", "sigma [nm]")),
+        ("sy", ("sigma_y [nm]", "sigma2 [nm]", "sigma [nm]")),
+    ):
+        for name in candidates:
+            if name in names:
+                columns[field] = name
+                break
+    units = {
+        f: "nm" for f in TEXT_LENGTH_FIELDS if f in columns or f in values
+    }
+    return _import_text(
+        path,
+        step="abbelight2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        **_vendor_table_options(),
+    )
 
 
 def _check_precision(precision) -> float | None:

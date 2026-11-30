@@ -15,6 +15,20 @@ Shortcut: :kbd:`Ctrl+O`
 Open a localization file in render. Picasso ``.hdf5`` files are loaded
 directly (a file written before Picasso 1.0 holds camera pixels and is converted to nm when it is opened, see :ref:`files-legacy`); ThunderSTORM ``.csv``, SMAP ``_sml.mat`` and PyME ``.h5r`` and ``.hdf`` files are imported, as are text tables of any other software (see :ref:`below <render-open-text>`). In both cases you may be asked for the camera pixel size in nm if the file does not record it. A SMAP or PyME file without localization precisions asks for one value for all localizations (nm), as Picasso needs a positive precision; localizations whose precision is 0 or below are not imported. Localization files can also be imported by dragging and dropping them onto the render window. A PyME file with several channels (``probe`` column) opens as one channel per probe, named ``<file>_probe<k>``. See :ref:`render-export-pyme` for how the columns are converted. MINFLUX localizations processed with `pyMINFLUX <https://github.com/bsse-scf/pyMINFLUX>`_ (``.pmx`` and its ``.csv`` export) are imported, too, as are other MINFLUX tables saved as ``.csv`` (columns ``tid``, ``t`` or ``tim``, ``x``, ``y`` and, optionally, ``z``). Render asks whether to load every MINFLUX localization or one per trace (photon-weighted mean), opens one channel per fluorophore, and moves the localizations next to the origin (the shift is stored in the metadata). See :func:`picasso.io.import_minflux` for how the columns are converted.
 
+Files exported by Bruker's Vutara SRX software (particles ``.csv``) and
+Abbelight's NEO Analysis (coordinate tables ``.csv``) are recognized by their
+columns and imported, too. A Vutara file with several probes opens as one
+channel per probe, named ``<file>_probe<k>``; each color of a NEO spectral
+demixing is a file of its own. See :func:`picasso.io.import_vutara` and
+:func:`picasso.io.import_abbelight` for how the columns are converted.
+
+.. note::
+
+   The Vutara and Abbelight NEO imports are **experimental**. Neither company
+   publishes its file format, and the imports are based on a few public
+   example files. Check the imported localizations, and please report
+   problems on `GitHub <https://github.com/jungmannlab/picasso/issues>`__.
+
 .. _render-open-text:
 
 Text tables of any other software (``.csv``, ``.tsv``, ``.txt`` or ``.dat``)

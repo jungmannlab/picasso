@@ -284,6 +284,19 @@ class TestImportText:
         # the replaced columns are not kept as extra columns either
         assert list(locs.columns) == ["frame", "x", "y", "lpx", "lpy"]
 
+    def test_unmapped_columns_named_like_picasso_columns(self, tmp_path):
+        path = _write(tmp_path / "t.csv", "a,b,z,group,c\n1,2,0,4,5\n")
+        locs, info = io.import_text(
+            path,
+            pixelsize=PIXELSIZE,
+            columns={"x": "a", "y": "b"},
+            values=VALUES,
+        )
+        # not taken for Picasso's z (2D data would become 3D) or group
+        assert "z" not in locs.columns and "group" not in locs.columns
+        assert info[-1]["Columns not imported"] == ["z", "group"]
+        assert locs["c"][0] == 5
+
     def test_required_columns(self, tmp_path):
         path = _write(tmp_path / "t.csv", "x,y\n1,2\n")
         with pytest.raises(io.FileFormatError) as error:

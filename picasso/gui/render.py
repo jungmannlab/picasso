@@ -12706,11 +12706,13 @@ TEXT_IMPORT_SETTINGS_KEY = "Text import"
 def _is_text_table(path: str) -> bool:
     """Whether Render opens ``path`` with ``TextImportDialog`` and
     ``io.import_text``: a text table (``io.TEXT_EXTENSIONS``) that is no
-    MINFLUX or complete ThunderSTORM ``.csv`` file, which have importers
-    of their own."""
+    MINFLUX, Vutara, Abbelight NEO or complete ThunderSTORM ``.csv``
+    file, which have importers of their own."""
     return (
         path.lower().endswith(io.TEXT_EXTENSIONS)
         and not io.is_minflux_file(path)
+        and not io.is_vutara_file(path)
+        and not io.is_abbelight_file(path)
         and not io.is_thunderstorm_file(path)
     )
 
@@ -13208,8 +13210,9 @@ def _read_locs_file(
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Read localizations and metadata from a given path, either Picasso
     (.hdf5), ThunderSTORM (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf),
-    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv) format or any text table
-    (with ``text_options``).
+    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv), Bruker Vutara (.csv),
+    Abbelight NEO (.csv) format or any text table (with
+    ``text_options``).
 
     Contains no GUI code, so it can run on a background thread, see
     ``LocsLoadWorker``.
@@ -13255,6 +13258,10 @@ def _read_locs_file(
         return io.load_locs(path, pixelsize=pixelsize, progress=progress)
     elif io.is_minflux_file(path):  # pyMINFLUX .pmx or MINFLUX .csv
         return io.import_minflux(path, average_traces=average_traces)
+    elif io.is_vutara_file(path):  # Bruker Vutara SRX .csv
+        return io.import_vutara(path, pixelsize, precision=precision)
+    elif io.is_abbelight_file(path):  # Abbelight NEO .csv
+        return io.import_abbelight(path, pixelsize, precision=precision)
     elif path.endswith(".csv"):  # ThunderSTORM localization file
         return io.import_ts(path, pixelsize)
     elif path.endswith(".mat"):  # SMAP localization file
@@ -13263,9 +13270,9 @@ def _read_locs_file(
         return io.import_pyme(path, pixelsize, precision=precision)
     raise ValueError(
         "Unsupported file format. Please load a .hdf5 (Picasso), "
-        ".csv (ThunderSTORM), _sml.mat (SMAP), .h5r/.hdf (PyME) or "
-        ".pmx/.csv (MINFLUX) file, or a text table (.csv, .tsv, .txt, "
-        ".dat)."
+        ".csv (ThunderSTORM, Vutara, Abbelight NEO), _sml.mat (SMAP), "
+        ".h5r/.hdf (PyME) or .pmx/.csv (MINFLUX) file, or a text table "
+        "(.csv, .tsv, .txt, .dat)."
     )
 
 
@@ -13297,15 +13304,16 @@ def _read_locs_channels(
     """Read the channel(s) stored in a localization file, see
     ``_read_locs_file``. A PyME file holds one channel per ``probe``
     value (see ``io.split_pyme_channels``), a pyMINFLUX file one per
-    fluorophore (see ``io.split_minflux_channels``), any other file one
+    fluorophore (see ``io.split_minflux_channels``), a Vutara file one
+    per probe (see ``io.split_vutara_channels``), any other file one
     channel.
 
     Returns
     -------
     channels : list of tuples
         ``(path, locs, info)`` per channel; the path of a channel split
-        from a PyME file is ``<base>_probe<k><ext>``, from a pyMINFLUX
-        file ``<base>_<fluorophore><ext>``.
+        from a PyME or Vutara file is ``<base>_probe<k><ext>``, from a
+        pyMINFLUX file ``<base>_<fluorophore><ext>``.
     """
     locs, info = _read_locs_file(
         path,
@@ -13321,6 +13329,8 @@ def _read_locs_channels(
         return io.split_pyme_channels(path, locs, info)
     if io.is_minflux_file(path):
         return io.split_minflux_channels(path, locs, info)
+    if io.is_vutara_file(path):
+        return io.split_vutara_channels(path, locs, info)
     return [(path, locs, info)]
 
 
@@ -13947,6 +13957,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         ``probe`` value.
         New in v1.0.0: Can read a MINFLUX .pmx/.csv file, one channel
         per fluorophore.
+        New in v1.0.0: Can read Bruker Vutara (one channel per probe)
+        and Abbelight NEO .csv files.
 
         Parameters
         ----------
@@ -23861,8 +23873,9 @@ class Window(QtWidgets.QMainWindow):
     def open_file_dialog(self) -> None:
         """Open localizations file(s): Picasso (.hdf5), ThunderSTORM
         (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf), MINFLUX (.pmx,
-        .csv) or text tables of any software (.csv, .tsv, .txt, .dat,
-        see ``TextImportDialog``)."""
+        .csv), Bruker Vutara (.csv), Abbelight NEO (.csv) or text tables
+        of any software (.csv, .tsv, .txt, .dat, see
+        ``TextImportDialog``)."""
         file_filter = (
             "Localizations (*.hdf5 *.csv *.tsv *.txt *.dat *.mat *.h5r *.hdf"
             " *.pmx);;Text tables (*.csv *.tsv *.txt *.dat)"
