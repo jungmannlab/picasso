@@ -1,10 +1,11 @@
 """Picks of different sizes and shapes in ``picasso.gui.render``.
 
-Every pick keeps the size it was drawn with; the size in the Tools
-settings applies to the next picks and "Apply to all" resizes the
-existing ones. Changing the pick shape keeps the picks drawn so far, so
-shapes can be mixed. These tests drive the real mouse handlers of a
-``View``.
+By default, all picks of a shape follow the size in the Tools settings
+("Same size for all picks"); unchecked, every pick keeps the size it
+was drawn with, the size applies to the next picks and "Apply to all"
+resizes the existing ones. Changing the pick shape keeps the picks
+drawn so far, so shapes can be mixed. These tests drive the real mouse
+handlers of a ``View``.
 
 :author: Rafal Kowalewski, 2026
 :copyright: Copyright (c) 2026 Jungmann Lab, MPI of Biochemistry
@@ -105,7 +106,18 @@ def window(qt_offscreen, tmp_path):
     window.view.resize(VIEW_SIZE, VIEW_SIZE)
     window.view._mode = "Pick"
     window.tools_settings_dialog.pick_shape.setCurrentText("Circle")
+    _same_size(window, False)  # most tests mix sizes
     return window
+
+
+def _same_size(window, checked: bool) -> None:
+    dialog = window.tools_settings_dialog
+    for settings in (
+        dialog.pick_circle_settings,
+        dialog.pick_rectangle_settings,
+        dialog.pick_square_settings,
+    ):
+        settings.same_size.setChecked(checked)
 
 
 def _set_shape(window, shape: str) -> None:
@@ -165,6 +177,76 @@ class TestPickSizes:
         np.testing.assert_allclose(
             areas, [80.0 * lengths[0], 200.0 * lengths[1]]
         )
+
+
+class TestSameSize:
+    def test_checked_by_default(self, qt_offscreen):
+        window = gui_render.Window(plugins_loaded=True)
+        dialog = window.tools_settings_dialog
+        for settings in (
+            dialog.pick_circle_settings,
+            dialog.pick_rectangle_settings,
+            dialog.pick_square_settings,
+        ):
+            assert settings.same_size.isChecked()
+            assert not settings.apply_to_all.isEnabled()
+
+    def test_checking_resizes_the_picks_of_the_shape(self, window):
+        view = window.view
+        diameter = window.tools_settings_dialog.pick_diameter
+        diameter.setValue(100.0)
+        _click(view, 1000.0, 1000.0)
+        _set_shape(window, "Square")
+        _click(view, 3000.0, 1000.0)
+        _set_shape(window, "Circle")
+        diameter.setValue(300.0)
+        _click(view, 3000.0, 3000.0)
+        _same_size(window, True)
+        assert view._pick_sizes == [300.0, 100.0, 300.0]
+        assert view.history.undo_label == "Resize picks"
+
+    def test_scrolling_resizes_live_as_one_step(self, window):
+        view = window.view
+        dialog = window.tools_settings_dialog
+        dialog.pick_diameter.setValue(100.0)
+        _click(view, 1000.0, 1000.0)
+        _set_shape(window, "Square")
+        _click(view, 3000.0, 1000.0)
+        _same_size(window, True)
+        n_steps = len(view.history._undo)
+        for _ in range(3):
+            dialog.pick_diameter.stepBy(1)
+            assert view._pick_sizes[0] == dialog.pick_diameter.value()
+        assert view._pick_sizes == [115.0, 100.0]
+        assert len(view.history._undo) == n_steps  # still pending
+        view.finish_live_resize()
+        assert len(view.history._undo) == n_steps + 1
+        assert view.undo()
+        assert view._pick_sizes == [100.0, 100.0]
+
+    def test_a_new_step_records_the_pending_resize_first(self, window):
+        view = window.view
+        diameter = window.tools_settings_dialog.pick_diameter
+        diameter.setValue(100.0)
+        _same_size(window, True)
+        _click(view, 1000.0, 1000.0)
+        diameter.stepBy(2)
+        _click(view, 3000.0, 3000.0)  # adds a pick: its own step
+        assert view._pick_sizes == [110.0, 110.0]
+        assert view.undo()  # the new pick
+        assert view._pick_sizes == [110.0]
+        assert view.undo()  # the resize
+        assert view._pick_sizes == [100.0]
+
+    def test_undo_records_the_pending_resize_first(self, window):
+        view = window.view
+        diameter = window.tools_settings_dialog.pick_diameter
+        diameter.setValue(100.0)
+        _same_size(window, True)
+        _click(view, 1000.0, 1000.0)
+        diameter.stepBy(2)
+        assert view.undo()  # the resize, not the pick
+        assert view._pick_sizes == [100.0]
 
 
 class TestMixedShapes:

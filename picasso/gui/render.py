@@ -192,6 +192,9 @@ POLYGON_POINTER_SIZE = 16  # must be even
 # shortest drag (display pixels, in x and y) that still yields a box
 # pick, so that a stray click does not create one of zero area
 MIN_BOX_PICK_DRAG = 3
+# pause (ms) after which the pick sizes set by scrolling through the
+# size spin box become one step to undo, see View.resize_picks_live
+LIVE_RESIZE_UNDO_DELAY = 700
 # shortest rectangular pick (display pixels, start to end point), so
 # that a stray click does not create one of zero length
 MIN_RECTANGLE_PICK_LENGTH = 5
@@ -8869,7 +8872,103 @@ class MaskSettingsDialog(lib.Dialog):
         return pixmap
 
 
-class PickToolCircleSettings(QtWidgets.QWidget):
+class _PickToolSizeSettings(QtWidgets.QWidget):
+    """Size of the picks of one shape (circle, rectangle or square).
+
+    The spin box sets the size of new picks. ``Apply to all`` gives
+    the picks already drawn this size once; with ``same_size`` checked
+    (the default), every change of the size resizes all of them live.
+
+    ...
+
+    Attributes
+    ----------
+    apply_to_all : QPushButton
+        Gives all picks of ``shape`` the current size.
+    same_size : QCheckBox
+        If checked, all picks of ``shape`` follow the size spin box.
+    shape : str
+        Shape of the picks, e.g., "Circle".
+    size : QDoubleSpinBox
+        Size of new picks of ``shape`` (nm).
+    """
+
+    def __init__(
+        self,
+        window: QtWidgets.QMainWindow,
+        tools_settings_dialog: ToolsSettingsDialog,
+        shape: str,
+        size_name: str,
+        picks_name: str,
+    ) -> None:
+        super().__init__()
+        self.window = window
+        self.shape = shape
+        self.grid = QtWidgets.QGridLayout(self)
+        label = QtWidgets.QLabel(f"{size_name.capitalize()} (nm):")
+        label.setToolTip(
+            f"{size_name.capitalize()} of new {picks_name}. Every pick keeps\n"
+            f"the {size_name} it was drawn with, unless\n"
+            "'Same size for all picks' is checked."
+        )
+        self.grid.addWidget(label, 0, 0)
+        self.size = QtWidgets.QDoubleSpinBox()
+        self.size.setRange(0.1, 99999999.0)
+        self.size.setValue(100.0)
+        self.size.setSingleStep(5.0)
+        self.size.setDecimals(1)
+        self.size.setKeyboardTracking(False)
+        self.size.valueChanged.connect(
+            tools_settings_dialog.on_pick_dimension_changed
+        )
+        self.size.valueChanged.connect(self._on_size_changed)
+        self.grid.addWidget(self.size, 0, 1)
+        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
+        self.apply_to_all.setToolTip(
+            f"Give all {picks_name} this {size_name}."
+        )
+        self.apply_to_all.clicked.connect(
+            lambda: window.view.resize_picks(shape)
+        )
+        self.grid.addWidget(self.apply_to_all, 0, 2)
+        self.same_size = QtWidgets.QCheckBox("Same size for all picks")
+        self.same_size.setToolTip(
+            f"Keep all {picks_name} at the {size_name} above: checking\n"
+            f"resizes the {picks_name} drawn so far, and changing the\n"
+            f"{size_name} resizes all of them."
+        )
+        self.same_size.setChecked(True)
+        self.apply_to_all.setEnabled(False)
+        self.same_size.toggled.connect(self._on_same_size_toggled)
+        self.grid.addWidget(self.same_size, 1, 0, 1, 3)
+        self.grid.setRowStretch(2, 1)
+
+    def _picks_differ(self) -> bool:
+        """Whether a pick of ``shape`` has a size other than the
+        current one. False while linked picks are mirrored from another
+        window, which brings the sizes along."""
+        group = self.window.link_group
+        if group is not None and group.applying and "picks" in group.enabled:
+            return False
+        view = self.window.view
+        size = self.size.value()
+        return any(
+            shape == self.shape and size_ != size
+            for shape, size_ in zip(view._pick_shapes, view._pick_sizes)
+        )
+
+    def _on_same_size_toggled(self, checked: bool) -> None:
+        self.apply_to_all.setEnabled(not checked)
+        if checked and self._picks_differ():
+            self.window.view.resize_picks(self.shape)
+
+    def _on_size_changed(self, *args) -> None:
+        # live, so that scrolling through the sizes shows each of them
+        if self.same_size.isChecked() and self._picks_differ():
+            self.window.view.resize_picks_live(self.shape)
+
+
+class PickToolCircleSettings(_PickToolSizeSettings):
     """Choose parameters for circular picks."""
 
     def __init__(
@@ -8877,35 +8976,17 @@ class PickToolCircleSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.grid = QtWidgets.QGridLayout(self)
-        self.window = window
-        diameter_label = QtWidgets.QLabel("Diameter (nm):")
-        diameter_label.setToolTip(
-            "Diameter of new circular picks. Every pick keeps the\n"
-            "diameter it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Circle",
+            "diameter",
+            "circular picks",
         )
-        self.grid.addWidget(diameter_label, 0, 0)
-        self.pick_diameter = QtWidgets.QDoubleSpinBox()
-        self.pick_diameter.setRange(0.1, 99999999)
-        self.pick_diameter.setValue(100.0)
-        self.pick_diameter.setSingleStep(5.0)
-        self.pick_diameter.setDecimals(1)
-        self.pick_diameter.setKeyboardTracking(False)
-        self.pick_diameter.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_diameter, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all circular picks this diameter.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Circle")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_diameter = self.size
 
 
-class PickToolRectangleSettings(QtWidgets.QWidget):
+class PickToolRectangleSettings(_PickToolSizeSettings):
     """Choose parameters for rectangular picks."""
 
     def __init__(
@@ -8913,35 +8994,17 @@ class PickToolRectangleSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.window = window
-        self.grid = QtWidgets.QGridLayout(self)
-        width_label = QtWidgets.QLabel("Width (nm):")
-        width_label.setToolTip(
-            "Width of new rectangular picks. Every pick keeps the\n"
-            "width it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Rectangle",
+            "width",
+            "rectangular picks",
         )
-        self.grid.addWidget(width_label, 0, 0)
-        self.pick_width = QtWidgets.QDoubleSpinBox()
-        self.pick_width.setRange(0.1, 99999999.0)
-        self.pick_width.setValue(100.0)
-        self.pick_width.setSingleStep(5.0)
-        self.pick_width.setDecimals(1)
-        self.pick_width.setKeyboardTracking(False)
-        self.pick_width.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_width, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all rectangular picks this width.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Rectangle")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_width = self.size
 
 
-class PickToolSquareSettings(QtWidgets.QWidget):
+class PickToolSquareSettings(_PickToolSizeSettings):
     """Choose parameters for square picks."""
 
     def __init__(
@@ -8949,32 +9012,14 @@ class PickToolSquareSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.window = window
-        self.grid = QtWidgets.QGridLayout(self)
-        side_label = QtWidgets.QLabel("Side length (nm):")
-        side_label.setToolTip(
-            "Side length of new square picks. Every pick keeps the\n"
-            "side length it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Square",
+            "side length",
+            "square picks",
         )
-        self.grid.addWidget(side_label, 0, 0)
-        self.pick_side_length = QtWidgets.QDoubleSpinBox()
-        self.pick_side_length.setRange(0.1, 99999999.0)
-        self.pick_side_length.setValue(100.0)
-        self.pick_side_length.setSingleStep(5.0)
-        self.pick_side_length.setDecimals(1)
-        self.pick_side_length.setKeyboardTracking(False)
-        self.pick_side_length.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_side_length, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all square picks this side length.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Square")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_side_length = self.size
 
 
 class PickToolBrushSettings(QtWidgets.QWidget):
@@ -9126,6 +9171,9 @@ class ToolsSettingsDialog(lib.Dialog):
         Appearance of the Move tool's shift label.
     pick_annotation : QCheckBox
         Tick to display picks' indeces.
+    pick_same_diameter, pick_same_side_length, pick_same_width : QCheckBox
+        Checked to keep all circular, square or rectangular picks at
+        the size set for them.
     pick_diameter : QDoubleSpinBox
         Contains the diameter of new circular picks (nm).
     pick_shape : QComboBox
@@ -9188,11 +9236,13 @@ class ToolsSettingsDialog(lib.Dialog):
         self.pick_circle_settings = PickToolCircleSettings(window, self)
         pick_stack.addWidget(self.pick_circle_settings)
         self.pick_diameter = self.pick_circle_settings.pick_diameter
+        self.pick_same_diameter = self.pick_circle_settings.same_size
 
         # Rectangle
         self.pick_rectangle_settings = PickToolRectangleSettings(window, self)
         pick_stack.addWidget(self.pick_rectangle_settings)
         self.pick_width = self.pick_rectangle_settings.pick_width
+        self.pick_same_width = self.pick_rectangle_settings.same_size
 
         # Polygon
         self.pick_polygon_settings = QtWidgets.QWidget()
@@ -9202,6 +9252,7 @@ class ToolsSettingsDialog(lib.Dialog):
         self.pick_square_settings = PickToolSquareSettings(window, self)
         pick_stack.addWidget(self.pick_square_settings)
         self.pick_side_length = self.pick_square_settings.pick_side_length
+        self.pick_same_side_length = self.pick_square_settings.same_size
 
         # Box - drawn by dragging, so each pick carries its own size
         self.pick_box_settings = QtWidgets.QWidget()
@@ -9540,9 +9591,8 @@ class ToolsSettingsDialog(lib.Dialog):
     def on_pick_dimension_changed(self, *args) -> None:
         """Update the cursor to the new size of new picks.
 
-        Like the brush width, this does not touch the picks already
-        drawn, each of which keeps its size; see ``View.resize_picks``
-        for applying the size to all of them."""
+        The picks already drawn follow the size only with "Same size
+        for all picks" checked, see ``_PickToolSizeSettings``."""
         self.window.view.update_cursor()
 
     def update_scene_with_cache(self, *args) -> None:
@@ -13767,6 +13817,13 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._move_shift = (0.0, 0.0)
         self._move_cursor = None  # display position of the shift label
         self.history = render_undo.History()
+        # sizes of the picks before a live resize (see
+        # ``resize_picks_live``), recorded as one step once it pauses
+        self._live_resize_before = None
+        self._live_resize_timer = QtCore.QTimer(self)
+        self._live_resize_timer.setSingleShot(True)
+        self._live_resize_timer.setInterval(LIVE_RESIZE_UNDO_DELAY)
+        self._live_resize_timer.timeout.connect(self.finish_live_resize)
         # track the cursor without a pressed button for live measuring
         self.setMouseTracking(True)
         self.index_blocks = []
@@ -14796,13 +14853,58 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         shape : {"Circle", "Rectangle", "Square"}
             Shape of the picks to resize.
         """
-        size = self._tool_pick_size(shape)
         with self.undo_step("Resize picks", picks=True):
-            self._pick_sizes = [
-                size if shape_ == shape else size_
-                for shape_, size_ in zip(self._pick_shapes, self._pick_sizes)
-            ]
+            self._pick_sizes = self._resized_pick_sizes(shape)
         self.update_scene(picks_only=True)
+
+    def _resized_pick_sizes(self, shape: str) -> list[float | None]:
+        """The sizes of the picks with those of ``shape`` set to the
+        size of new picks."""
+        size = self._tool_pick_size(shape)
+        return [
+            size if shape_ == shape else size_
+            for shape_, size_ in zip(self._pick_shapes, self._pick_sizes)
+        ]
+
+    def resize_picks_live(self, shape: str) -> None:
+        """Like ``resize_picks``, for each step of the size spin box
+        while scrolling through it: the picks follow at once, and the
+        steps that follow each other within ``LIVE_RESIZE_UNDO_DELAY``
+        ms become one step to undo (see ``finish_live_resize``).
+
+        Parameters
+        ----------
+        shape : {"Circle", "Rectangle", "Square"}
+            Shape of the picks to resize.
+        """
+        if self._live_resize_before is None:
+            self._live_resize_before = (
+                self._pick_list,
+                len(self._pick_list),
+                list(self._pick_sizes),
+            )
+        self._pick_sizes = self._resized_pick_sizes(shape)
+        self._live_resize_timer.start()
+        self.update_scene(picks_only=True)
+
+    def finish_live_resize(self) -> None:
+        """Record the live resize in progress (``resize_picks_live``)
+        as one step to undo. Called once the spin box pauses and before
+        any other step, undo or redo."""
+        self._live_resize_timer.stop()
+        before = self._live_resize_before
+        self._live_resize_before = None
+        if before is None:
+            return
+        pick_list, n_picks, sizes = before
+        if self._pick_list is not pick_list or len(pick_list) != n_picks:
+            return  # the picks changed without a step; keep the sizes
+        resized = self._pick_sizes
+        if resized == sizes:
+            return
+        self._pick_sizes = sizes  # the state before, for the step
+        with self.undo_step("Resize picks", picks=True):
+            self._pick_sizes = resized
 
     def add_box_pick(self, end_position: QtCore.QPoint) -> None:
         """Finish a dragged box pick and add it.
@@ -17932,6 +18034,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Begin a step to undo, which ``end_undo_step`` records, e.g.,
         on the press and on the release of the mouse; see
         ``undo_step``."""
+        self.finish_live_resize()
         if self.history.begin(label):
             names = [
                 name
@@ -17999,6 +18102,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         return self._undo_or_redo(redo=True)
 
     def _undo_or_redo(self, redo: bool) -> bool:
+        self.finish_live_resize()
         # not while a step is made, e.g., channels are dragged
         if self._move_channels or lib_qt.gui_busy():
             return False

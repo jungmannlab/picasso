@@ -39,9 +39,9 @@ dialog; see :ref:`render-pick-shapes` for all shapes.
 - The default shape is Circle with the diameter to be set.
 - For rectangles, the user draws the length, while the width is controlled via
   a parameter, similar to the diameter for circular picks.
-- The size set in the dialog applies to the next picks; picks already drawn
-  keep theirs, and picks of different shapes can be mixed (see
-  :ref:`render-pick-sizes`).
+- The size set in the dialog applies to all picks of the shape, or, with
+  ``Same size for all picks`` unchecked, only to the next picks; picks of
+  different shapes can be mixed (see :ref:`render-pick-sizes`).
 - A right click removes the pick under the cursor, whatever its shape (see
   :ref:`render-pick-shapes`).
 - For a polygonal pick, the user clicks with the left button to draw the
@@ -146,8 +146,9 @@ Define the settings of the tools:
 
   - the shape and size of the next picks (``Diameter``, ``Width``,
     ``Side length`` or ``Stroke width``, see :ref:`render-pick-shapes`);
-    ``Apply to all`` gives all picks of the shape the current size (see
-    :ref:`render-pick-sizes`);
+    ``Same size for all picks`` (checked by default) keeps all picks of the
+    shape at the current size, and with it unchecked, ``Apply to all`` gives
+    them the current size once (see :ref:`render-pick-sizes`);
   - ``Pick similar +/- range (std)`` (2 by default), the tolerance of
     :ref:`Pick similar <render-pick-similar>`. That tool computes the number of
     localizations and their RMSD from the center of mass in each of your

@@ -61,11 +61,14 @@ Removing picks:
 Pick sizes and mixed shapes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Every pick keeps the size it was drawn with. The ``Diameter``, ``Side
-length`` and ``Width`` in ``Tools > Tools Settings`` set the size of the
-*next* picks, like the brush's ``Stroke width``, so picks of different sizes
-are drawn by changing the value between picks. To give all picks of a shape
-the current value, click ``Apply to all`` next to it.
+The ``Diameter``, ``Side length`` and ``Width`` in ``Tools > Tools
+Settings`` set the size of the picks of that shape. With ``Same size for all
+picks`` checked (the default), all picks of the shape follow the value, so
+scrolling through it shows each size on the picks at once; the sizes set while
+scrolling are undone as one step. Uncheck it to give picks different sizes:
+the value then sets the size of the *next* picks only, like the brush's
+``Stroke width``, and every pick keeps the size it was drawn with. ``Apply to
+all`` then gives all picks of the shape the current value once.
 
 Picks of different shapes can be mixed as well: changing the shape in
 ``Tools > Tools Settings`` only changes the shape of the next picks and keeps

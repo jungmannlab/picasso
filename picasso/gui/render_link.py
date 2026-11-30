@@ -203,7 +203,7 @@ CATEGORIES = (
         "pick_geometry",
         "Pick shape and size",
         "Picks",
-        "Shape and size of new picks.",
+        "Shape and size of new picks, and whether all picks share the\nsize.",
     ),
     LinkCategory(
         "picks",
@@ -226,7 +226,15 @@ WIDGET_CATEGORIES = {
     "minimap": ("display_settings_dlg", ("minimap",)),
     "pick_geometry": (
         "tools_settings_dialog",
-        ("pick_shape", "pick_diameter", "pick_width", "pick_side_length"),
+        (
+            "pick_shape",
+            "pick_diameter",
+            "pick_width",
+            "pick_side_length",
+            "pick_same_diameter",
+            "pick_same_width",
+            "pick_same_side_length",
+        ),
     ),
 }
 
@@ -595,6 +603,11 @@ class LinkGroup(QtCore.QObject):
             yield
         finally:
             self._applying = previous
+
+    @property
+    def applying(self) -> bool:
+        """Whether a change is being mirrored to the windows."""
+        return self._applying
 
     def _targets(self, src) -> list:
         """The windows a change in ``src`` is mirrored to."""

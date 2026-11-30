@@ -157,6 +157,7 @@ def test_pick_shapes_and_sizes_are_mirrored(linked):
     group.set_enabled("picks", True)
     tools = primary.tools_settings_dialog
     tools.pick_shape.setCurrentText("Circle")
+    tools.pick_circle_settings.same_size.setChecked(False)
     tools.pick_diameter.setValue(100.0)
     primary.view.add_pick((1300.0, 1560.0))
     primary.view.add_pick(((2000.0, 2000.0), (2600.0, 2400.0)), shape="Box")
@@ -169,6 +170,11 @@ def test_pick_shapes_and_sizes_are_mirrored(linked):
     tools.pick_circle_settings.apply_to_all.click()
     assert primary.view._pick_sizes == [250.0, None]
     assert secondary.view._pick_sizes == [250.0, None]
+    # with the same size for all, scrolling resizes both live
+    tools.pick_circle_settings.same_size.setChecked(True)
+    tools.pick_diameter.stepBy(1)
+    assert primary.view._pick_sizes == [255.0, None]
+    assert secondary.view._pick_sizes == [255.0, None]
 
 
 def test_polygons_extended_in_place_are_mirrored_as_copies(linked):
