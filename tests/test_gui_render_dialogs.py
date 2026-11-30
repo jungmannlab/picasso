@@ -2749,12 +2749,24 @@ def test_dropped_drift_of_another_movie_is_refused(
     np.testing.assert_array_equal(_xy(window2.view), before)
 
 
-def test_dropped_text_that_is_no_drift_or_fov(window, tmp_path):
+def test_dropped_text_that_is_no_drift_or_fov(window, tmp_path, monkeypatch):
+    """Such a .txt is offered as a table of localizations (see
+    ``TextImportDialog``); canceling it leaves the loaded data."""
+    asked = []
+
+    def get_options(cls, path, pixelsize, parent=None):
+        asked.append(os.path.basename(path))
+        return None  # canceled
+
+    monkeypatch.setattr(
+        gui_render.TextImportDialog, "get_options", classmethod(get_options)
+    )
     (tmp_path / "words.txt").write_text("not numbers\n")
     (tmp_path / "three.txt").write_text("1 2 3\n")
     before = _xy(window.view)
     _drop(window, tmp_path / "words.txt")
     _drop(window, tmp_path / "three.txt")
+    assert asked == ["words.txt", "three.txt"]
     np.testing.assert_array_equal(_xy(window.view), before)
 
 

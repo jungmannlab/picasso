@@ -316,6 +316,7 @@
  ],
  "pyme2hdf": [
   "--pixelsize",
+  "--precision",
   "-p"
  ],
  "rdf": [
@@ -371,6 +372,7 @@
  "simulate": [],
  "smap2hdf": [
   "--pixelsize",
+  "--precision",
   "-p"
  ],
  "smlm-cluster": [],
@@ -437,6 +439,19 @@
   "--search-radius",
   "-o",
   "-r"
+ ],
+ "text2hdf": [
+  "--columns",
+  "--decimal",
+  "--delimiter",
+  "--drop-other-columns",
+  "--first-frame",
+  "--header",
+  "--pixelsize",
+  "--skip-rows",
+  "--units",
+  "--values",
+  "-p"
  ],
  "track": [
   "--frame-time",

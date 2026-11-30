@@ -836,11 +836,14 @@ smap2hdf
 Convert `SMAP <https://github.com/jries/SMAP>`_ ``_sml.mat`` files to
 ``.hdf5``. ``-p/--pixelsize`` is the camera pixel size in nm, recorded in
 the metadata (``Pixelsize``) and used to derive the field of view from the
-coordinates; it is required. The coordinates stay in nm, as in SMAP.
+coordinates; it is required. The coordinates stay in nm, as in SMAP. A file
+without localization precisions (``locprecnm``) needs ``--precision``, one
+value in nm for all localizations; without it, the file is skipped.
+Localizations whose precision is 0 or below are not imported.
 
 .. code-block:: bash
 
-   picasso smap2hdf filepath -p pixelsize
+   picasso smap2hdf filepath -p pixelsize [--precision nm]
 
 Reads single-file MATLAB ``-v7`` and ``-v7.3`` saves; split ``_sml_p*.mat``
 parts files are not supported (re-save them in SMAP as a single file).
@@ -862,11 +865,13 @@ Convert PyME (`python-microscopy <https://python-microscopy.org>`_) ``.h5r``
 The camera pixel size is read from the file; ``-p/--pixelsize`` in nm is used
 for files that do not store it. A file with several channels (PyME's ``probe``
 column) is saved as one file per channel, ``<file>_probe<k>_locs.hdf5``. See
-:ref:`render-export-pyme` for how the columns are converted.
+:ref:`render-export-pyme` for how the columns are converted. A file without
+localization precisions (``error_x``, ``error_y``) needs ``--precision``, one
+value in nm for all localizations; without it, the file is skipped.
 
 .. code-block:: bash
 
-   picasso pyme2hdf filepath [-p pixelsize]
+   picasso pyme2hdf filepath [-p pixelsize] [--precision nm]
 
 .. _cmd-minflux2hdf:
 
@@ -886,6 +891,64 @@ converted.
 .. code-block:: bash
 
    picasso minflux2hdf filepath [--average-traces] [--origin {data,stage}]
+
+.. _cmd-text2hdf:
+
+text2hdf
+--------
+Convert text tables of localizations of any software (``.csv``, ``.tsv``,
+``.txt``, ...) to ``.hdf5`` (``<file>_locs.hdf5``), mapping their columns onto
+Picasso's, see :func:`picasso.io.import_text`. Without ``--columns``, the
+mapping is detected from the column names; the command prints the mapping it
+used for each file. ``frame``, ``x``, ``y``, ``lpx`` and ``lpy`` are required:
+files without a frame or precision column take one value for all
+localizations from ``--values``; rows whose precision is 0 or negative are not
+imported. Files that cannot be converted are skipped with the
+reason.
+
+.. code-block:: bash
+
+   picasso text2hdf files -p pixelsize [--columns FIELD=COLUMN ...] [--values FIELD=VALUE ...] [--units FIELD=UNIT ...] [--first-frame {0,1}]
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Option
+     - Meaning
+   * - ``-p/--pixelsize``
+     - Camera pixel size in nm (required): recorded in the metadata, sets the
+       field of view and converts columns in camera pixels.
+   * - ``--columns``
+     - Picasso columns and the columns of the file, e.g.,
+       ``frame=Frame x="X (nm)" y="Y (nm)" lpx=Precision lpy=Precision``.
+       Fields: ``frame``, ``x``, ``y``, ``z``, ``lpx``, ``lpy``, ``lpz``,
+       ``photons``, ``bg``, ``sx``, ``sy``, ``group``. Files without column
+       names have the columns ``column_1``, ``column_2``, ...
+   * - ``--values``
+     - One value for all localizations of ``frame``, ``lpx`` or ``lpy`` when
+       the files have no such column, e.g., ``frame=0 lpx=10 lpy=10``. The
+       frame is a whole number >= 0 (``--first-frame`` does not apply), the
+       precisions are positive.
+   * - ``--units``
+     - Units of length columns and values, ``nm``, ``um`` or ``px``, e.g.,
+       ``x=um y=um``. By default the unit in the column name (``x [um]``),
+       else nm.
+   * - ``--first-frame``
+     - 1 if the frames in the files count from 1 (e.g., ThunderSTORM, SMAP);
+       default 0.
+   * - ``--delimiter``
+     - Column delimiter, a character or ``comma``, ``tab``, ``semicolon``,
+       ``space``, ``pipe``; detected by default.
+   * - ``--decimal``
+     - Decimal separator, ``.`` or ``,``; detected by default.
+   * - ``--header``
+     - Whether the first row holds column names: ``auto`` (default), ``yes``
+       or ``no``.
+   * - ``--skip-rows``
+     - Lines to ignore at the start of each file.
+   * - ``--drop-other-columns``
+     - Do not keep the numeric columns that are not mapped.
 
 hdf2pyme
 --------

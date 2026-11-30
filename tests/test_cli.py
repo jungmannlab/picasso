@@ -115,6 +115,36 @@ def test_thunderstorm_round_trip(locs, locs_path, monkeypatch):
     assert info[0]["File"] == _out(locs_path, ".csv")
 
 
+def test_smap2hdf_without_precision_needs_one(tmp_path, monkeypatch, capsys):
+    from scipy.io import savemat
+
+    path = tmp_path / "a_sml.mat"
+    loc = {"xnm": [100.0, 200.0], "ynm": [300.0, 400.0], "frame": [1.0, 2.0]}
+    savemat(str(path), {"loc": {k: np.array(v) for k, v in loc.items()}})
+    out = tmp_path / "a_sml_locs.hdf5"
+    _picasso(monkeypatch, "smap2hdf", path, "-p", 160)
+    assert "Skipped" in capsys.readouterr().out and not out.exists()
+    _picasso(monkeypatch, "smap2hdf", path, "-p", 160, "--precision", 8)
+    imported, info = io.load_locs(str(out))
+    assert np.allclose(imported["lpx"], 8) and np.allclose(imported["lpy"], 8)
+    assert info[0]["Precision (nm)"] == 8
+
+
+def test_pyme2hdf_without_precision_needs_one(tmp_path, monkeypatch, capsys):
+    from tests.test_io import _write_pyme_file
+
+    records = np.zeros(2, dtype=[("x", "<f4"), ("y", "<f4"), ("t", "<f4")])
+    records["x"], records["y"], records["t"] = [1, 2], [3, 4], [0, 1]
+    path = tmp_path / "a.hdf"
+    _write_pyme_file(path, "Localizations", records, {"voxelsize.x": 0.1})
+    out = tmp_path / "a_locs.hdf5"
+    _picasso(monkeypatch, "pyme2hdf", path)
+    assert "Skipped" in capsys.readouterr().out and not out.exists()
+    _picasso(monkeypatch, "pyme2hdf", path, "--precision", 6)
+    imported, _ = io.load_locs(str(out))
+    assert np.allclose(imported["lpx"], 6)
+
+
 def test_smap_round_trip(locs, locs_path, monkeypatch):
     _picasso(monkeypatch, "hdf2smap", locs_path)
     _picasso(monkeypatch, "smap2hdf", _out(locs_path, "_sml.mat"), "-p", 160)

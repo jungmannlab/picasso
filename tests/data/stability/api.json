@@ -85,6 +85,9 @@
   "load_structures",
   "import_ts",
   "export_thunderstorm",
+  "import_text",
+  "read_text_table",
+  "guess_text_columns",
   "import_smap",
   "export_smap",
   "import_pyme",
@@ -100,6 +103,7 @@
   "NoMetadataFileError",
   "FileFormatError",
   "MissingPixelsizeError",
+  "MissingPrecisionError",
   "PathTooLongError"
  ],
  "picasso.legacy": [

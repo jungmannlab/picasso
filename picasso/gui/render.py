@@ -12678,16 +12678,518 @@ class _LoadProgress(lib.MockProgress):
         self.worker.subprogress.emit(int(value), int(self.maximum()))
 
 
+#: key of the ``Render`` user settings that remembers the last text
+#: table import (see ``TextImportDialog``)
+TEXT_IMPORT_SETTINGS_KEY = "Text import"
+
+
+def _is_text_table(path: str) -> bool:
+    """Whether Render opens ``path`` with ``TextImportDialog`` and
+    ``io.import_text``: a text table (``io.TEXT_EXTENSIONS``) that is no
+    MINFLUX or complete ThunderSTORM ``.csv`` file, which have importers
+    of their own."""
+    return (
+        path.lower().endswith(io.TEXT_EXTENSIONS)
+        and not io.is_minflux_file(path)
+        and not io.is_thunderstorm_file(path)
+    )
+
+
+class TextImportDialog(QtWidgets.QDialog):
+    """Map the columns of a text table of localizations (``.csv``,
+    ``.tsv``, ``.txt``, ...) written by any software onto Picasso's
+    columns, see ``io.import_text``.
+
+    Shows the first rows of the table as read with the chosen delimiter,
+    decimal separator and header, one row of widgets per Picasso column
+    (the column of the table, and the unit of lengths) and the range of
+    the coordinates in the preview, to spot a wrong unit. The mapping is
+    detected from the column names (``io.guess_text_columns``), unless
+    the last import, remembered in the user settings
+    (``TEXT_IMPORT_SETTINGS_KEY``), used columns the table has too.
+
+    The required Picasso columns (``io.TEXT_REQUIRED_FIELDS``) must be
+    chosen before OK is enabled: a column of the table or, for frame and
+    the precisions (``io.TEXT_VALUE_FIELDS``), one value for all
+    localizations. A required column that was not detected is left for
+    the user to choose.
+
+    Parameters
+    ----------
+    path : str
+        The path to the text table.
+    pixelsize : float
+        Camera pixel size (nm) shown initially.
+    remembered : dict or None
+        The options of the last import (see ``options``), None if none.
+    parent : QWidget or None, optional
+        Parent widget. Default is None.
+    """
+
+    PREVIEW_ROWS = 100
+    NOT_USED = "(not used)"
+    CHOOSE = "(choose)"
+    ONE_VALUE = "One value:"
+    #: item data of ``ONE_VALUE`` in the column combo boxes, an int as
+    #: columns have their name (str), ``NOT_USED`` and ``CHOOSE`` None
+    VALUE_ITEM = -1
+    #: initial values of ``ONE_VALUE`` (frame; precisions in nm)
+    DEFAULT_VALUES = {"frame": 0, "lpx": 10.0, "lpy": 10.0}
+    DELIMITERS = (
+        ("Auto", None),
+        ("Comma ( , )", ","),
+        ("Tab", "\t"),
+        ("Semicolon ( ; )", ";"),
+        ("Whitespace", " "),
+        ("Vertical bar ( | )", "|"),
+    )
+    DECIMALS = (("Auto", None), ("Point ( . )", "."), ("Comma ( , )", ","))
+    HEADERS = (("Auto", None), ("First row", True), ("None", False))
+    FIELD_LABELS = {
+        "frame": "Frame",
+        "x": "x",
+        "y": "y",
+        "z": "z",
+        "lpx": "Precision x",
+        "lpy": "Precision y",
+        "lpz": "Precision z",
+        "photons": "Photons",
+        "bg": "Background (photons/px)",
+        "sx": "PSF sigma x",
+        "sy": "PSF sigma y",
+        "group": "Group",
+    }
+    UNIT_LABELS = (("nm", "nm"), ("\u00b5m", "um"), ("camera pixels", "px"))
+
+    def __init__(
+        self,
+        path: str,
+        pixelsize: float,
+        remembered: dict | None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.path = path
+        self.table = None  # preview, see _read_preview
+        remembered = remembered if isinstance(remembered, dict) else {}
+        self._remembered = remembered
+        self.setWindowTitle(f"Import {os.path.basename(path)}")
+        layout = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(
+            "Choose the column of the file that holds each of Picasso's "
+            "columns. Frame, x, y and the precisions x and y are required; "
+            f"if the file has no column for the frame or the precisions, "
+            f"choose '{self.ONE_VALUE}' and enter one value for all "
+            "localizations. Lengths are converted to nm from the chosen "
+            "unit."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        # how to read the table
+        reading = QtWidgets.QGroupBox("Reading")
+        grid = QtWidgets.QGridLayout(reading)
+        self.delimiter = self._combo(
+            self.DELIMITERS, remembered.get("delimiter")
+        )
+        self.decimal = self._combo(self.DECIMALS, remembered.get("decimal"))
+        self.header = self._combo(self.HEADERS, remembered.get("header"))
+        self.skip_rows = QtWidgets.QSpinBox()
+        self.skip_rows.setRange(0, 1000)
+        self.skip_rows.setValue(int(remembered.get("skip_rows", 0) or 0))
+        self.skip_rows.setToolTip(
+            "Lines to ignore at the start of the file, e.g., a title.\n"
+            "Blank lines and lines starting with # are ignored anyway."
+        )
+        grid.addWidget(QtWidgets.QLabel("Delimiter:"), 0, 0)
+        grid.addWidget(self.delimiter, 0, 1)
+        grid.addWidget(QtWidgets.QLabel("Decimal separator:"), 0, 2)
+        grid.addWidget(self.decimal, 0, 3)
+        grid.addWidget(QtWidgets.QLabel("Column names:"), 1, 0)
+        grid.addWidget(self.header, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Skip lines:"), 1, 2)
+        grid.addWidget(self.skip_rows, 1, 3)
+        layout.addWidget(reading)
+
+        # preview
+        self.preview = QtWidgets.QTableWidget()
+        self.preview.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.preview.setMinimumHeight(160)
+        self.preview_error = QtWidgets.QLabel()
+        self.preview_error.setWordWrap(True)
+        self.preview_error.setVisible(False)
+        layout.addWidget(self.preview, 1)
+        layout.addWidget(self.preview_error)
+
+        # column mapping
+        mapping = QtWidgets.QGroupBox("Columns")
+        grid = QtWidgets.QGridLayout(mapping)
+        self.columns = {}
+        self.values = {}
+        self.units = {}
+        half = (len(io.TEXT_IMPORT_FIELDS) + 1) // 2
+        remembered_values = remembered.get("values") or {}
+        if not isinstance(remembered_values, dict):
+            remembered_values = {}
+        for i, field in enumerate(io.TEXT_IMPORT_FIELDS):
+            row, col = i % half, 4 * (i // half)
+            label = self.FIELD_LABELS[field]
+            if field in io.TEXT_REQUIRED_FIELDS:
+                label += " (required)"
+            grid.addWidget(QtWidgets.QLabel(f"{label}:"), row, col)
+            combo = lib_qt.TailElidedComboBox(max_chars=28)
+            combo.setMinimumWidth(180)
+            combo.currentIndexChanged.connect(self._on_column_changed)
+            self.columns[field] = combo
+            grid.addWidget(combo, row, col + 1)
+            if field in io.TEXT_VALUE_FIELDS:
+                value = self._value_box(field, remembered_values.get(field))
+                self.values[field] = value
+                grid.addWidget(value, row, col + 2)
+            if field in io.TEXT_LENGTH_FIELDS:
+                units = self.UNIT_LABELS
+                if field in ("z", "lpz"):  # no camera pixels along z
+                    units = units[:2]
+                unit = self._combo(units, "nm")
+                unit.currentIndexChanged.connect(self._update_extent)
+                self.units[field] = unit
+                grid.addWidget(unit, row, col + 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(5, 1)
+        layout.addWidget(mapping)
+
+        # frames, pixel size, other columns
+        form = QtWidgets.QFormLayout()
+        form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint
+        )
+        self.first_frame = QtWidgets.QComboBox()
+        self.first_frame.addItems(["0", "1"])
+        self.first_frame.setCurrentIndex(
+            1 if remembered.get("first_frame") == 1 else 0
+        )
+        self.first_frame.setToolTip(
+            "The number of the first camera frame in the file: 0 if its\n"
+            "frames count from 0 (e.g., Picasso, PyME, DECODE), 1 if from\n"
+            "1 (e.g., ThunderSTORM, SMAP)."
+        )
+        form.addRow("First frame in the file:", self.first_frame)
+        self.pixelsize = QtWidgets.QDoubleSpinBox()
+        self.pixelsize.setRange(0.01, 10000)
+        self.pixelsize.setDecimals(2)
+        self.pixelsize.setSuffix(" nm")
+        self.pixelsize.setValue(pixelsize)
+        self.pixelsize.setToolTip(
+            "Camera pixel size: sets the field of view and converts\n"
+            "columns given in camera pixels."
+        )
+        self.pixelsize.valueChanged.connect(self._update_extent)
+        form.addRow("Camera pixel size:", self.pixelsize)
+        self.keep_other = QtWidgets.QCheckBox("Keep the other numeric columns")
+        self.keep_other.setChecked(
+            bool(remembered.get("keep_other_columns", True))
+        )
+        form.addRow(self.keep_other)
+        self.extent = QtWidgets.QLabel()
+        self.extent.setWordWrap(True)
+        form.addRow(self.extent)
+        layout.addLayout(form)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        for widget in (self.delimiter, self.decimal, self.header):
+            widget.currentIndexChanged.connect(self._read_preview)
+        self.skip_rows.valueChanged.connect(self._read_preview)
+        self._read_preview(first=True)
+        self.resize(760, 680)
+
+    def _value_box(self, field: str, value) -> QtWidgets.QAbstractSpinBox:
+        """Spin box of the one value of ``field`` for all localizations,
+        shown when ``ONE_VALUE`` is chosen: a whole frame >= 0 or a
+        positive precision (in the unit of the row)."""
+        if field == "frame":
+            box = QtWidgets.QSpinBox()
+            box.setRange(0, 2**31 - 1)
+            box.setToolTip("Picasso's frame of every localization.")
+        else:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setDecimals(3)
+            box.setRange(0.001, 1e6)  # precisions must be positive
+            box.setToolTip(
+                "Localization precision of every localization, in the unit\n"
+                "on the right; it must be positive."
+            )
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            box.setValue(value)
+        else:
+            box.setValue(self.DEFAULT_VALUES[field])
+        policy = box.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)  # the grid stays put
+        box.setSizePolicy(policy)
+        box.setVisible(False)
+        return box
+
+    def _on_column_changed(self, *_) -> None:
+        """Show the value boxes of ``ONE_VALUE`` rows; update the
+        coordinate ranges and OK."""
+        for field, box in self.values.items():
+            box.setVisible(
+                self.columns[field].currentData() == self.VALUE_ITEM
+            )
+        self._update_extent()
+
+    @staticmethod
+    def _combo(items, value) -> QtWidgets.QComboBox:
+        """Combo box of ``(label, value)`` items with ``value``
+        selected (the first item if no item has it)."""
+        combo = QtWidgets.QComboBox()
+        for label, data in items:
+            combo.addItem(label, data)
+        for i, (_, data) in enumerate(items):
+            if data == value and type(data) is type(value):
+                combo.setCurrentIndex(i)
+                break
+        return combo
+
+    def reading_options(self) -> dict:
+        """How the table is read (``io.read_text_table`` keywords)."""
+        return {
+            "delimiter": self.delimiter.currentData(),
+            "header": self.header.currentData(),
+            "skip_rows": self.skip_rows.value(),
+            "decimal": self.decimal.currentData(),
+        }
+
+    def mapping(
+        self,
+    ) -> tuple[dict[str, str], dict[str, float], dict[str, str]]:
+        """The chosen columns, values and units, see
+        ``io.import_text``."""
+        columns = {}
+        values = {}
+        for field, combo in self.columns.items():
+            data = combo.currentData()
+            if data == self.VALUE_ITEM:
+                values[field] = self.values[field].value()
+            elif isinstance(data, str):
+                columns[field] = data
+        units = {
+            field: self.units[field].currentData()
+            for field in (*columns, *values)
+            if field in self.units
+        }
+        return columns, values, units
+
+    def missing(self) -> list[str]:
+        """Required Picasso columns given neither a column nor a
+        value."""
+        columns, values, _ = self.mapping()
+        return [
+            field
+            for field in io.TEXT_REQUIRED_FIELDS
+            if field not in columns and field not in values
+        ]
+
+    def options(self) -> dict:
+        """Keywords of ``io.import_text`` (except ``pixelsize``)."""
+        columns, values, units = self.mapping()
+        return {
+            **self.reading_options(),
+            "columns": columns,
+            "values": values,
+            "units": units,
+            "first_frame": int(self.first_frame.currentText()),
+            "keep_other_columns": self.keep_other.isChecked(),
+        }
+
+    def _read_preview(self, *_, first: bool = False) -> None:
+        """Read the first rows with the current reading options, show
+        them and offer their columns; keep the chosen columns that are
+        still there and the chosen values, detect the others (or take
+        the remembered mapping when the dialog opens)."""
+        try:
+            with warnings.catch_warnings():
+                # rows that do not fit the header: the preview shows it
+                warnings.simplefilter("ignore", pd.errors.ParserWarning)
+                table = io.read_text_table(
+                    self.path,
+                    nrows=self.PREVIEW_ROWS,
+                    **self.reading_options(),
+                )
+        except Exception as error:  # noqa: BLE001 - shown in the dialog
+            self.table = None
+            self.preview.clear()
+            self.preview.setRowCount(0)
+            self.preview.setColumnCount(0)
+            self.preview_error.setText(f"Could not read the file: {error}")
+            self.preview_error.setVisible(True)
+            names = []
+        else:
+            self.table = table
+            self.preview_error.setVisible(False)
+            self._fill_preview(table)
+            names = list(table.columns)
+
+        values = set()  # fields given one value
+        if first:
+            remembered_columns = self._remembered.get("columns") or {}
+            remembered_values = self._remembered.get("values") or {}
+            if (
+                isinstance(remembered_columns, dict)
+                and isinstance(remembered_values, dict)
+                and (remembered_columns or remembered_values)
+                and all(name in names for name in remembered_columns.values())
+            ):
+                columns = dict(remembered_columns)
+                values = set(remembered_values) & set(self.values)
+                units = dict(self._remembered.get("units") or {})
+            else:
+                columns, units = io.guess_text_columns(names)
+        else:
+            previous, previous_values, previous_units = self.mapping()
+            columns, units = io.guess_text_columns(names)
+            values = set(previous_values)
+            for field in values:
+                columns.pop(field, None)
+            for field, name in previous.items():
+                if name in names:
+                    columns[field] = name
+            units.update(
+                {
+                    field: unit
+                    for field, unit in previous_units.items()
+                    if field in values or previous.get(field) in names
+                }
+            )
+        for field, combo in self.columns.items():
+            combo.blockSignals(True)
+            combo.clear()
+            if field in io.TEXT_REQUIRED_FIELDS:
+                combo.addItem(self.CHOOSE, None)
+            else:
+                combo.addItem(self.NOT_USED, None)
+            if field in self.values:
+                combo.addItem(self.ONE_VALUE, self.VALUE_ITEM)
+            for name in names:
+                combo.addItem(name, name)
+            index = 0
+            if field in values:
+                index = combo.findData(self.VALUE_ITEM)
+            elif columns.get(field) in names:
+                index = (
+                    names.index(columns[field]) + combo.count() - len(names)
+                )
+            combo.setCurrentIndex(max(index, 0))
+            combo.blockSignals(False)
+            if field in self.units and field in units:
+                unit_combo = self.units[field]
+                index = unit_combo.findData(units[field])
+                if index >= 0:
+                    unit_combo.setCurrentIndex(index)
+        self._on_column_changed()
+
+    def _fill_preview(self, table: pd.DataFrame) -> None:
+        """Show ``table`` in the preview."""
+        self.preview.clear()
+        self.preview.setColumnCount(len(table.columns))
+        self.preview.setRowCount(len(table))
+        self.preview.setHorizontalHeaderLabels(list(table.columns))
+        for j, name in enumerate(table.columns):
+            for i, value in enumerate(table[name].to_numpy()):
+                self.preview.setItem(
+                    i, j, QtWidgets.QTableWidgetItem(str(value))
+                )
+        self.preview.resizeColumnsToContents()
+
+    def _update_extent(self, *_) -> None:
+        """Show the range of x and y (nm) in the preview, which reveals
+        a wrong unit, and allow OK only if every required Picasso column
+        has a column or a value."""
+        columns, _, units = self.mapping()
+        missing = self.missing()
+        ok = self.table is not None and not missing
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setEnabled(ok)
+        if self.table is None:
+            self.extent.setText("")
+            return
+        if missing:
+            labels = ", ".join(self.FIELD_LABELS[f] for f in missing)
+            self.extent.setText(
+                f"Choose a column (or, for frame and precisions, one value) "
+                f"for: {labels}."
+            )
+            if "x" not in columns or "y" not in columns:
+                return
+        factors = {"nm": 1.0, "um": 1000.0, "px": self.pixelsize.value()}
+        ranges = []
+        for field in ("x", "y"):
+            values = pd.to_numeric(self.table[columns[field]], errors="coerce")
+            values = values.to_numpy(dtype=np.float64)
+            values = values[np.isfinite(values)] * factors[units[field]]
+            if not len(values):
+                ranges.append(f"{field}: no numbers")
+            else:
+                ranges.append(
+                    f"{field}: {values.min():,.1f} to {values.max():,.1f} nm"
+                )
+        text = f"In the first {len(self.table)} rows: " + ", ".join(ranges)
+        if missing:
+            text = self.extent.text() + " " + text
+        self.extent.setText(text + ".")
+
+    @classmethod
+    def get_options(
+        cls,
+        path: str,
+        pixelsize: float,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> tuple[float, dict] | None:
+        """Ask how to import ``path`` (see the class); remember the
+        answer in the user settings.
+
+        Returns
+        -------
+        tuple or None
+            ``(pixelsize, options)``, ``options`` being the keywords of
+            ``io.import_text`` except ``pixelsize``; None if canceled.
+        """
+        settings = io.load_user_settings()
+        remembered = None
+        if isinstance(settings["Render"], dict):
+            remembered = settings["Render"].get(TEXT_IMPORT_SETTINGS_KEY)
+        dialog = cls(path, pixelsize, remembered, parent)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        options = dialog.options()
+        if isinstance(settings["Render"], dict):
+            settings["Render"][TEXT_IMPORT_SETTINGS_KEY] = dict(options)
+            io.save_user_settings(settings)
+        return dialog.pixelsize.value(), options
+
+
 def _read_locs_file(
     path: str,
     pixelsize: float | None = None,
     progress: lib.Progress | Literal["console"] | None = None,
     *,
     average_traces: bool = False,
+    text_options: dict | None = None,
+    precision: float | None = None,
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Read localizations and metadata from a given path, either Picasso
-    (.hdf5), ThunderSTORM (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf) or
-    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv) format.
+    (.hdf5), ThunderSTORM (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf),
+    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv) format or any text table
+    (with ``text_options``).
 
     Contains no GUI code, so it can run on a background thread, see
     ``LocsLoadWorker``.
@@ -12710,6 +13212,15 @@ def _read_locs_file(
     average_traces : bool, optional
         Whether to read one localization per MINFLUX trace (pyMINFLUX
         files only, see ``io.import_minflux``). Default is False.
+    text_options : dict or None, optional
+        If given, ``path`` is a text table read with ``io.import_text``
+        and these keywords (see ``TextImportDialog.options``). Default
+        is None.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of a SMAP or
+        PyME file that stores none (see ``io.import_smap``,
+        ``io.import_pyme``); such a file raises
+        ``io.MissingPrecisionError`` without it. Default is None.
 
     Returns
     -------
@@ -12718,6 +13229,8 @@ def _read_locs_file(
     info : list of dict
         Loaded metadata.
     """
+    if text_options is not None:  # text table with a column mapping
+        return io.import_text(path, pixelsize=pixelsize, **text_options)
     if path.endswith(".hdf5"):  # standard Picasso localization file
         return io.load_locs(path, pixelsize=pixelsize, progress=progress)
     elif io.is_minflux_file(path):  # pyMINFLUX .pmx or MINFLUX .csv
@@ -12725,13 +13238,14 @@ def _read_locs_file(
     elif path.endswith(".csv"):  # ThunderSTORM localization file
         return io.import_ts(path, pixelsize)
     elif path.endswith(".mat"):  # SMAP localization file
-        return io.import_smap(path, pixelsize)
+        return io.import_smap(path, pixelsize, precision=precision)
     elif io.is_pyme_file(path):  # PyME localization file
-        return io.import_pyme(path, pixelsize)
+        return io.import_pyme(path, pixelsize, precision=precision)
     raise ValueError(
         "Unsupported file format. Please load a .hdf5 (Picasso), "
         ".csv (ThunderSTORM), _sml.mat (SMAP), .h5r/.hdf (PyME) or "
-        ".pmx/.csv (MINFLUX) file."
+        ".pmx/.csv (MINFLUX) file, or a text table (.csv, .tsv, .txt, "
+        ".dat)."
     )
 
 
@@ -12757,6 +13271,8 @@ def _read_locs_channels(
     progress: lib.Progress | Literal["console"] | None = None,
     *,
     average_traces: bool = False,
+    text_options: dict | None = None,
+    precision: float | None = None,
 ) -> list[tuple[str, pd.DataFrame, list[dict]]]:
     """Read the channel(s) stored in a localization file, see
     ``_read_locs_file``. A PyME file holds one channel per ``probe``
@@ -12772,8 +13288,15 @@ def _read_locs_channels(
         file ``<base>_<fluorophore><ext>``.
     """
     locs, info = _read_locs_file(
-        path, pixelsize, progress=progress, average_traces=average_traces
+        path,
+        pixelsize,
+        progress=progress,
+        average_traces=average_traces,
+        text_options=text_options,
+        precision=precision,
     )
+    if text_options is not None:
+        return [(path, locs, info)]
     if io.is_pyme_file(path):
         return io.split_pyme_channels(path, locs, info)
     if io.is_minflux_file(path):
@@ -12842,6 +13365,15 @@ class LocsLoadWorker(QtCore.QObject):
     average_traces : bool, optional
         Whether to load one localization per MINFLUX trace from
         pyMINFLUX files (see ``io.import_minflux``). Default is False.
+    text_options : dict or None, optional
+        Path -> keywords of ``io.import_text`` for the text tables among
+        the jobs (see ``TextImportDialog``). Default is None.
+    precisions : dict or None, optional
+        Path -> localization precision (nm) of every localization, for
+        SMAP and PyME files that store none. A file that needs one but
+        has none here is reported via ``precision_needed`` (not
+        ``failed``), so the GUI can ask for it and load the file again.
+        Default is None.
     """
 
     progress = QtCore.pyqtSignal(int, str)  # index, filename
@@ -12854,6 +13386,8 @@ class LocsLoadWorker(QtCore.QObject):
     loaded = QtCore.pyqtSignal(str, object, object, object)
     failed = QtCore.pyqtSignal(str, str)  # path, error message
     warned = QtCore.pyqtSignal(str, str)  # path, warning message(s)
+    # the file stores no localization precision: path, pixel size
+    precision_needed = QtCore.pyqtSignal(str, object)
     finished = QtCore.pyqtSignal()
 
     def __init__(
@@ -12861,10 +13395,14 @@ class LocsLoadWorker(QtCore.QObject):
         jobs: list[tuple[str, float | None]],
         *,
         average_traces: bool = False,
+        text_options: dict[str, dict] | None = None,
+        precisions: dict[str, float] | None = None,
     ) -> None:
         super().__init__()
         self.jobs = jobs
         self.average_traces = average_traces
+        self.text_options = text_options or {}
+        self.precisions = precisions or {}
         self._canceled = False
         # read here, on the GUI thread, as it may write the settings
         self.dropped_percent = dropped_locs_warning_setting()
@@ -12898,9 +13436,14 @@ class LocsLoadWorker(QtCore.QObject):
                 pixelsize,
                 progress=_LoadProgress(self),
                 average_traces=self.average_traces,
+                text_options=self.text_options.get(path),
+                precision=self.precisions.get(path),
             )
         except _LoadCanceledError:
             raise
+        except io.MissingPrecisionError:
+            self.precision_needed.emit(path, pixelsize)
+            return None
         except io.NoMetadataFileError:
             self.failed.emit(
                 path,
@@ -13211,8 +13754,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_thread = None
         self._load_worker = None
         self._load_progress = None
-        # (jobs, on_finished, average_traces) requested while busy
+        # (jobs, on_finished, average_traces, text_options, precisions)
+        # requested while busy
         self._load_queue = []
+        # (path, pixelsize) of the files of the current load that store
+        # no localization precision, asked for when the load is done
+        self._load_precision_needed = []
         self._load_callback = None
         self._load_fit_in_view = True
         self._load_index = 0  # file currently being read
@@ -13542,10 +14089,22 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             if average_traces is None:  # canceled by the user
                 paths = [path for path in paths if path not in minflux]
                 average_traces = False
+        # how to read text tables of other software (column mapping)
+        text_options = {}
+        text_paths = [path for path in paths if _is_text_table(path)]
+        if text_paths:
+            text_options = self._prompt_text_options(text_paths)
+            paths = [
+                path
+                for path in paths
+                if path not in text_paths or path in text_options
+            ]
         jobs = []
         for path in paths:
             if path in minflux:
                 pixelsize = None
+            elif path in text_options:
+                pixelsize, _ = text_options[path]
             elif (
                 path.endswith((".csv", ".mat"))
                 or (io.is_pyme_file(path) and io.pyme_pixelsize(path) is None)
@@ -13559,20 +14118,77 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             jobs.append((path, pixelsize))
         if not jobs:
             return
+        text_options = {path: opts for path, (_, opts) in text_options.items()}
         if self._load_thread is not None:
             # a load is running; start this one when that one is done
-            self._load_queue.append((jobs, on_finished, average_traces))
+            self._load_queue.append(
+                (jobs, on_finished, average_traces, text_options)
+            )
             return
-        self._start_load(jobs, on_finished, average_traces)
+        self._start_load(jobs, on_finished, average_traces, text_options)
+
+    def _prompt_text_options(
+        self, paths: list[str]
+    ) -> dict[str, tuple[float, dict]]:
+        """Ask how to import the text tables ``paths`` (see
+        ``TextImportDialog``). A file whose column names are those of
+        the file asked about before is imported the same way without
+        asking again.
+
+        Returns
+        -------
+        dict
+            Path -> ``(pixelsize, options)`` for each file to import;
+            files the user canceled are left out.
+        """
+        answers = {}
+        last = None  # (column names, pixelsize, options)
+        for path in paths:
+            if last is not None:
+                names, pixelsize, options = last
+                reading = {
+                    key: options[key]
+                    for key in ("delimiter", "header", "skip_rows", "decimal")
+                }
+                try:
+                    same = (
+                        list(io.read_text_table(path, nrows=1, **reading))
+                        == names
+                    )
+                except Exception:  # noqa: BLE001 - asked below
+                    same = False
+                if same:
+                    answers[path] = (pixelsize, options)
+                    continue
+            answer = TextImportDialog.get_options(
+                path, self.default_pixelsize(), parent=self
+            )
+            if answer is None:  # canceled: skip this file
+                continue
+            pixelsize, options = answer
+            reading = {
+                key: options[key]
+                for key in ("delimiter", "header", "skip_rows", "decimal")
+            }
+            try:
+                names = list(io.read_text_table(path, nrows=1, **reading))
+            except Exception:  # noqa: BLE001 - reported when loaded
+                names = None
+            last = (names, pixelsize, options) if names else None
+            answers[path] = answer
+        return answers
 
     def _start_load(
         self,
         jobs: list[tuple[str, float | None]],
         on_finished: Callable | None,
         average_traces: bool = False,
+        text_options: dict[str, dict] | None = None,
+        precisions: dict[str, float] | None = None,
     ) -> None:
         """Read the given ``(path, pixelsize)`` jobs on a background
-        thread, see ``LocsLoadWorker`` (also for ``average_traces``)."""
+        thread, see ``LocsLoadWorker`` (also for ``average_traces``,
+        ``text_options`` and ``precisions``)."""
         self._load_fit_in_view = len(self.locs) == 0
         self._load_callback = on_finished
         self._load_index = 0
@@ -13596,7 +14212,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_progress = progress
 
         thread = QtCore.QThread(self)
-        worker = LocsLoadWorker(jobs, average_traces=average_traces)
+        worker = LocsLoadWorker(
+            jobs,
+            average_traces=average_traces,
+            text_options=text_options,
+            precisions=precisions,
+        )
         worker.moveToThread(thread)
         self._load_thread = thread
         self._load_worker = worker
@@ -13608,6 +14229,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         worker.loaded.connect(self._on_locs_loaded)
         worker.failed.connect(self._on_load_failed)
         worker.warned.connect(self._on_load_warned)
+        worker.precision_needed.connect(self._on_load_precision_needed)
         worker.finished.connect(self._on_load_finished)
         # direct connection so that the flag is set immediately; the
         # worker thread is busy in run() and would not service a queued
@@ -13690,9 +14312,53 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             f"While loading {os.path.basename(path)}:\n{message}",
         )
 
+    def _on_load_precision_needed(self, path: str, pixelsize) -> None:
+        """Remember a file that stores no localization precision; the
+        user is asked for one once the load is done (a modal dialog now
+        would deliver the next file's ``loaded`` in the middle of
+        ``add``, see ``_reconcile_pixelsizes``)."""
+        self._load_precision_needed.append((path, pixelsize))
+
+    def _prompt_precision(self, path: str) -> float | None:
+        """Ask for the localization precision (nm) of every localization
+        of a file that stores none (see ``io.MissingPrecisionError``).
+        None if canceled."""
+        precision, ok = QtWidgets.QInputDialog.getDouble(
+            self,
+            "Localization precision",
+            f"{os.path.basename(path)} stores no localization precision,\n"
+            "which Picasso requires. Enter one value for all "
+            "localizations (nm):",
+            value=10.0,
+            min=0.001,  # must be positive
+            max=1e6,
+            decimals=3,
+        )
+        return precision if ok else None
+
+    def _retry_with_precision(self) -> None:
+        """Ask for the localization precision of the files of the last
+        load that store none and load them again with it; canceled
+        files are skipped."""
+        needed = self._load_precision_needed
+        self._load_precision_needed = []
+        jobs = []
+        precisions = {}
+        for path, pixelsize in needed:
+            precision = self._prompt_precision(path)
+            if precision is None:
+                continue
+            jobs.append((path, pixelsize))
+            precisions[path] = precision
+        if jobs:
+            self._load_queue.append((jobs, None, False, None, precisions))
+
     def _on_load_finished(self) -> None:
         """Render the loaded files and tear the worker thread down."""
         n_loaded = len(self.locs)
+        canceled = (
+            self._load_worker is not None and self._load_worker._canceled
+        )
         self._finish_load()
         if n_loaded:  # if loading was successful
             self._show_added_channels(self._load_fit_in_view)
@@ -13700,9 +14366,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_callback = None
         if callback is not None and n_loaded:
             callback()
+        if canceled:  # do not ask about files of a canceled load
+            self._load_precision_needed = []
+        elif self._load_precision_needed:
+            self._retry_with_precision()
         if self._load_queue:  # files requested while this load ran
-            jobs, on_finished, average_traces = self._load_queue.pop(0)
-            self._start_load(jobs, on_finished, average_traces)
+            self._start_load(*self._load_queue.pop(0))
 
     def _show_added_channels(self, first: bool) -> None:
         """Render newly added channels.
@@ -13931,6 +14600,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         has stopped. Called before the window is destroyed, because
         destroying a running QThread aborts the process."""
         self._load_queue = []
+        self._load_precision_needed = []
         if self._load_worker is not None:
             self._load_worker.cancel()
         if self._load_thread is not None:
@@ -16234,8 +16904,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         """When a file is dropped onto the window, if the file ends with
         ``.hdf5`` (or is a PyME ``.h5r``/``.hdf`` or pyMINFLUX ``.pmx``
-        file), try loading localizations. If it ends with ``.txt``, try
-        loading a fov file. If it ends with ``.yaml``, try loading pick
+        file), try loading localizations. Text tables (``.csv``,
+        ``.tsv``, ``.dat``, several ``.txt``) are opened as
+        localizations, too (see ``TextImportDialog``). A single ``.txt``
+        is loaded as a fov or drift file if it is one, else as
+        localizations. If it ends with ``.yaml``, try loading pick
         regions. If it is a single ``.png`` or ``.tif`` image, overlay it
         (see ``ImageOverlayDialog``)."""
         urls = event.mimeData().urls()
@@ -16259,17 +16932,16 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             loaded_shape = file.get("Shape", None)
             if loaded_shape in lib.PICK_SHAPES + (io._MIXED_PICKS_SHAPE,):
                 self.load_picks(paths[0])
-        if extensions == [".csv"]:  # one csv: ThunderSTORM or MINFLUX
+        if extensions == [".mat"]:  # just one mat dropped, SMAP
             self.add_multiple(paths)
-        elif extensions == [".mat"]:  # just one mat dropped, SMAP
-            self.add_multiple(paths)
-        else:
+        elif extensions != [".txt"]:  # a single .txt is handled above
             paths = [
                 path
                 for path, ext in zip(paths, extensions)
                 if ext == ".hdf5"
                 or ext in io.PYME_EXTENSIONS
                 or ext in io.MINFLUX_EXTENSIONS
+                or ext in io.TEXT_EXTENSIONS  # incl. ThunderSTORM, MINFLUX
             ]
             self.add_multiple(paths)
 
@@ -16601,10 +17273,16 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Tries to load a single .txt file that contains either FOV
         coordinates or is a drift correction file (both in nm; files
         written before Picasso 1.0 are in camera pixels and converted
-        with the camera pixel size of the channels' metadata)."""
+        with the camera pixel size of the channels' metadata). Any other
+        table is opened as localizations (see ``TextImportDialog``)."""
         try:
             data = np.loadtxt(path)
         except ValueError:
+            data = None
+        if data is None or not (
+            data.shape == (4,) or (data.ndim == 2 and data.shape[1] in [2, 3])
+        ):
+            self.add_multiple([path])
             return
         if data.shape == (4,):  # try loading FOV
             fov = self.read_fov_file(path)
@@ -23162,9 +23840,13 @@ class Window(QtWidgets.QMainWindow):
 
     def open_file_dialog(self) -> None:
         """Open localizations file(s): Picasso (.hdf5), ThunderSTORM
-        (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf) or MINFLUX (.pmx,
-        .csv)."""
-        file_filter = "Localizations (*.hdf5 *.csv *.mat *.h5r *.hdf *.pmx)"
+        (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf), MINFLUX (.pmx,
+        .csv) or text tables of any software (.csv, .tsv, .txt, .dat,
+        see ``TextImportDialog``)."""
+        file_filter = (
+            "Localizations (*.hdf5 *.csv *.tsv *.txt *.dat *.mat *.h5r *.hdf"
+            " *.pmx);;Text tables (*.csv *.tsv *.txt *.dat)"
+        )
         if self.pwd == []:
             paths, ext = QtWidgets.QFileDialog.getOpenFileNames(
                 self, "Add localizations", filter=file_filter

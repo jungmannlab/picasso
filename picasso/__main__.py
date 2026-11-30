@@ -65,6 +65,136 @@ def _csv2hdf(path: str, pixelsize: float) -> None:
     print("Complete.")
 
 
+def _text_assignments(pairs: list[str] | None, option: str) -> dict:
+    """``{name: value}`` from ``name=value`` command-line arguments, see
+    ``_text2hdf``."""
+    result = {}
+    for pair in pairs or []:
+        name, sep, value = pair.partition("=")
+        if not sep or not name.strip() or not value.strip():
+            raise SystemExit(
+                f"{option} takes name=value pairs, e.g., x='X (nm)'; "
+                f"got {pair!r}."
+            )
+        result[name.strip()] = value.strip()
+    return result
+
+
+#: Names of delimiters that are awkward to type in a shell.
+_TEXT_DELIMITER_NAMES = {
+    "comma": ",",
+    "tab": "\t",
+    "\\t": "\t",
+    "semicolon": ";",
+    "space": " ",
+    "whitespace": " ",
+    "pipe": "|",
+}
+
+
+def _text2hdf(
+    path: str,
+    pixelsize: float,
+    columns: list[str] | None = None,
+    values: list[str] | None = None,
+    units: list[str] | None = None,
+    first_frame: int = 0,
+    delimiter: str | None = None,
+    header: str = "auto",
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    keep_other_columns: bool = True,
+) -> None:
+    """Convert text tables of localizations (.csv, .tsv, .txt, ...)
+    written by any software to HDF5 format, mapping their columns onto
+    Picasso's, see ``picasso.io.import_text``. Each file is saved as
+    ``<base>_locs.hdf5``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the text files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    columns : list of str or None, optional
+        ``field=column`` pairs, e.g., ``["x=X (nm)", "frame=Frame"]``;
+        None detects the mapping from the column names. Default is None.
+    values : list of str or None, optional
+        ``field=value`` pairs: one value for all localizations of
+        ``frame``, ``lpx`` or ``lpy`` when the files lack the column,
+        e.g., ``["frame=0", "lpx=10", "lpy=10"]``. Default is None.
+    units : list of str or None, optional
+        ``field=unit`` pairs (unit nm, um or px) of length columns and
+        values. Default is None.
+    first_frame : int, optional
+        The number of the first frame in the files (0 or 1). Default
+        is 0.
+    delimiter : str or None, optional
+        Column delimiter (or comma, tab, semicolon, space, pipe); None
+        detects it. Default is None.
+    header : {"auto", "yes", "no"}, optional
+        Whether the first row holds the column names. Default is
+        ``"auto"``.
+    skip_rows : int, optional
+        Lines to ignore at the start of each file. Default is 0.
+    decimal : str or None, optional
+        Decimal separator; None detects it. Default is None.
+    keep_other_columns : bool, optional
+        Whether to keep the numeric columns that are not mapped. Default
+        is True.
+    """
+    from glob import glob
+
+    columns = _text_assignments(columns, "--columns") or None
+    values = _text_assignments(values, "--values") or None
+    units = _text_assignments(units, "--units") or None
+    if delimiter is not None:
+        delimiter = _TEXT_DELIMITER_NAMES.get(delimiter.lower(), delimiter)
+    header = {"auto": None, "yes": True, "no": False}[header]
+    paths = sorted(glob(path))
+    if not paths:
+        print(f"No files match {path}.")
+        return
+    import os.path
+    from .io import import_text, save_locs, FileFormatError
+
+    for path in paths:
+        try:
+            locs, info = import_text(
+                path,
+                pixelsize=pixelsize,
+                columns=columns,
+                values=values,
+                units=units,
+                first_frame=first_frame,
+                delimiter=delimiter,
+                header=header,
+                skip_rows=skip_rows,
+                decimal=decimal,
+                keep_other_columns=keep_other_columns,
+            )
+        except (FileFormatError, ValueError) as error:
+            print(f"Skipped {path}: {error}")
+            continue
+        base, ext = os.path.splitext(path)
+        out_path = base + "_locs.hdf5"
+        save_locs(out_path, locs, info)
+        mapping = ", ".join(
+            f"{field}={name!r}"
+            + (
+                f" [{info[0]['Units'][field]}]"
+                if field in info[0]["Units"]
+                else ""
+            )
+            for field, name in info[0]["Columns"].items()
+        )
+        for field, value in info[0].get("Values", {}).items():
+            unit = info[0]["Units"].get(field)
+            mapping += f", {field}={value:g}" + (f" {unit}" if unit else "")
+        print(f"Converted {path} ({len(locs)} localizations; {mapping})")
+    print("Complete.")
+
+
 def _hdf2csv(path: str) -> None:
     """Convert HDF5 localization files to CSV format (unchanged
     columns)."""
@@ -205,7 +335,9 @@ def _hdf2visp(path: str) -> None:
     print("Complete.")
 
 
-def _smap2hdf(path: str, pixelsize: float) -> None:
+def _smap2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
     """Convert SMAP _sml.mat localization files to HDF5 format.
 
     Parameters
@@ -214,6 +346,9 @@ def _smap2hdf(path: str, pixelsize: float) -> None:
         Path (unix style pattern) to the SMAP _sml.mat files.
     pixelsize : float
         Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
     """
     from glob import glob
     from tqdm import tqdm as _tqdm
@@ -221,10 +356,14 @@ def _smap2hdf(path: str, pixelsize: float) -> None:
     paths = glob(path)
     if paths:
         import os.path
-        from .io import import_smap, save_locs
+        from .io import import_smap, save_locs, MissingPrecisionError
 
         for path in _tqdm(paths, desc="Converting from SMAP"):
-            locs, info = import_smap(path, pixelsize)
+            try:
+                locs, info = import_smap(path, pixelsize, precision=precision)
+            except MissingPrecisionError as error:
+                print(f"Skipped: {error} Use --precision.")
+                continue
             base, ext = os.path.splitext(path)
             save_locs(base + "_locs.hdf5", locs, info)
     print("Complete.")
@@ -253,7 +392,11 @@ def _hdf2smap(path: str) -> None:
     print("Complete.")
 
 
-def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
+def _pyme2hdf(
+    path: str,
+    pixelsize: float | None = None,
+    precision: float | None = None,
+) -> None:
     """Convert PyME (python-microscopy) .h5r/.hdf localization files to
     HDF5 format. A file with several channels (``probe`` values) is
     saved as one file per channel, ``<base>_probe<k>_locs.hdf5``.
@@ -265,6 +408,9 @@ def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
     pixelsize : float or None, optional
         Camera pixel size in nanometers, used for files that do not
         store it. Default is None.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
     """
     from glob import glob
     from tqdm import tqdm as _tqdm
@@ -272,10 +418,19 @@ def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
     paths = glob(path)
     if paths:
         import os.path
-        from .io import import_pyme, save_locs, split_pyme_channels
+        from .io import (
+            import_pyme,
+            save_locs,
+            split_pyme_channels,
+            MissingPrecisionError,
+        )
 
         for path in _tqdm(paths, desc="Converting from PyME"):
-            locs, info = import_pyme(path, pixelsize)
+            try:
+                locs, info = import_pyme(path, pixelsize, precision=precision)
+            except MissingPrecisionError as error:
+                print(f"Skipped: {error} Use --precision.")
+                continue
             channels = split_pyme_channels(path, locs, info)
             for channel_path, locs, info in channels:
                 base, ext = os.path.splitext(channel_path)
@@ -7112,6 +7267,15 @@ def _build_parser() -> tuple[
         required=True,
     )
 
+    smap2hdf_parser.add_argument(
+        "--precision",
+        type=float,
+        help=(
+            "localization precision in nm of every localization, for files"
+            " that store none (such files are skipped without it)"
+        ),
+    )
+
     hdf2smap_parser = subparsers.add_parser(
         "hdf2smap", help="convert hdf5 to SMAP _sml.mat format"
     )
@@ -7129,6 +7293,14 @@ def _build_parser() -> tuple[
         help="camera pixel size in nm, used for files that do not store it",
         type=float,
         default=None,
+    )
+    pyme2hdf_parser.add_argument(
+        "--precision",
+        type=float,
+        help=(
+            "localization precision in nm of every localization, for files"
+            " that store none (such files are skipped without it)"
+        ),
     )
 
     hdf2pyme_parser = subparsers.add_parser(
@@ -7159,6 +7331,97 @@ def _build_parser() -> tuple[
             "'data' (default) moves the localizations next to the origin of"
             " the field of view, 'stage' keeps the absolute coordinates"
         ),
+    )
+
+    # generic text tables with a column mapping
+    text2hdf_parser = subparsers.add_parser(
+        "text2hdf",
+        help=(
+            "convert text tables of localizations (.csv, .tsv, .txt, ...)"
+            " of any software to hdf5 format, mapping their columns"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "files",
+        help="one or multiple text files specified by a unix style pattern",
+    )
+    text2hdf_parser.add_argument(
+        "-p",
+        "--pixelsize",
+        help="camera pixel size in nm",
+        type=float,
+        required=True,
+    )
+    text2hdf_parser.add_argument(
+        "--columns",
+        nargs="+",
+        metavar="FIELD=COLUMN",
+        help=(
+            "Picasso column and the column of the file it is taken from,"
+            " e.g., frame=Frame x='X (nm)' y='Y (nm)' lpx=Precision"
+            " lpy=Precision (fields: frame, x, y, z, lpx, lpy, lpz, photons,"
+            " bg, sx, sy, group; files without column names have the columns"
+            " column_1, column_2, ...). Detected from the column names if"
+            " not given. frame, x, y, lpx and lpy are required"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--values",
+        nargs="+",
+        metavar="FIELD=VALUE",
+        help=(
+            "one value for all localizations of frame, lpx or lpy if the"
+            " files have no such column, e.g., frame=0 lpx=10 lpy=10"
+            " (precisions positive, in nm unless --units says otherwise)"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--units",
+        nargs="+",
+        metavar="FIELD=UNIT",
+        help=(
+            "unit (nm, um or px) of length columns and values, e.g., x=um"
+            " y=um; by default the unit in the column name (e.g., 'x [um]'),"
+            " else nm"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--first-frame",
+        type=int,
+        default=0,
+        help=(
+            "number of the first frame in the files: 0 (default) or 1 if"
+            " frames count from 1"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--delimiter",
+        help=(
+            "column delimiter, a character or comma, tab, semicolon, space"
+            " or pipe; detected by default"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--header",
+        choices=("auto", "yes", "no"),
+        default="auto",
+        help="whether the first row holds the column names (default: auto)",
+    )
+    text2hdf_parser.add_argument(
+        "--skip-rows",
+        type=int,
+        default=0,
+        help="number of lines to ignore at the start of each file",
+    )
+    text2hdf_parser.add_argument(
+        "--decimal",
+        choices=(".", ","),
+        help="decimal separator; detected by default",
+    )
+    text2hdf_parser.add_argument(
+        "--drop-other-columns",
+        action="store_true",
+        help="do not keep the numeric columns that are not mapped",
     )
 
     # files written before Picasso 1.0 (camera pixels) to nm
@@ -7619,15 +7882,29 @@ def main():  # noqa: C901
         elif args.command == "hdf2visp":
             _hdf2visp(args.files)
         elif args.command == "smap2hdf":
-            _smap2hdf(args.files, args.pixelsize)
+            _smap2hdf(args.files, args.pixelsize, args.precision)
         elif args.command == "hdf2smap":
             _hdf2smap(args.files)
         elif args.command == "pyme2hdf":
-            _pyme2hdf(args.files, args.pixelsize)
+            _pyme2hdf(args.files, args.pixelsize, args.precision)
         elif args.command == "hdf2pyme":
             _hdf2pyme(args.files)
         elif args.command == "minflux2hdf":
             _minflux2hdf(args.files, args.average_traces, args.origin)
+        elif args.command == "text2hdf":
+            _text2hdf(
+                args.files,
+                args.pixelsize,
+                columns=args.columns,
+                values=args.values,
+                units=args.units,
+                first_frame=args.first_frame,
+                delimiter=args.delimiter,
+                header=args.header,
+                skip_rows=args.skip_rows,
+                decimal=args.decimal,
+                keep_other_columns=not args.drop_other_columns,
+            )
         elif args.command == "convert-units":
             _convert_units(args.files, args.pixelsize, args.in_place)
     else:

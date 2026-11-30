@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 26-NOV-2026 CET
+Last change: 30-NOV-2026 CET
 
 ## 1.0.0
 
@@ -26,6 +26,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Customizable keyboard shortcuts in every window (`File > Keyboard shortcuts...`), see the [documentation](https://picassosr.readthedocs.io/en/latest/others.html#keyboard-shortcuts).
 - Icons added to menu actions and buttons.
 - The sections of the long dialogs collapse and expand by clicking their header, and each dialog remembers which sections are open across sessions (`Expanded sections` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file)).
+- Added import of text tables of localizations from any software (`.csv`, `.tsv`, `.txt`, `.dat`) with a column mapping, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-open-text).
 - A Picasso window left open but unused releases its memory after 30 minutes without input. Set the time with `Release memory after idle (min)` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file) where more details are explained.
 - *Play a minigame*: long tasks offer a minigame, Serpentine, in Render's progress dialog and in Localize's status bar, see the [documentation](https://picassosr.readthedocs.io/en/latest/others.html#play-a-minigame), also for how to hide the button.
 - Removed support for Python 3.10 (Python 3.11–3.14 are supported; see the [FAQ](https://picassosr.readthedocs.io/en/latest/faq.html#faq-python-315) for why not 3.15 yet). Picasso works with pandas 2 (2.3.3 or later) and pandas 3.

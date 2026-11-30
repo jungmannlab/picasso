@@ -1454,7 +1454,7 @@ class TestPyMERoundtrip:
         path = tmp_path / "offset.hdf"
         _write_pyme_file(path, "Localizations", records, {"voxelsize.x": 0.1})
 
-        locs, info = io.import_pyme(str(path))
+        locs, info = io.import_pyme(str(path), precision=10)
         assert len(lib.ensure_sanity(locs, info)) == n
         # two camera pixels of 100 nm, in nm
         assert lib.get_from_metadata(info, lib.CANVAS_OFFSET_KEYS[0]) == 200
