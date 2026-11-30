@@ -12826,13 +12826,26 @@ class SlicerDialog(lib.Dialog):
         self.update_scene()
 
     def toggle_slicer(self) -> None:
-        """Update the main window when slicing is switched on or off."""
+        """Update the main window and the 3D view when slicing is
+        switched on or off."""
         self.window.view.update_scene()
+        self._update_3d_view()
 
     def update_scene(self, interactive: bool = False) -> None:
-        """Render the main window again if the data are sliced."""
+        """Render the main window and the 3D view again if the data
+        are sliced."""
         if self.slice_check.isChecked():
             self.window.view.update_scene(interactive=interactive)
+            self._update_3d_view(interactive=interactive)
+
+    def _update_3d_view(self, interactive: bool = False) -> None:
+        """Render the open 3D view again, which shows the sliced range
+        too (see ``rotation.ViewRotation._clip_conditions``)."""
+        window_rot = getattr(self.window, "window_rot", None)
+        if window_rot is None or not window_rot.isVisible():
+            return
+        if window_rot.view_rot.locs:
+            window_rot.view_rot.update_scene(interactive=interactive)
 
     # -- export --------------------------------------------------------
 

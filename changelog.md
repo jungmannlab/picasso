@@ -59,6 +59,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Editable appearance of the tools (e.g., picks), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/tools.html#render-tools-settings).
 - `View > Slice...` shows a continuous range of z.
 - Additionally, any numeric property can be sliced by (e.g., frame or photons), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-view.html#render-slice) ([#732](https://github.com/jungmannlab/picasso/issues/732)); thanks to @boydcpeters.
+- XYZ clipping in the 3D view, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/3d.html#render-3d-clipping) ([#734](https://github.com/jungmannlab/picasso/issues/743)); thanks to @boydcpeters
 - Per-channel contrast for multichannel data in `View > Files...`, replacing the relative intensity. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-view.html#render-channel-contrast).
 - Smooth transitions in 3D animations: the motion eases in and out and passes through the positions without sharp turns, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/3d.html#render-animation). The animation dialog stops at each position by default; *Constant speed* moves as before.
 - Faster circular picking of localizations.

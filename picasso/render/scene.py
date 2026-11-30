@@ -27,6 +27,7 @@ from .backend import (
     _get_backend,
     note_fallback,
 )
+from .geometry import to_rotation
 from .splat import _extract_render_columns
 from .overlays_qt import rgb_to_qimage
 
@@ -203,6 +204,8 @@ def render_scene(
     raw_image_cache: lib.FloatArray2D | lib.FloatArray3D | None = None,
     return_contrast_limits: bool = False,
     return_raw_image: bool = False,
+    depth_range: tuple[float, float] | None = None,
+    depth_origin: tuple[float, float, float] | None = None,
 ) -> (
     tuple[QtGui.QImage, int]
     | tuple[QtGui.QImage, int, tuple[float, float]]
@@ -350,6 +353,17 @@ def render_scene(
         If True, return the raw grayscale image of localizations (2D
         array for single-channel data, 3D array for multi-channel data).
         Default is False.
+    depth_range : tuple of float, optional
+        ``(min, max)`` depth in nm: only the localizations whose depth
+        lies within it are rendered, a slab perpendicular to the viewing
+        direction. The depth is the distance from `depth_origin` along
+        the viewing direction after the rotation `ang`, positive toward
+        the viewer. Only used with `ang`. If None (default), all
+        localizations are rendered.
+    depth_origin : tuple of float, optional
+        ``(x, y, z)`` point (nm) at depth 0, see `depth_range`. If None
+        (default), the rotation pivot: the center of `viewport` at
+        ``z = 0``.
 
     Returns
     -------
@@ -366,6 +380,10 @@ def render_scene(
         data, 3D array for multi-channel data). Only returned if
         return_raw_image is True.
     """
+    if depth_range is not None and ang is not None and raw_image_cache is None:
+        indices = _depth_indices(
+            locs, info, indices, viewport, ang, depth_range, depth_origin
+        )
     if isinstance(locs, pd.DataFrame):
         n_locs, rgb, contrast_limits, raw_image = _render_single_channel(
             locs=locs,
@@ -434,6 +452,45 @@ def render_scene(
         return qimage, n_locs, contrast_limits
     else:
         return qimage, n_locs
+
+
+def _depth_indices(
+    locs: pd.DataFrame | list[pd.DataFrame],
+    info: list[dict] | list[list[dict]],
+    indices: lib.IntArray1D | list | None,
+    viewport: tuple[tuple[float, float], tuple[float, float]] | None,
+    ang: tuple | Rotation,
+    depth_range: tuple[float, float],
+    depth_origin: tuple[float, float, float] | None,
+) -> lib.IntArray1D | list:
+    """``render_scene``'s ``indices`` narrowed to the rows within
+    ``depth_range`` (see there): one array for a single DataFrame,
+    else one per channel."""
+    single = isinstance(locs, pd.DataFrame)
+    channels = [locs] if single else list(locs)
+    if indices is None:
+        indices = [None] * len(channels)
+    elif single and not isinstance(indices, (list, tuple)):
+        indices = [indices]
+    if depth_origin is None:
+        if viewport is None:  # the whole field of view, as rendered
+            width, height = lib.field_of_view(info if single else info[0])
+            viewport = ((0.0, 0.0), (height, width))
+        (y_min, x_min), (y_max, x_max) = viewport
+        depth_origin = ((x_min + x_max) / 2, (y_min + y_max) / 2, 0.0)
+    # the rotated z of a point, see ``splat._locs_rotation_arrays``
+    row = to_rotation(ang).as_matrix()[2]
+    low, high = float(depth_range[0]), float(depth_range[1])
+    narrowed = []
+    for channel, idx in zip(channels, indices):
+        xyz = [channel[c].to_numpy(dtype=np.float64) for c in "xyz"]
+        if idx is not None:
+            idx = np.asarray(idx)
+            xyz = [values[idx] for values in xyz]
+        depth = sum(row[k] * (xyz[k] - depth_origin[k]) for k in range(3))
+        keep = (depth >= low) & (depth <= high)
+        narrowed.append(idx[keep] if idx is not None else np.flatnonzero(keep))
+    return narrowed[0] if single else narrowed
 
 
 def _render_channels(

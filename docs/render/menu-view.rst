@@ -312,7 +312,8 @@ through a 3D image layer by layer.
 - The histogram shows the distribution of the property for each channel in
   the channel's color, with the selected range shaded.
 - ``Slice Dataset`` (ticked when the dialog opens) renders only the
-  localizations in the range in the main window. The lower end of the range
+  localizations in the range in the main window and in the 3D view (see
+  :ref:`render-3d-clipping`). The lower end of the range
   is included, the upper end is not, unless it is the largest value. Closing
   the dialog shows all localizations again.
 - ``Apply`` removes the localizations outside the range from every channel

@@ -399,6 +399,8 @@ def build_animation(
     grid: GridOverlay | None = None,
     grid_bounds: tuple | None = None,
     grid_origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    depth_range: tuple[float, float] | None = None,
+    depth_origin: tuple[float, float, float] | None = None,
     progress: lib.Progress | Literal["console"] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> bool:
@@ -543,6 +545,16 @@ def build_animation(
         A point on the grid in the frame of 'locs' (nm), see
         ``picasso.render.draw_grid_3d``. Only used if 'grid' is given.
         Default is the origin.
+    depth_range : tuple of float, optional
+        ``(min, max)`` depth in nm: every frame shows only the
+        localizations within this slab perpendicular to its viewing
+        direction, i.e., the slab turns with the camera, see
+        ``render_scene``. If None (default), all localizations are
+        shown.
+    depth_origin : tuple of float, optional
+        ``(x, y, z)`` point at depth 0 in the frame of 'locs' (nm), see
+        ``render_scene``. If None (default), the center of each frame's
+        viewport at ``z = 0``.
     progress : lib.Progress, "console" or None, optional
         Progress tracker, see ``picasso.lib.Progress``: e.g. a
         ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
@@ -685,6 +697,13 @@ def build_animation(
             "(x_max, y_max, z_max))."
         )
     assert np.shape(grid_origin) == (3,), "grid_origin must have 3 values."
+    if depth_range is not None:
+        assert len(depth_range) == 2 and depth_range[0] <= depth_range[1], (
+            "depth_range must be a tuple (min, max) with min <= max."
+        )
+    assert depth_origin is None or np.shape(depth_origin) == (3,), (
+        "depth_origin must have 3 values."
+    )
     assert cancel is None or callable(cancel), "cancel must be a callable."
 
     with lib.tracked_progress(
@@ -718,6 +737,8 @@ def build_animation(
             grid=grid,
             grid_bounds=grid_bounds,
             grid_origin=grid_origin,
+            depth_range=depth_range,
+            depth_origin=depth_origin,
             progress=progress,
             cancel=cancel,
         )
@@ -755,6 +776,8 @@ def _build_animation(
     grid: GridOverlay | None = None,
     grid_bounds: tuple | None = None,
     grid_origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    depth_range: tuple[float, float] | None = None,
+    depth_origin: tuple[float, float, float] | None = None,
 ) -> bool:
     """Internal function to build an animation of rendered localizations
     given the checkpoints. See ``build_animation`` for more details;
@@ -824,6 +847,8 @@ def _build_animation(
                 single_channel_colormap=single_channel_colormap,
                 colors=colors,
                 channel_contrast=channel_contrast,
+                depth_range=depth_range,
+                depth_origin=depth_origin,
             )[0]
             qimage = qimage.scaled(
                 width,
@@ -897,6 +922,11 @@ def _build_animation(
     )
     if grid is not None:
         anim_settings["Grid kind"] = grid.kind
+    if depth_range is not None:
+        anim_settings["Depth range (nm)"] = [float(d) for d in depth_range]
+        anim_settings["Depth origin (nm)"] = (
+            None if depth_origin is None else [float(d) for d in depth_origin]
+        )
     if grid is not None and grid.kind == "grid":
         anim_settings["Grid planes"] = list(grid.planes)
         anim_settings["Grid position"] = grid.position
