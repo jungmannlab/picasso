@@ -295,25 +295,40 @@ a region or to show the same region of several datasets. These are the
 
 .. _render-slice:
 
-Slice (3D)
-----------
+Slice
+-----
 
-Shows only the localizations within a range of z, e.g., to look through the image layer by layer. Requires localizations with z coordinates.
+Shows only the localizations within a range of a property, e.g., to look
+through a 3D image layer by layer.
 
-- ``Slice thickness (nm)`` sets the z range of a slice (50 nm by default); the
-  data are divided into slices of this thickness, starting at the lowest z.
-- The slider selects the slice. The histogram shows the number of
-  localizations per slice for each channel, with the current slice in black. The color of the plotted histograms correspond to individual channels' colors.
-- ``Slice Dataset`` (ticked when the dialog opens) renders only the selected
-  slice in the main window. Closing the dialog shows all localizations again.
-- ``Export Slices`` saves every slice as a ``.tif`` image
-  (``<name>_Z000_CH001.tif``, ...), rendered with the current display
-  settings. ``Export full image`` saves the whole field of view instead of the
-  current view, and ``Export channels separate`` saves one image per channel.
+- ``Property`` selects the localization property to slice by: z if the data
+  have it, otherwise the frame. Any numeric property that all channels share
+  can be chosen, e.g., the photons or the localization precision.
+- The range starts with all values. Set it with the two-handle slider, or type
+  its ends in ``Min`` and ``Max``. Drag the bar between the handles to move the
+  range and keep its width; the main window follows while dragging.
+- ``Width`` resizes the range around its center. The arrow buttons move the
+  range up or down by its width, i.e., to the next or previous slice.
+- The histogram shows the distribution of the property for each channel in
+  the channel's color, with the selected range shaded.
+- ``Slice Dataset`` (ticked when the dialog opens) renders only the
+  localizations in the range in the main window. The lower end of the range
+  is included, the upper end is not, unless it is the largest value. Closing
+  the dialog shows all localizations again.
+- ``Apply`` removes the localizations outside the range from every channel
+  that has the property, e.g., to save only a part of a cell. The range is
+  recorded in the metadata as a filter step, as in :doc:`../filter`. *File >
+  Undo* takes it back.
+- ``Export Slices`` saves consecutive slices of the set width, from the lowest
+  value to the largest one, as ``.tif`` images (``<name>_Z000_CH001.tif``,
+  ...; for a property other than z, its name replaces the ``Z``), rendered
+  with the current display settings. ``Export full image`` saves the whole
+  field of view instead of the current view, and ``Export channels separate``
+  saves one image per channel.
 
-Slicing only changes what is rendered; picking, saving and the analyses use
-all localizations. Linked windows can share the slice position, see
-:ref:`render-link-settings`.
+Until ``Apply`` is clicked, slicing only changes what is rendered; picking,
+saving and the analyses use all localizations. Linked windows can share the sliced property and range,
+see :ref:`render-link-settings`.
 
 .. _render-3d-view:
 
@@ -377,7 +392,8 @@ Chooses which attributes the linked windows share:
   bar, grid, minimap, background and legend,
 - the shape and size of new picks, and the picks themselves (each with its
   own shape and size),
-- slicing (the slice position is matched in nm).
+- slicing (the sliced property and its range, clipped to each window's
+  values).
 
 Channel colors and visibility are never shared.
 

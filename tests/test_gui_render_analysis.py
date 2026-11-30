@@ -1425,7 +1425,7 @@ def test_export_z_slices(separate, qt_offscreen, answers, tmp_path):
     dialog.full_check.setChecked(True)
     answers.save_path(tmp_path / "stack.tif")
     dialog.export_stack()
-    n_slices = dialog.sl.maximum() + 1
+    n_slices = len(dialog.export_ranges())
     saved = _saved(tmp_path)
     if separate:  # every channel, also the hidden one
         assert len(saved) == 2 * n_slices

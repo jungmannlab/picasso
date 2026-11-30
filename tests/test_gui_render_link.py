@@ -258,7 +258,7 @@ def test_crosshair_follows_the_cursor(linked):
     assert secondary.view._link_crosshair is None
 
 
-def test_slice_position_is_matched_in_nm(qt_offscreen, tmp_path):
+def test_slice_range_is_shared(qt_offscreen, tmp_path):
     primary = gui_render.Window(plugins_loaded=True)
     _load(primary, tmp_path, "a", (128, 128), seed=0, z=True)
     group = render_link.LinkGroup(primary)
@@ -268,14 +268,20 @@ def test_slice_position_is_matched_in_nm(qt_offscreen, tmp_path):
         group.set_enabled("slicer", True)
         slicer = primary.slicer_dialog
         slicer.initialize()
-        slicer.sl.setValue(2)
+        low = slicer.value_min + 0.25 * (slicer.value_max - slicer.value_min)
+        high = slicer.value_min + 0.5 * (slicer.value_max - slicer.value_min)
+        slicer.range_slider.setValues(low, high)
         s_slicer = secondary.slicer_dialog
-        assert s_slicer.slicer_radio_button.isChecked()
-        assert s_slicer.pick_slice.value() == slicer.pick_slice.value()
-        z_min = slicer.slicermin
-        nearest = np.min(np.abs(s_slicer.bins[:-1] - z_min))
-        assert abs(s_slicer.slicermin - z_min) == pytest.approx(nearest)
+        assert s_slicer.slice_check.isChecked()
+        assert s_slicer.column == "z"
+        # the range is matched in nm, clipped to the other data's z
+        expected = min(max(low, s_slicer.value_min), s_slicer.value_max)
+        assert s_slicer.range_min == pytest.approx(expected)
+        assert s_slicer.range_max == pytest.approx(
+            min(max(high, expected), s_slicer.value_max)
+        )
         slicer.close()
+        assert not s_slicer.slice_check.isChecked()
     finally:
         for window in (primary, secondary):
             _close(window)

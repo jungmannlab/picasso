@@ -53,13 +53,3 @@ def test_update_scene_before_first_draw_uses_full_fov(view_before_draw):
 
     assert view.viewport == view.full_fov_viewport()
     assert view.viewport == [(0, 0), (HEIGHT_NM, WIDTH_NM)]
-
-
-def test_update_scene_slicer_before_first_draw_does_not_raise(
-    view_before_draw,
-):
-    """``update_scene_slicer`` shares the same fallback path."""
-    view = view_before_draw
-    assert view.viewport is None
-    view.update_scene_slicer()
-    assert view.viewport == view.full_fov_viewport()

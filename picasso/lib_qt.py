@@ -2766,6 +2766,9 @@ class RangeSlider(QtWidgets.QWidget):
     The track is linear by default; ``setLogScale`` switches it to a
     logarithmic one, which is what strongly skewed quantities (rendered
     localization densities, for instance) need to be adjustable at all.
+
+    With ``setSpanDragEnabled``, the selected span between the handles
+    can be grabbed and dragged as a whole, keeping its width.
     """
 
     valuesChanged = QtCore.pyqtSignal(float, float)
@@ -2787,8 +2790,11 @@ class RangeSlider(QtWidgets.QWidget):
         # Number of decades the track spans when logarithmic; 0 is linear.
         # See ``setLogScale``.
         self._log_decades = 0.0
-        self._pressed_handle = None  # None, "low" or "high"
+        self._pressed_handle = None  # None, "low", "high" or "span"
         self._last_handle = "low"  # the one the arrow keys move
+        self._span_drag = False  # see ``setSpanDragEnabled``
+        # where a span drag started: the press x and the values then
+        self._span_origin = (0.0, 0.0, 0.0)
         self._value_labels = ("Min", "Max")
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(
@@ -2923,6 +2929,28 @@ class RangeSlider(QtWidgets.QWidget):
         """Whether the track is logarithmic."""
         return bool(self._log_decades)
 
+    def setSpanDragEnabled(self, enabled: bool) -> None:
+        """Let the span between the handles be dragged as a whole.
+
+        When enabled, a press on the selected span (between the handles,
+        not on one) grabs both handles, which then move together, keeping
+        their distance; the arrow keys move the span, too, once it was
+        grabbed. Otherwise, such a press moves the nearer handle there.
+
+        Parameters
+        ----------
+        enabled : bool
+            True to allow dragging the span.
+        """
+        self._span_drag = bool(enabled)
+        if not self._span_drag and self._last_handle == "span":
+            self._last_handle = "low"
+
+    def isSliderDown(self) -> bool:
+        """Whether a handle (or the span) is being dragged with the
+        mouse."""
+        return self._pressed_handle is not None
+
     # -- Painting ----------------------------------------------------
 
     def sizeHint(self) -> QtCore.QSize:
@@ -2999,7 +3027,8 @@ class RangeSlider(QtWidgets.QWidget):
     # -- Interaction -------------------------------------------------
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Grab the handle nearest the click and move it there.
+        """Grab the handle nearest the click and move it there, or grab
+        the span (see ``setSpanDragEnabled``).
 
         Parameters
         ----------
@@ -3012,11 +3041,14 @@ class RangeSlider(QtWidgets.QWidget):
         x = event.position().x()
         self._pressed_handle = self._handle_at(x)
         self._last_handle = self._pressed_handle
-        self._move_handle(self._pressed_handle, x)
+        if self._pressed_handle == "span":
+            self._span_origin = (x, self._low, self._high)
+        else:
+            self._move_handle(self._pressed_handle, x)
         event.accept()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Drag the grabbed handle.
+        """Drag the grabbed handle (or span).
 
         Parameters
         ----------
@@ -3044,7 +3076,7 @@ class RangeSlider(QtWidgets.QWidget):
         event.accept()
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
-        """Move the last-touched handle with the arrow keys.
+        """Move the last-touched handle (or span) with the arrow keys.
 
         Parameters
         ----------
@@ -3063,7 +3095,12 @@ class RangeSlider(QtWidgets.QWidget):
                 if key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Down)
                 else 1
             )
-            if self._last_handle == "high":
+            if self._last_handle == "span":
+                low, high = self._low, self._high
+                self._shift_span(
+                    low, high, self._stepped(low, direction) - low
+                )
+            elif self._last_handle == "high":
                 self.setValues(
                     self._low,
                     self._stepped(self._high, direction),
@@ -3157,16 +3194,32 @@ class RangeSlider(QtWidgets.QWidget):
     def _handle_at(self, x: float) -> str:
         """The handle a click at ``x`` grabs: the one under the cursor, or
         else the one nearer to it (so clicking the bare groove moves the
-        closer handle there)."""
+        closer handle there). With span dragging enabled, a click on the
+        span between the handles grabs the span ("span")."""
         x_low = self._value_to_x(self._low)
         x_high = self._value_to_x(self._high)
         if x < x_low:
             return "low"
         if x > x_high:
             return "high"
+        half = self.HANDLE_WIDTH / 2
+        if self._span_drag and x_low + half < x < x_high - half:
+            return "span"
         return "low" if (x - x_low) <= (x_high - x) else "high"
 
+    def _shift_span(self, low: float, high: float, delta: float) -> None:
+        """Set the handles to ``low + delta`` and ``high + delta``, with
+        ``delta`` clamped so that the span stays in the track and keeps
+        its width."""
+        delta = min(max(delta, self._minimum - low), self._maximum - high)
+        self.setValues(low + delta, high + delta)
+
     def _move_handle(self, handle: str, x: float) -> None:
+        if handle == "span":
+            x0, low, high = self._span_origin
+            delta = self._x_to_value(x) - self._x_to_value(x0)
+            self._shift_span(low, high, delta)
+            return
         value = self._x_to_value(x)
         if handle == "low":
             self.setValues(value, self._high, moved="low")

@@ -215,7 +215,7 @@ CATEGORIES = (
         "slicer",
         "Slicing",
         "Slicing",
-        "Slicing on/off, slice thickness and slice position (matched in\nnm).",
+        "Slicing on/off, the sliced property and its range.",
     ),
 )
 CATEGORY_KEYS = tuple(category.key for category in CATEGORIES)
@@ -271,7 +271,7 @@ WATCHED_WIDGETS = {
     "background_legend": ("dataset_dialog", ("wbackground", "legend")),
     "slicer": (
         "slicer_dialog",
-        ("slicer_radio_button", "pick_slice", "sl"),
+        ("slice_check", "property_box"),
     ),
     **WIDGET_CATEGORIES,
 }
@@ -571,6 +571,10 @@ class LinkGroup(QtCore.QObject):
         window.dataset_dialog.channel_contrast_changed.connect(
             partial(self._on_changed, window, "channel_contrast")
         )
+        # the slicer's spin boxes and slider are updated silently
+        window.slicer_dialog.range_changed.connect(
+            partial(self._on_changed, window, "slicer")
+        )
         for key, (dialog_name, names) in WATCHED_WIDGETS.items():
             dialog = getattr(window, dialog_name)
             for name in names:
@@ -866,25 +870,23 @@ class LinkGroup(QtCore.QObject):
     def _apply_slicer(src, dst) -> None:
         s = src.slicer_dialog
         d = dst.slicer_dialog
-        # bins has at least two edges once the histogram is calculated
-        active = s.slicer_radio_button.isChecked() and len(s.bins) >= 2
+        active = s.slice_check.isChecked() and s.column is not None
         if not active:
-            d.slicer_radio_button.setChecked(False)
+            d.slice_check.setChecked(False)
             return
-        if not any(len(z) for z in d.zcoord):
-            return  # 2D data cannot be sliced
-        thickness = s.pick_slice.value()
-        if len(d.bins) < 2 or d.pick_slice.value() != thickness:
-            d.pick_slice.blockSignals(True)
-            d.pick_slice.setValue(thickness)
-            d.pick_slice.blockSignals(False)
+        if s.column not in d.available_columns():
+            return  # e.g., 2D data cannot be sliced in z
+        if d.column != s.column or not np.isfinite(d.value_min):
+            d.column = s.column  # kept by the histogram, as available
             d.calculate_histogram()
-        if len(d.bins) < 2:
-            return
-        # the bins depend on the data, so the slice is matched in nm
-        position = int(np.argmin(np.abs(d.bins[:-1] - s.slicermin)))
-        d.sl.setValue(min(position, d.sl.maximum()))
-        d.slicer_radio_button.setChecked(True)
+        # the values depend on the data, so the range is clipped to them
+        low = min(max(s.range_min, d.value_min), d.value_max)
+        high = min(max(s.range_max, low), d.value_max)
+        d.slice_check.blockSignals(True)
+        d.slice_check.setChecked(True)
+        d.slice_check.blockSignals(False)
+        d._set_range(low, high)
+        d.update_scene()
 
     # --- shared channels ----------------------------------------------
 

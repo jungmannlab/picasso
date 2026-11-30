@@ -127,7 +127,7 @@ def test_slicer_z_follows_the_channels(window):
     for i, locs in enumerate(window.view.locs):
         locs["z"] = float(i)
     window.dataset_dialog.move_channel(2, 0)
-    zcoord = window.slicer_dialog.zcoord
+    zcoord = window.slicer_dialog.channel_values("z")
     assert [z.iloc[0] for z in zcoord] == [2.0, 0.0, 1.0]
 
 

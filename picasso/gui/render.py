@@ -47,6 +47,7 @@ from sklearn.cluster import KMeans
 from .. import (
     aim,
     clusterer,
+    expression,
     g5m,
     imageprocess,
     io,
@@ -12416,294 +12417,517 @@ class ImageOverlayDialog(lib.Dialog):
 
 
 class SlicerDialog(lib.Dialog):
-    """Customize slicing 3D data in z axis.
+    """Show only the localizations within a range of a property (z by
+    default), see ``View > Slice``.
 
-    ...
+    The range is a continuous ``[range_min, range_max)``, set by a
+    two-handle slider whose span can be dragged as a whole, by the
+    minimum and maximum spin boxes, or by the width and the step
+    buttons, which move the range by its width. ``Apply`` removes the
+    localizations outside the range (see ``View.apply_slice``).
+    ``Export Slices`` saves consecutive ranges of the current width,
+    from the lowest value of the property on.
 
     Attributes
     ----------
-    bins : np.array
-        Contains bins used in plotting the histogram.
+    apply_button : QPushButton
+        Click to remove the localizations outside the range.
     canvas : FigureCanvas
-        Contains the histogram of number of locs in slices.
-    colors : list
-        Contains rgb channels for each localization channel.
+        Contains the histogram of the selected property.
+    column : str or None
+        The property (localization column) the data are sliced by, None
+        before the dialog is first opened.
     export_button : QPushButton
         Click to export slices into .tif files.
     full_check : QCheckBox
         Tick to save the whole FOV, untick to save only the current
         viewport.
-    patches : list
-        Contains plt.artists used in creating histograms.
-    pick_slice : QDoubleSpinBox
-        Contains slice thickness (nm).
+    max_box, min_box : QDoubleSpinBox
+        Upper and lower end of the shown range.
+    next_button, previous_button : QToolButton
+        Move the range up/down by its width.
+    property_box : QComboBox
+        Selects the property to slice by.
+    range_max, range_min : float
+        Upper (exclusive, unless it is the largest value of the property)
+        and lower (inclusive) end of the shown range; infinite until the
+        dialog is first opened.
+    range_slider : lib_qt.RangeSlider
+        Two-handle slider spanning the values of the property.
     separate_check : QCheckBox
-        Tick to save channels separately when exporting slice.
-    sl : QSlider
-        Points to the slice to be displayed.
-    slicer_cache : dict
-        Contains QPixmaps that have been drawn for each slice.
-    slicermax : float
-        Upper z bound of the displayed slice (nm).
-    slicermin : float
-        Lower z bound of the displayed slice (nm).
-    slicerposition : int or None
-        Current position of self.sl, None before the histogram is
-        calculated.
-    slicer_radio_button : QCheckBox
-        Tick to slice locs.
+        Tick to save channels separately when exporting slices.
+    slice_check : QCheckBox
+        Tick to render only the localizations in the range.
+    value_max, value_min : float
+        Largest and smallest value of the property across the channels.
+    width_box : QDoubleSpinBox
+        Width of the range, also the step of the step buttons and the
+        thickness of the exported slices.
     window : QMainWindow
         Instance of the main window.
-    zcoord : list
-        z coordinates of each channel of localization (nm). Added when
-        loading each channel (see View.add).
     """
+
+    # the default property, if the data have it, else the first of these
+    PREFERRED_COLUMNS = ("z", "frame", "photons")
+
+    # emitted with the new range whenever it is set, e.g., for linked
+    # windows (``range_changed`` is not emitted while exporting)
+    range_changed = QtCore.pyqtSignal(float, float)
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
         self.window = window
-        self.setWindowTitle("3D Slicer")
+        self.setWindowTitle("Slicer")
         self.setModal(False)
         self.setMinimumSize(550, 690)  # to display the histogram
         vbox = QtWidgets.QVBoxLayout(self)
         slicer_groupbox = QtWidgets.QGroupBox("Slicer Settings")
-
         vbox.addWidget(slicer_groupbox)
-        slicer_grid = QtWidgets.QGridLayout(slicer_groupbox)
-        thickness_label = QtWidgets.QLabel("Slice thickness (nm):")
-        thickness_label.setToolTip(
-            "Select the thickness of each z slice in nm."
-        )
-        slicer_grid.addWidget(thickness_label, 0, 0)
-        self.pick_slice = QtWidgets.QDoubleSpinBox()
-        self.pick_slice.setRange(0.01, 99999)
-        self.pick_slice.setValue(50)
-        self.pick_slice.setSingleStep(1)
-        self.pick_slice.setDecimals(2)
-        self.pick_slice.setKeyboardTracking(False)
-        self.pick_slice.valueChanged.connect(self.on_pick_slice_changed)
-        slicer_grid.addWidget(self.pick_slice, 0, 1)
+        grid = QtWidgets.QGridLayout(slicer_groupbox)
 
-        self.sl = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.sl.setToolTip("Select the z slice to be displayed.")
-        self.sl.setMinimum(0)
-        self.sl.setMaximum(50)
-        self.sl.setValue(25)
-        self.sl.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
-        self.sl.setTickInterval(1)
-        self.sl.valueChanged.connect(self.on_slice_position_changed)
-        slicer_grid.addWidget(self.sl, 1, 0, 1, 2)
+        property_label = QtWidgets.QLabel("Property:")
+        property_label.setToolTip(
+            "The localization property to slice the data by."
+        )
+        grid.addWidget(property_label, 0, 0)
+        self.property_box = QtWidgets.QComboBox()
+        self.property_box.setToolTip(
+            "The localization property to slice the data by; z by default."
+        )
+        self.property_box.currentTextChanged.connect(self.on_property_changed)
+        grid.addWidget(self.property_box, 0, 1, 1, 3)
+
+        def spin_box(tooltip: str) -> QtWidgets.QDoubleSpinBox:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(-1e12, 1e12)
+            box.setDecimals(2)
+            box.setKeyboardTracking(False)
+            box.setToolTip(tooltip)
+            return box
+
+        grid.addWidget(QtWidgets.QLabel("Min:"), 1, 0)
+        self.min_box = spin_box("Lower end of the shown range (inclusive).")
+        self.min_box.valueChanged.connect(self.on_min_changed)
+        grid.addWidget(self.min_box, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Max:"), 1, 2)
+        self.max_box = spin_box("Upper end of the shown range (exclusive).")
+        self.max_box.valueChanged.connect(self.on_max_changed)
+        grid.addWidget(self.max_box, 1, 3)
+
+        width_label = QtWidgets.QLabel("Width:")
+        width_label.setToolTip(
+            "Width of the shown range; the arrows move the range by its\n"
+            "width and the exported slices have this thickness."
+        )
+        grid.addWidget(width_label, 2, 0)
+        self.width_box = spin_box(width_label.toolTip())
+        self.width_box.setMinimum(0)
+        self.width_box.valueChanged.connect(self.on_width_changed)
+        grid.addWidget(self.width_box, 2, 1)
+        step_box = QtWidgets.QHBoxLayout()
+        self.previous_button = QtWidgets.QToolButton()
+        self.previous_button.setArrowType(QtCore.Qt.ArrowType.LeftArrow)
+        self.previous_button.setToolTip("Move the range down by its width.")
+        self.previous_button.clicked.connect(partial(self.step, -1))
+        step_box.addWidget(self.previous_button)
+        self.next_button = QtWidgets.QToolButton()
+        self.next_button.setArrowType(QtCore.Qt.ArrowType.RightArrow)
+        self.next_button.setToolTip("Move the range up by its width.")
+        self.next_button.clicked.connect(partial(self.step, 1))
+        step_box.addWidget(self.next_button)
+        step_box.addStretch(1)
+        grid.addLayout(step_box, 2, 2, 1, 2)
+
+        self.range_slider = lib_qt.RangeSlider()
+        self.range_slider.setSpanDragEnabled(True)
+        self.range_slider.setToolTip(
+            "Drag the handles to set the range, or the bar between them\n"
+            "to move the range."
+        )
+        self.range_slider.valuesChanged.connect(self.on_slider_changed)
+        grid.addWidget(self.range_slider, 3, 0, 1, 4)
 
         self.figure = Figure(figsize=(3, 3), constrained_layout=True)
         self.ax = self.figure.subplots()
         self.canvas = FigureCanvas(self.figure)
-        slicer_grid.addWidget(self.canvas, 2, 0, 1, 2)
+        grid.addWidget(self.canvas, 4, 0, 1, 4)
 
-        self.slicer_radio_button = QtWidgets.QCheckBox("Slice Dataset")
-        self.slicer_radio_button.setToolTip(
-            "Render the selected z slice in the main window?"
+        self.slice_check = QtWidgets.QCheckBox("Slice Dataset")
+        self.slice_check.setToolTip(
+            "Render only the localizations in the selected range in the\n"
+            "main window?"
         )
-        self.slicer_radio_button.stateChanged.connect(self.toggle_slicer)
-        slicer_grid.addWidget(self.slicer_radio_button, 3, 0)
+        self.slice_check.stateChanged.connect(self.toggle_slicer)
+        grid.addWidget(self.slice_check, 5, 0, 1, 2)
+        self.apply_button = QtWidgets.QPushButton("Apply")
+        self.apply_button.setToolTip(
+            "Remove the localizations outside the range from all channels\n"
+            "(File > Undo takes it back). The range is recorded in the\n"
+            "metadata as a filter step."
+        )
+        self.apply_button.setAutoDefault(False)
+        self.apply_button.clicked.connect(self.window.view.apply_slice)
+        grid.addWidget(self.apply_button, 5, 2, 1, 2)
 
         self.separate_check = QtWidgets.QCheckBox("Export channels separate")
         self.separate_check.setToolTip(
             "Save each channel separately when exporting slices?"
         )
-        slicer_grid.addWidget(self.separate_check, 4, 0)
+        grid.addWidget(self.separate_check, 6, 0, 1, 4)
         self.full_check = QtWidgets.QCheckBox("Export full image")
         self.full_check.setToolTip(
             "Save the full field of view when exporting slices,\n"
             "otherwise only the current viewport is saved."
         )
-        slicer_grid.addWidget(self.full_check, 5, 0)
+        grid.addWidget(self.full_check, 7, 0, 1, 4)
         self.export_button = QtWidgets.QPushButton("Export Slices")
         self.export_button.setToolTip(
-            "Save all z slices as .tif files in the selected folder."
+            "Save consecutive slices of the set width, from the lowest\n"
+            "value on, as .tif files."
         )
         self.export_button.setAutoDefault(False)
         self.export_button.clicked.connect(self.export_stack)
-        slicer_grid.addWidget(self.export_button, 6, 0)
+        grid.addWidget(self.export_button, 8, 0, 1, 2)
 
-        # slice bounds are set in on_slice_position_changed; until then
-        # slicing keeps all localizations
-        self.bins = np.array([])
-        self.patches = []
-        self.slicer_cache = {}
-        self.slicermin = -np.inf
-        self.slicermax = np.inf
-        self.slicerposition = None
+        # until the dialog is opened, slicing keeps all localizations
+        self.column = None
+        self.value_min = -np.inf
+        self.value_max = np.inf
+        self.range_min = -np.inf
+        self.range_max = np.inf
+        self._span = None  # the range drawn over the histogram
 
-    @property
-    def zcoord(self) -> list:
-        """z coordinates of each channel of the main window (an empty
-        list for a channel without z)."""
+    # -- data ---------------------------------------------------------
+
+    def available_columns(self) -> list[str]:
+        """Numeric columns that every loaded channel has, z first."""
+        all_locs = self.window.view.locs
+        if not len(all_locs):
+            return []
+        columns = [
+            name
+            for name in all_locs[0].columns
+            if pd.api.types.is_numeric_dtype(all_locs[0][name])
+            and not pd.api.types.is_bool_dtype(all_locs[0][name])
+            and all(name in locs.columns for locs in all_locs[1:])
+        ]
+        if "z" in columns:
+            columns.remove("z")
+            columns.insert(0, "z")
+        return columns
+
+    def channel_values(self, column: str | None = None) -> list:
+        """Values of ``column`` (default: the sliced property) for each
+        channel of the main window (an empty list for a channel without
+        it)."""
+        column = column or self.column
         return [
-            locs["z"] if "z" in locs.columns else []
+            locs[column] if column in locs.columns else []
             for locs in self.window.view.locs
         ]
 
+    def in_range(self, values: pd.Series | np.ndarray) -> np.ndarray:
+        """Boolean mask of the ``values`` in the shown range,
+        ``[range_min, range_max)``; ``range_max`` is inclusive when it
+        is the largest value, so that the full range shows everything.
+        """
+        values = np.asarray(values)
+        upper = (
+            values <= self.range_max
+            if self.range_max >= self.value_max
+            else values < self.range_max
+        )
+        return (values >= self.range_min) & upper
+
+    def range_condition(self) -> str:
+        """The shown range as a condition of ``picasso.expression``,
+        e.g., ``"-150.0 <= z < 100.0"`` (``<=`` at the top, too, when it
+        is the largest value, see ``in_range``)."""
+        upper = "<=" if self.range_max >= self.value_max else "<"
+        return (
+            f"{float(self.range_min)!r} <= {self.column} "
+            f"{upper} {float(self.range_max)!r}"
+        )
+
+    # -- opening and updating ------------------------------------------
+
     def initialize(self) -> None:
-        """Called when the dialog is open, calculate the histograms and
-        show the dialog."""
+        """Called when the dialog is opened: calculate the histogram,
+        slice the data and show the dialog."""
+        if not len(self.window.view.locs):
+            return
         self.calculate_histogram()
-        self.slicer_radio_button.setChecked(True)
+        self.slice_check.setChecked(True)
         self.show()
 
     def calculate_histogram(self) -> None:
-        """Calculate the histograms of z coordinates of each channel."""
-        slice_thickness = self.pick_slice.value()
-        self.ax.clear()
+        """Fill the property list and draw the histogram of the sliced
+        property for each channel, e.g., after the channels changed.
+        The shown range is kept (clipped to the values) for the same
+        property and spans all values for a new one."""
+        columns = self.available_columns()
+        current = self.column if self.column in columns else None
+        if current is None:
+            preferred = [c for c in self.PREFERRED_COLUMNS if c in columns]
+            current = (preferred or columns or [None])[0]
+        self.property_box.blockSignals(True)
+        self.property_box.clear()
+        self.property_box.addItems(columns)
+        if current is not None:
+            self.property_box.setCurrentText(current)
+        self.property_box.blockSignals(False)
+        keep_range = current == self.column
+        self._set_column(current, keep_range=keep_range)
 
-        # get colors for each channel (from dataset dialog)
-        self.colors = [
+    def on_property_changed(self, column: str) -> None:
+        """Slice by another property, over all its values."""
+        if column and column != self.column:
+            self._set_column(column, keep_range=False)
+            self.update_scene()
+
+    def _set_column(self, column: str | None, keep_range: bool) -> None:
+        """Set the sliced property: its extent, the spin boxes and the
+        slider, and draw its histogram. The shown range is kept if
+        ``keep_range``, else it spans all values."""
+        self.column = column
+        self.ax.clear()
+        self._span = None
+        values = []
+        if column is not None:
+            values = [
+                np.asarray(v, dtype=np.float64)
+                for v in self.channel_values(column)
+            ]
+        all_values = np.concatenate(values) if values else np.array([])
+        all_values = all_values[np.isfinite(all_values)]
+        if not all_values.size:
+            self.value_min = self.range_min = -np.inf
+            self.value_max = self.range_max = np.inf
+            self.canvas.draw_idle()
+            return
+        old = (self.range_min, self.range_max)
+        self.value_min = float(all_values.min())
+        self.value_max = float(all_values.max())
+        span = self.value_max - self.value_min
+        decimals = (
+            int(np.clip(3 - np.floor(np.log10(span)), 2, 6)) if span else 2
+        )
+        step = span / 100 if span else 1.0
+        for box in (self.min_box, self.max_box, self.width_box):
+            box.blockSignals(True)
+            box.setDecimals(decimals)
+            box.setSingleStep(step)
+        for box in (self.min_box, self.max_box):
+            box.setRange(self.value_min, self.value_max)
+        self.width_box.setRange(0, span)
+        for box in (self.min_box, self.max_box, self.width_box):
+            box.blockSignals(False)
+        self.range_slider.blockSignals(True)
+        self.range_slider.setRange(self.value_min, self.value_max)
+        self.range_slider.blockSignals(False)
+        if keep_range and np.isfinite(old).all():
+            low = min(max(old[0], self.value_min), self.value_max)
+            high = min(max(old[1], low), self.value_max)
+        else:
+            low, high = self.value_min, self.value_max
+        self._draw_histogram(values)
+        self._set_range(low, high)
+
+    def _draw_histogram(self, values: list[np.ndarray]) -> None:
+        """Draw the histogram of the sliced property of each channel in
+        the channel's color."""
+        colors = [
             list(self.window.dataset_dialog.legend_color(i))
             for i in range(len(self.window.dataset_dialog.colordisp_all))
         ]
-
-        # get bins, starting with minimum z and ending above maximum z,
-        # so that there is always at least one slice and every loc
-        # falls into a slice [bins[i], bins[i + 1])
-        z_all = np.hstack(self.zcoord)
-        z_min = np.amin(z_all)
-        n_slices = int((np.amax(z_all) - z_min) // slice_thickness) + 1
-        self.bins = z_min + slice_thickness * np.arange(n_slices + 1)
-
-        # plot histograms
-        self.patches = []
-        for i in range(len(self.zcoord)):
-            _, _, patches = self.ax.hist(
-                self.zcoord[i],
-                self.bins,
+        all_values = np.concatenate(values)
+        all_values = all_values[np.isfinite(all_values)]
+        bins = lib.calculate_optimal_bins(all_values, max_n_bins=200)
+        for i, channel_values in enumerate(values):
+            if not len(channel_values):
+                continue
+            self.ax.hist(
+                channel_values,
+                bins,
                 density=True,
-                facecolor=self.colors[i],
+                facecolor=colors[i] if i < len(colors) else None,
                 alpha=0.5,
             )
-            self.patches.append(patches)
-
-        self.ax.set_xlabel("Z position (nm)")
+        # the same extent as the slider's track, so the two line up
+        if self.value_max > self.value_min:
+            self.ax.set_xlim(self.value_min, self.value_max)
+        self.ax.set_xlabel("z (nm)" if self.column == "z" else self.column)
         self.ax.set_ylabel("Rel. frequency")
-        self.ax.set_title("No. of localizations per z slice")
-        # reset cache
-        self.slicer_cache = {}
+        self.ax.set_title(f"Distribution of {self.column}")
 
-        # valueChanged is not emitted if the slider value does not
-        # change, so block it and update the slice bounds explicitly
-        self.sl.blockSignals(True)
-        self.sl.setMaximum(len(self.bins) - 2)
-        self.sl.setValue((len(self.bins) - 1) // 2)
-        self.sl.blockSignals(False)
-        self.on_slice_position_changed(self.sl.value())
+    def _set_range(self, low: float, high: float) -> None:
+        """Set the shown range everywhere (spin boxes, slider, the span
+        over the histogram) without rendering."""
+        low, high = float(low), float(max(high, low))
+        self.range_min = low
+        self.range_max = high
+        widgets = (self.min_box, self.max_box, self.width_box)
+        for widget in (*widgets, self.range_slider):
+            widget.blockSignals(True)
+        try:
+            self.min_box.setValue(low)
+            self.max_box.setValue(high)
+            self.width_box.setValue(high - low)
+            self.range_slider.setValues(low, high)
+        finally:
+            for widget in (*widgets, self.range_slider):
+                widget.blockSignals(False)
+        if self._span is not None:
+            self._span.remove()
+        self._span = self.ax.axvspan(
+            low, high, facecolor="0.5", edgecolor="0.3", alpha=0.3, zorder=0
+        )
+        self.canvas.draw_idle()
+        self.range_changed.emit(low, high)
 
-    def on_pick_slice_changed(self) -> None:
-        """Modify histograms when slice thickness changes."""
-        # reset cache
-        self.calculate_histogram()
+    # -- user input ----------------------------------------------------
+
+    def on_slider_changed(self, low: float, high: float) -> None:
+        """Show the range dragged with the slider; a live preview while
+        the slider is down."""
+        self._set_range(low, high)
+        self.update_scene(interactive=self.range_slider.isSliderDown())
+
+    def on_min_changed(self, value: float) -> None:
+        """Set the lower end of the range; the upper one follows if it
+        would be below."""
+        self._set_range(value, max(value, self.range_max))
+        self.update_scene()
+
+    def on_max_changed(self, value: float) -> None:
+        """Set the upper end of the range; the lower one follows if it
+        would be above."""
+        self._set_range(min(value, self.range_min), value)
+        self.update_scene()
+
+    def on_width_changed(self, width: float) -> None:
+        """Resize the range around its center, shifted to stay within
+        the values."""
+        center = (self.range_min + self.range_max) / 2
+        low = center - width / 2
+        low = min(max(low, self.value_min), self.value_max - width)
+        self._set_range(low, low + width)
+        self.update_scene()
+
+    def step(self, direction: int) -> None:
+        """Move the range by its width, up (``direction`` 1) or down
+        (-1), stopping at the ends of the values."""
+        width = self.range_max - self.range_min
+        if not width or not np.isfinite(width):
+            return
+        low = self.range_min + direction * width
+        low = min(max(low, self.value_min), self.value_max - width)
+        self._set_range(low, low + width)
+        self.update_scene()
 
     def toggle_slicer(self) -> None:
-        """Update scene in the main window when slicing is called."""
+        """Update the main window when slicing is switched on or off."""
         self.window.view.update_scene()
 
-    def on_slice_position_changed(self, position: int) -> None:
-        """Change properties and update scene in the main window."""
-        for i in range(len(self.zcoord)):
-            for patch in self.patches[i]:
-                patch.set_facecolor(self.colors[i])
-            self.patches[i][position].set_facecolor("black")
-        self.slicerposition = position
-        self.canvas.draw()
-        self.slicermin = self.bins[position]
-        self.slicermax = self.bins[position + 1]
-        self.window.view.update_scene_slicer()
+    def update_scene(self, interactive: bool = False) -> None:
+        """Render the main window again if the data are sliced."""
+        if self.slice_check.isChecked():
+            self.window.view.update_scene(interactive=interactive)
 
-    def _export_stack_individually(self, base: str) -> None:
-        checks = self.window.dataset_dialog.checks
-        shown = [check.isChecked() for check in checks]
-        # Uncheck all
-        for check in checks:
-            check.setChecked(False)
+    # -- export --------------------------------------------------------
 
-        for j in range(len(self.window.view.locs)):
-            # load a single channel
-            self.window.dataset_dialog.checks[j].setChecked(True)
-            progress = lib.ProgressDialog(
-                "Exporting slices..", 0, self.sl.maximum(), self
+    def export_ranges(self) -> list[tuple[float, float]]:
+        """The consecutive ranges of the set width that ``Export
+        Slices`` saves, from the lowest value up to the largest one (the
+        last range includes its upper end, see ``in_range``)."""
+        width = self.range_max - self.range_min
+        if not width or not np.isfinite(width):
+            return [(self.range_min, self.range_max)]
+        n = max(1, ceil((self.value_max - self.value_min) / width))
+        edges = self.value_min + width * np.arange(n + 1)
+        return list(zip(edges[:-1], edges[1:]))
+
+    def _export_image(self) -> QtGui.QImage:
+        """Render the current slice synchronously, the full FOV or the
+        current view (see ``full_check``)."""
+        view = self.window.view
+        if self.full_check.isChecked():
+            return view.render_scene(
+                cache=False, viewport=view.full_fov_viewport()
             )
-            progress.set_value(0)
-            progress.show()
+        view.update_scene()
+        return view.qimage
 
-            # save each channel one by one
-            for i in range(self.sl.maximum() + 1):
-                self.sl.setValue(i)
-                out_path = f"{base}_Z{i:03d}_CH{j + 1:03d}.tif"
-                if self.full_check.isChecked():  # full FOV
-                    viewport = self.window.view.full_fov_viewport()
-                    qimage = self.window.view.render_scene(
-                        cache=False, viewport=viewport
-                    )
-                    gray = qimage.convertToFormat(
-                        QtGui.QImage.Format.Format_RGB16
-                    )
-                else:  # current FOV
-                    gray = self.window.view.qimage.convertToFormat(
-                        QtGui.QImage.Format.Format_RGB16
-                    )
-                gray.save(out_path)
-                progress.set_value(i)
-            progress.close()
-            self.window.dataset_dialog.checks[j].setChecked(False)
-        # show the channels that were shown before
-        for check, was_shown in zip(checks, shown):
-            check.setChecked(was_shown)
-
-    def _export_stacks_together(self, base: str) -> None:
+    def _export_slices(self, base: str, channel: str) -> None:
+        """Render and save every slice (see ``export_ranges``) of the
+        shown channels with the suffix ``channel``."""
+        ranges = self.export_ranges()
+        tag = "Z" if self.column == "z" else self.column
         progress = lib.ProgressDialog(
-            "Exporting slices..", 0, self.sl.maximum(), self
+            "Exporting slices..", 0, len(ranges), self
         )
         progress.set_value(0)
         progress.show()
-        for i in range(self.sl.maximum() + 1):
-            self.sl.setValue(i)
-            out_path = f"{base}_Z{i:03d}_CH001.tif"
-            if self.full_check.isChecked():  # full FOV
-                viewport = self.window.view.full_fov_viewport()
-                qimage = self.window.view.render_scene(
-                    cache=False, viewport=viewport
+        for i, (low, high) in enumerate(ranges):
+            self.range_min, self.range_max = low, high
+            qimage = self._export_image()
+            if self.separate_check.isChecked():
+                qimage = qimage.convertToFormat(
+                    QtGui.QImage.Format.Format_RGB16
                 )
-                qimage.save(out_path)
-            else:  # current FOV
-                self.window.view.qimage.save(out_path)
-            progress.set_value(i)
+            qimage.save(f"{base}_{tag}{i:03d}_{channel}.tif")
+            progress.set_value(i + 1)
         progress.close()
 
     def export_stack(self) -> None:
         """Save all slices as .tif files."""
-        # get filename for saving
         try:
             base, ext = os.path.splitext(self.window.view.locs_paths[0])
-        except AttributeError:
+        except (AttributeError, IndexError):
             return
-        out_path = f"{base}.tif"
         path, ext = lib.get_save_filename_ext_dialog(
-            self, "Save z slices", out_path, filter="*.tif"
+            self, "Save slices", f"{base}.tif", filter="*.tif"
         )
-        if path:
-            base, ext = os.path.splitext(path)
+        if not path:
+            return
+        base, ext = os.path.splitext(path)
+        view = self.window.view
+        shown_range = (self.range_min, self.range_max)
+        was_sliced = self.slice_check.isChecked()
+        self.slice_check.blockSignals(True)
+        self.slice_check.setChecked(True)
+        self.slice_check.blockSignals(False)
+        # each slice is read back right after it was rendered
+        async_rendering = view.async_rendering
+        view.async_rendering = False
+        checks = self.window.dataset_dialog.checks
+        shown = [check.isChecked() for check in checks]
+        try:
             # the slices are exported with the text sizes they always
-            # had, not those of the windows; the cache holds slices
-            # drawn for the screen
-            self.slicer_cache = {}
+            # had, not those of the windows
             with theme.unscaled_text():
                 if self.separate_check.isChecked():  # each channel alone
-                    self._export_stack_individually(base)
+                    for check in checks:
+                        check.setChecked(False)
+                    for j in range(len(view.locs)):
+                        checks[j].setChecked(True)
+                        self._export_slices(base, f"CH{j + 1:03d}")
+                        checks[j].setChecked(False)
                 else:  # all channels at once
-                    self._export_stacks_together(base)
-            self.slicer_cache = {}
-            self.window.view.update_scene()
+                    self._export_slices(base, "CH001")
+        finally:
+            view.async_rendering = async_rendering
+            for check, was_shown in zip(checks, shown):
+                check.setChecked(was_shown)
+            self.slice_check.blockSignals(True)
+            self.slice_check.setChecked(was_sliced)
+            self.slice_check.blockSignals(False)
+            self._set_range(*shown_range)
+            view.update_scene()
 
     def closeEvent(self, event: QtCore.QCloseEvent):
         """Unslice data."""
-        self.slicer_radio_button.setChecked(False)
+        self.slice_check.setChecked(False)
         event.accept()
 
     def reject(self, *args, **kwargs):
@@ -16771,10 +16995,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         histogram renders from: a single pyramid for a bare DataFrame,
         a list for a list of channels. None for the paths that rebuild
         channels per render (render by property, group splitting, the
-        z slicer): the renderer then builds an index on the fly."""
+        slicer): the renderer then builds an index on the fly."""
         if self.window.display_settings_dlg.render_check.isChecked():
             return None
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return None
         if len(self.locs) == 1 and "group" in self.locs[0].columns:
             return None
@@ -16801,11 +17025,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         large part of the FOV, ``spatial_index._BYPASS_COVERAGE_RATIO``)
         or unavailable — the backend then culls the whole channel
         itself. None altogether for the paths that rebuild channels per
-        render (render by property, group splitting, the z slicer),
+        render (render by property, group splitting, the slicer),
         which render whole."""
         if self.window.display_settings_dlg.render_check.isChecked():
             return None
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return None
         if len(self.locs) == 1 and "group" in self.locs[0].columns:
             return None
@@ -16830,7 +17054,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         renders straight from its buffers.
 
         Whole channels without a row selection (render by property,
-        and group splitting or the z slicer on a backend with resident
+        and group splitting or the slicer on a backend with resident
         uploads) count every row as population; the target is then
         rescaled by the in-view fraction, so a zoomed-in preview keeps
         its visible density."""
@@ -16960,7 +17184,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         channel has no pyramid, or the slicer is active, the rendered
         count (which then includes the margin ring) is reported
         instead."""
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return rendered_n
         total = 0
         for i in range(len(self.locs)):
@@ -16992,48 +17216,6 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             self._render_thread.quit()
             self._render_thread.wait()
             self._render_thread = None
-
-    def draw_scene_slicer(
-        self,
-        viewport: tuple[tuple[float, float], tuple[float, float]],
-        autoscale: bool = False,
-        use_cache: bool = False,
-        picks_only: bool = False,
-    ) -> None:
-        """Render z-sliced localizations in the given viewport and draw
-        picks, legend, etc.
-
-        Parameters
-        ----------
-        viewport : tuple
-            Viewport defining the current FOV ``((y_min, x_min),
-            (y_max, x_max))``.
-        autoscale : bool, optional
-            True if contrast should be optimally adjusted. Default is
-            False.
-        use_cache : bool, optional
-            True if saved QImage of rendered locs is to be used. Default
-            is False.
-        picks_only : bool, optional
-            True if only picks and points are to be rendered. Default is
-            False.
-        """
-        # try to get a saved pixmap
-        slicerposition = self.window.slicer_dialog.slicerposition
-        pixmap = self.window.slicer_dialog.slicer_cache.get(slicerposition)
-
-        if pixmap is None:  # if no pixmap found
-            self.draw_scene(
-                viewport,
-                autoscale=autoscale,
-                use_cache=use_cache,
-                picks_only=picks_only,
-            )
-            self.window.slicer_dialog.slicer_cache[slicerposition] = (
-                self.pixmap
-            )
-        else:
-            self.setPixmap(pixmap)
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         """When a file is dropped onto the window, if the file ends with
@@ -18178,6 +18360,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         for channel in step.records:
             self.invalidate_locs_index(channel)
         self.image = None
+        if self.window.slicer_dialog.isVisible():
+            # its track spans the values of the localizations
+            self.window.slicer_dialog.calculate_histogram()
         self.update_scene(resample_locs=True)
 
     def clear_undo_history(self) -> None:
@@ -20492,6 +20677,47 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self.update_pick_info_short()
         self.update_scene(picks_only=True)
 
+    def apply_slice(self) -> None:
+        """Remove the localizations outside the range of the Slicer
+        from every channel that has the sliced property, see
+        ``SlicerDialog``. The range is recorded in the metadata as a
+        Filter step (``expression.filter_locs``), so that it can be
+        replayed like one."""
+        slicer = self.window.slicer_dialog
+        column = slicer.column
+        channels = [
+            i for i, locs in enumerate(self.locs) if column in locs.columns
+        ]
+        if column is None or not channels:
+            return
+        empty = [
+            os.path.basename(self.locs_paths[i])
+            for i in channels
+            if not slicer.in_range(self.locs[i][column]).any()
+        ]
+        if empty:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Apply slice",
+                "No localizations in the range in "
+                + ", ".join(empty)
+                + ". Choose a range that keeps localizations in every "
+                "channel.",
+            )
+            return
+        condition = slicer.range_condition()
+        with self.undo_step("Apply slice"):
+            for i in channels:
+                # a new list, the old one may be shared with linked windows
+                self.locs[i], self.infos[i] = expression.filter_locs(
+                    self.locs[i], self.infos[i], conditions=[condition]
+                )
+            if len(self.locs) == 1 and "group" in self.locs[0].columns:
+                self.group_color = render.get_group_color(self.locs[0])
+            # the values left span the range, which now shows them all
+            slicer.calculate_histogram()
+            self.update_scene(resample_locs=True)
+
     @check_pick
     def remove_picked_locs(self) -> None:
         """Get channel for removing picked localizations."""
@@ -20823,17 +21049,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             infos = [self.infos[0]] * len(locs)
         return locs, infos
 
-    def _clip_locs_to_z_slice(self, locs: list[pd.DataFrame]) -> None:
-        """Clip each channel's locs to the active z-slice range, in
-        place, if the slicer is enabled."""
-        slicer = self.window.slicer_dialog.slicer_radio_button
+    def _clip_locs_to_slice(self, locs: list[pd.DataFrame]) -> None:
+        """Clip each channel's locs to the range of the Slicer, in
+        place, if slicing is enabled (see ``SlicerDialog``)."""
+        slicer = self.window.slicer_dialog
+        if not slicer.slice_check.isChecked() or slicer.column is None:
+            return
         for i in range(len(locs)):
-            if "z" in locs[i].columns:
-                if slicer.isChecked():
-                    z_min = self.window.slicer_dialog.slicermin
-                    z_max = self.window.slicer_dialog.slicermax
-                    in_view = (locs[i]["z"] >= z_min) & (locs[i]["z"] < z_max)
-                    locs[i] = locs[i][in_view]
+            if slicer.column in locs[i].columns:
+                locs[i] = locs[i][slicer.in_range(locs[i][slicer.column])]
 
     def _filter_checked_channels(self, locs, infos):
         """Restrict multichannel locs to channels checked in the
@@ -20892,7 +21116,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         Applies the following filtering and preparation steps:
         - Render-by-property coloring if enabled (splits into x_locs);
         - Group-based splitting if group column exists;
-        - Z-slice clipping if slicer is enabled;
+        - Clipping to the Slicer's range if slicing is enabled;
         - Channel filtering to only include checked channels.
 
         When ``viewport`` is provided, each per-channel locs DataFrame
@@ -20910,7 +21134,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         else:
             locs, infos = self._grouped_or_multichannel_locs(viewport)
 
-        self._clip_locs_to_z_slice(locs)
+        self._clip_locs_to_slice(locs)
 
         # if multiple channels are loaded, selected only the ones which
         # are checked in the Dataset Dialog
@@ -22101,8 +22325,6 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """
         # linked windows pass on channels replaced since the last redraw
         self.scene_requested.emit()
-        # Clear slicer cache
-        self.window.slicer_dialog.slicer_cache = {}
         if self.n_channels:  # a redraw of the picks reads nothing back
             if resample_locs:
                 self.invalidate_locs_index()
@@ -22117,44 +22339,6 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
                 use_cache=use_cache,
                 picks_only=picks_only,
                 interactive=interactive,
-            )
-            self.update_cursor()
-
-    def update_scene_slicer(
-        self,
-        viewport: (
-            tuple[tuple[float, float], tuple[float, float]] | None
-        ) = None,
-        autoscale: bool = False,
-        use_cache: bool = False,
-        picks_only: bool = False,
-    ) -> None:
-        """Update the view of rendered localizations when they are
-        sliced.
-
-        Parameters
-        ----------
-        viewport : tuple, optional
-            Viewport to be rendered ``((y_min, x_min), (y_max, x_max))``.
-            If None ``self.viewport`` is taken. Default is None
-        autoscale : bool, optional
-            True if optimally adjust contrast. Default is False.
-        use_cache : bool, optional
-            True if use stored image. Default is False.
-        picks_only : bool, optional
-            True if only picks and points are to be rendered. Default is
-            False.
-        """
-        n_channels = len(self.locs)
-        if n_channels:
-            # see ``update_scene``: ``self.viewport`` may still be None
-            # before the first draw, so fall back to the full FOV.
-            viewport = viewport or self.viewport or self.full_fov_viewport()
-            self.draw_scene_slicer(
-                viewport,
-                autoscale=autoscale,
-                use_cache=use_cache,
-                picks_only=picks_only,
             )
             self.update_cursor()
 
@@ -23005,7 +23189,6 @@ class Window(QtWidgets.QMainWindow):
         self.actions_3d = [
             plotpick3d_action,
             plotpick3d_iso_action,
-            slicer_action,
             undrift_from_picked2d_action,
             rot_win_action,
         ]
@@ -24661,7 +24844,6 @@ class Window(QtWidgets.QMainWindow):
         if contrast_bar_slider is not None:
             contrast_bar_slider.release_image()
         self.display_settings_dlg.contrast_slider.release_image()
-        self.slicer_dialog.slicer_cache = {}
         # before the localizations: the GPU holds uploaded columns
         if not render.backend.close(wait=False):
             return False
@@ -24733,8 +24915,6 @@ class Window(QtWidgets.QMainWindow):
         if deficiency == self.color_vision:
             return
         self.color_vision = deficiency
-        # the slicer caches the displayed pixmaps
-        self.slicer_dialog.slicer_cache = {}
         if getattr(self.view, "qimage_no_picks", None) is not None:
             self.view._draw_picks_and_show()
         self.window_rot.view_rot.show_qimage()
