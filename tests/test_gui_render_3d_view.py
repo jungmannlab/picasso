@@ -3,8 +3,8 @@
 One entry point that always works: with exactly one pick selected it
 opens that pick in the rotation window, as ``Update rotation window``
 did; otherwise it opens the current field of view, rotated about its
-center. Opened again on unchanged content it only raises the window,
-keeping the rotation.
+center. Opened again it reloads, so it shows what changed in the main
+window since, keeping the rotation.
 
 :author: Rafal Kowalewski, 2026
 :copyright: Copyright (c) 2026 Jungmann Lab, MPI of Biochemistry
@@ -18,7 +18,6 @@ import pytest
 from PyQt6 import QtGui, QtWidgets
 
 from picasso.gui import render as gui_render
-from picasso.gui import rotation
 
 
 WIDTH = HEIGHT = 64.0  # camera pixels
@@ -144,18 +143,24 @@ def test_several_picks_count_as_none(window):
     assert window.window_rot.view_rot._source == "fov"
 
 
-def test_opening_again_on_the_same_content_only_raises(window):
+def test_opening_again_reloads_and_keeps_the_rotation(window):
     view = window.view
     view.viewport = ZOOMED
     window.open_3d_view()
     view_rot = window.window_rot.view_rot
-    loaded = view_rot.locs
+    n_before = len(view_rot.locs[0])
     view_rot.apply_rotation(np.array([0.2, 0.3, 0.0]))
     rotation_before = view_rot.rotation.as_quat().copy()
+    # the localizations change in the same field of view (e.g., a
+    # filter): the 3D view follows
+    view.locs[0] = view.locs[0].iloc[::2].reset_index(drop=True)
+    view.invalidate_locs_index(0)
     window.open_3d_view()
-    assert view_rot.locs is loaded  # not reloaded
+    assert len(view_rot.locs[0]) == _in_view(view.locs[0], ZOOMED)
+    assert len(view_rot.locs[0]) < n_before
     np.testing.assert_allclose(view_rot.rotation.as_quat(), rotation_before)
-    # a changed field of view reloads (and resets the rotation)
+    loaded = view_rot.locs
+    # so does a changed field of view
     view.viewport = [(0.0, 0.0), (HEIGHT_NM, WIDTH_NM)]
     window.open_3d_view()
     assert view_rot.locs is not loaded
@@ -237,4 +242,3 @@ def test_menu_entry_and_shortcut(window):
     ]
     assert len(actions) == 1
     assert actions[0].shortcut().toString() == "Ctrl+Shift+R"
-    assert rotation.source_key(window.view, "fov")[0] == "fov"

@@ -84,7 +84,6 @@ from .rotation import (
     COLORMAP_UNUSED,
     RotationWindow,
     set_colormap_unused,
-    source_key,
 )
 from .app import run_gui
 from . import theme
@@ -25046,8 +25045,10 @@ class Window(QtWidgets.QMainWindow):
     def open_3d_view(self) -> None:
         """Open the 3D view (``RotationWindow``): of the single selected
         pick, or of the current field of view when no pick is selected
-        (several picks count as none). With the window already open on
-        the same content, only raise it, keeping its rotation."""
+        (several picks count as none). Each call reloads the
+        localizations, so the view shows any change made in the main
+        window since (e.g., drift correction, filtering, the channels
+        shown); the rotation is kept."""
         if not self.view.locs:
             return
         if not all("z" in locs.columns for locs in self.view.locs):
@@ -25066,16 +25067,10 @@ class Window(QtWidgets.QMainWindow):
         else:
             source = "fov"
         view_rot = self.window_rot.view_rot
-        if (
-            self.window_rot.isVisible()
-            and view_rot.locs
-            and view_rot._source_key == source_key(self.view, source)
-        ):
-            self.window_rot.raise_()
-            self.window_rot.activateWindow()
-            return
         view_rot.load_locs(update_window=True, source=source)
         self.window_rot.show()
+        self.window_rot.raise_()
+        self.window_rot.activateWindow()
         view_rot.update_scene(autoscale=True)
 
     def rot_win(self) -> None:

@@ -36,24 +36,6 @@ DEFAULT_DISP_PX_SIZE = 130.0  # initial display (render) pixel size, nm
 INITIAL_REL_MAXIMUM = 0.5
 
 
-def source_key(view, source: str) -> tuple:
-    """Identify what the 3D view would show for the main ``view``: its
-    single pick (shape and size included) or its field of view. Equal
-    keys mean the loaded content would not change."""
-    if source == "fov":
-        (y_min, x_min), (y_max, x_max) = view.viewport
-        return (
-            "fov",
-            (float(y_min), float(x_min), float(y_max), float(x_max)),
-        )
-    return (
-        "pick",
-        repr(view._picks[0]),
-        view._pick_shapes[0],
-        view._pick_sizes[0],
-    )
-
-
 N_GROUP_COLORS = render.N_GROUP_COLORS  # 8
 SHIFT = 0.1
 ZOOM = 9 / 7
@@ -1738,14 +1720,11 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         # what this window shows, copied from the main window when it is
         # opened (see ``_sync_from_main_window``): the single pick, or
         # the main window's field of view (``_source == "fov"``, pick
-        # attributes None). ``_source_key`` identifies the loaded
-        # content so opening the view again with nothing changed only
-        # raises the window.
+        # attributes None).
         self.pick = None
         self.pick_shape = None
         self.pick_size = None
         self._source = "pick"
-        self._source_key = None
         self._fov_viewport = None  # the loaded field of view (fov mode)
         self.group_color = []
         self.x_render_state = False
@@ -1960,7 +1939,6 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             self.pick_shape = w.view._pick_shapes[0]
             self.pick_size = w.view._pick_sizes[0]
             self.viewport = self.fit_in_view_rotated(get_viewport=True)
-        self._source_key = source_key(w.view, self._source)
 
         # update dataset_dialog for multichannel data and paths
         self.window.dataset_dialog = w.dataset_dialog

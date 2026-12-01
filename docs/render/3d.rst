@@ -10,8 +10,9 @@ with ``View > 3D view`` (:kbd:`Ctrl+Shift+R`):
 - Without a pick (or with several) it shows the current field of view of the
   main window, rotated about its center - so any region can be looked at in 3D
   by zooming to it and pressing the shortcut.
-- Pressed again with nothing changed, it only brings the window to the front,
-  keeping the rotation; a new pick or a new field of view reloads it.
+- Pressed again, it reloads the localizations, so the 3D view shows what
+  changed in the main window since (a new pick or field of view, drift
+  correction, filtering, the channels shown, etc.). The rotation is kept.
 
 Some of the display settings (render method, colormap, etc.) are taken
 over from the main window, see :ref:`render-3d-display-settings`.
