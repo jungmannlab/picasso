@@ -361,6 +361,9 @@ Top level
    * - ``Colormap Property``
      - ``gist_rainbow``
      - The colormap used when rendering by property. Kept separately from ``Colormap`` above.
+   * - ``Render method``
+     - ``convolve``
+     - The render method selected when Render was closed last, restored on the next session: ``none``, ``smooth``, ``convolve``, ``gaussian``, ``gaussian_iso``, ``quadtree`` or ``triangulation`` (the methods of :ref:`render-blur`, in order).
    * - ``CustomColormaps``
      - *(none)*
      - User-defined colormaps created with the custom colormap editor, keyed by name; each is a list of color stops. See :ref:`render-colormap-setting`.

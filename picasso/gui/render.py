@@ -165,6 +165,9 @@ CHANNEL_COLORS_KEY = "Channel colors"
 # key (in the Render section of the user settings) of whether newly
 # loaded channels get the colorblind-safe colors instead
 COLORBLIND_SAFE_KEY = "Colorblind-safe colors"
+# key (in the Render section of the user settings) of the render method
+# used last, restored in the next session
+RENDER_METHOD_KEY = "Render method"
 # colormap of z in the scatter plots of picks (Select picks), on black;
 # perceptually uniform and readable with color blindness, and unlike
 # viridis, its low end stays visible on black
@@ -11795,6 +11798,26 @@ class DisplaySettingsDialog(lib.Dialog):
                 "the histogram is shown. Zoom in or raise the limit."
             )
 
+    def render_method_setting(self) -> str:
+        """Return the selected render method as stored in the user
+        settings: its name in ``render.render`` (``"none"`` for no
+        blur)."""
+        method = self.blur_methods[self.blur_buttongroup.checkedButton()]
+        return "none" if method is None else method
+
+    def load_render_method_setting(self, value: str | None) -> None:
+        """Select the render method stored in the user settings (see
+        ``render_method_setting``); an unknown or missing value keeps
+        the current one."""
+        if not isinstance(value, str):
+            return
+        value = value.strip().lower()
+        method = None if value == "none" else value
+        for button, name in self.blur_methods.items():
+            if name == method:
+                button.setChecked(True)
+                return
+
     def _toggle_blur_widgets(self, *args) -> None:
         """Show only the settings the selected blur method uses: the
         minimum blur for the Gaussian methods, the leaf capacity for
@@ -23338,6 +23361,9 @@ class Window(QtWidgets.QMainWindow):
         settings["Render"]["Colormap Property"] = (
             self.display_settings_dlg.colormap_prop.currentText()
         )
+        settings["Render"][RENDER_METHOD_KEY] = (
+            self.display_settings_dlg.render_method_setting()
+        )
         if self.view.locs_paths != []:
             settings["Render"]["PWD"] = os.path.dirname(
                 self.view.locs_paths[0]
@@ -24021,6 +24047,10 @@ class Window(QtWidgets.QMainWindow):
                 self.display_settings_dlg.colormap_prop.setCurrentIndex(index)
                 break
         self.pwd = render_settings.get("PWD") or []
+        # the render method used last
+        self.display_settings_dlg.load_render_method_setting(
+            render_settings.get(RENDER_METHOD_KEY)
+        )
 
         # User-defined colormaps for per-channel rendering
         try:

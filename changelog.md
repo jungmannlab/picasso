@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 30-NOV-2026 CET
+Last change: 01-DEC-2026 CET
 
 ## 1.0.0
 
@@ -104,6 +104,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - *Align channels* can align from the displacements between the localizations, without rendering images and with the uncertainty of each shift. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-postprocess.html#render-align-channels).
 - Plot profile (rectangular) allows for lower bin size.
 - *Show metadata...* (Ctrl+Shift+M) moved from the View menu to the File menu, where Localize, Filter and Average have it.
+- Render remembers the blur method used last and selects it in the next session (`Render method` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file)).
 - Optional confirmation before `File > Remove all localizations`, turned on with the user setting `Confirm removing all localizations` (off by default). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-remove-all-localizations).
 - A `?` button next to *Render properties > Parameter* explains what each column of the loaded localizations holds (also for molecular maps), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/display-settings.html#render-properties).
 - Fixed: `File > Remove all localizations` kept the removed localizations in memory until Render was closed.

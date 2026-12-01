@@ -179,6 +179,9 @@ Jittered Triangulation
      and it counts all localizations loaded into the 3D view, not only those
      in view (see :ref:`render-3d-display-settings`).
 
+The method selected when Render closes is selected again in the next session
+(``Render method`` in the :ref:`user settings <user-settings-file>`).
+
 .. dropdown:: Python
    :icon: code
    :class-container: api-example
