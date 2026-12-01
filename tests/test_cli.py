@@ -1410,6 +1410,36 @@ def test_spinna_batch(spinna_row, tmp_path, monkeypatch):
         assert os.path.exists(os.path.join(results, name))
 
 
+def test_spinna_batch_finds_relative_paths_next_to_the_csv(
+    spinna_row, tmp_path, monkeypatch
+):
+    """Input paths relative to the parameters file are found from any
+    working directory."""
+    spinna_row["structures_filename"] = "structures.yaml"
+    spinna_row["exp_data_A"] = "A.hdf5"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    results = _spinna(monkeypatch, tmp_path, spinna_row)
+    (row,) = pd.read_csv(os.path.join(results, "summary_results.csv")).to_dict(
+        "records"
+    )
+    assert row["File location of experimental data"] == str(
+        [str(tmp_path / "A.hdf5")]
+    )
+
+
+def test_spinna_batch_reads_nn_plotted_from_a_column_with_gaps():
+    """A column with an empty cell is read as floats."""
+    from picasso.spinna import _spinna_row_nn_plotted
+
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": 3.0})) == 3
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": np.int64(2)})) == 2
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": np.nan})) == 4
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": 2.5})) == 4
+    assert _spinna_row_nn_plotted(pd.Series({"a": 1})) == 4
+
+
 def test_spinna_batch_keeps_earlier_results(spinna_row, tmp_path, monkeypatch):
     first = _spinna(monkeypatch, tmp_path, spinna_row)
     _spinna(monkeypatch, tmp_path, spinna_row)

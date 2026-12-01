@@ -571,17 +571,38 @@ the heterogeneous density distribution present in the experimental data.
 
 .. _spinna-batch-analysis:
 
-Command window - batch analysis
--------------------------------
+Batch analysis
+--------------
 
-SPINNA can be run directly from the command window to allow fast and
-efficient batch analysis - either to analyze many datasets or to analyze the
-same datasets with many user settings, or both. The entire list thereof is
-summarized in a .csv file. For more information on Picasso direct command
-window usage, see :doc:`cmd`. SPINNA functions can also be run in a Python
-script directly.
+SPINNA can run a batch analysis - either to analyze many datasets or to
+analyze the same datasets with many user settings, or both. The entire list
+thereof is summarized in a .csv file (see :ref:`spinna-batch-columns`). The
+batch analysis can be started from the GUI, from the command window (see
+:doc:`cmd`) or in a Python script. Relative file paths in the .csv file are
+taken relative to the working directory or, if a file is not found there,
+relative to the folder of the .csv file.
 
 .. tab-set::
+
+   .. tab-item:: GUI
+
+      In the *Simulate* tab, click *Batch analysis...* in the *Fitting* box.
+      The dialog lists the columns of the .csv file (see
+      :ref:`spinna-batch-columns`). *Save template...* writes a .csv file
+      with one row from the current settings of the *Simulate* tab: the
+      loaded structures, experimental data and masks, the labeling
+      efficiencies and label uncertainties, the area or volume, the search
+      space and the plot settings. Copy the row to add runs (e.g., other
+      data or label uncertainties), giving each one its own
+      ``save_filename``. Cells that could not be filled are named in the
+      message that appears.
+
+      Click *Run...* and choose the .csv file. Every row is fitted in turn;
+      the progress dialog shows the current row and the analysis can be
+      canceled. The *Bootstrap* check box of the *Fitting* box and *Use
+      multiprocessing* of the optional settings apply to all rows. Once
+      finished, the folder with the results can be opened from the message
+      that appears.
 
    .. tab-item:: Command line
 
