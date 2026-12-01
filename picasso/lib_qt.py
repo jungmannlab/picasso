@@ -67,6 +67,259 @@ class Dialog(QtWidgets.QDialog):
             button.setAutoDefault(False)
 
 
+def _yaml_indent(text: str) -> float | None:
+    """Nesting depth of a YAML line from its leading spaces, or None
+    for blank and comment lines.
+
+    A list item ("- ...") counts as half a level deeper than its
+    leading spaces, so that it is nested under a key with the same
+    indentation (``key:`` followed by ``- item``) while its own
+    mapping keys (``  - a: 1`` followed by ``    b: 2``) are nested
+    under it.
+    """
+    stripped = text.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        return None
+    indent = float(len(text) - len(stripped))
+    if stripped == "-" or stripped.startswith("- "):
+        indent += 0.5
+    return indent
+
+
+def yaml_parent_blocks(block: QtGui.QTextBlock) -> list[QtGui.QTextBlock]:
+    """Lines that ``block`` is nested under in a YAML document, from
+    the outermost (a top-level key) to the innermost.
+
+    Parents are found by indentation. Blank and comment lines belong
+    to the next content line.
+
+    Parameters
+    ----------
+    block : QtGui.QTextBlock
+        A line of the YAML document.
+
+    Returns
+    -------
+    parents : list of QtGui.QTextBlock
+        The parent lines, outermost first; empty for top-level lines.
+    """
+    current = block
+    indent = _yaml_indent(current.text())
+    while indent is None:
+        current = current.next()
+        if not current.isValid():
+            return []
+        indent = _yaml_indent(current.text())
+    parents = []
+    previous = block.previous()
+    while previous.isValid() and indent > 0:
+        previous_indent = _yaml_indent(previous.text())
+        if previous_indent is not None and previous_indent < indent:
+            parents.append(previous)
+            indent = previous_indent
+        previous = previous.previous()
+    return parents[::-1]
+
+
+def yaml_key(text: str) -> str:
+    """Key of a YAML line (``"  pixel_size: 130"`` -> ``"pixel_size"``),
+    or the item itself for a list item without a key."""
+    stripped = text.strip()
+    if stripped.startswith("- "):
+        stripped = stripped[2:].lstrip()
+    key, separator, _ = stripped.partition(":")
+    return key.strip().strip("'\"") if separator else stripped
+
+
+class StickyParentLines(QtWidgets.QWidget):
+    """Overlay that pins the parent lines of the topmost visible line
+    of a YAML editor to its top, so that one can see which section
+    is shown after scrolling down (like "sticky scroll" in code
+    editors). Clicking a pinned line jumps to it.
+
+    Parameters
+    ----------
+    editor : QtWidgets.QPlainTextEdit
+        The YAML editor; the overlay is placed over its viewport.
+    max_lines : int, optional
+        Maximum number of pinned lines; the innermost ones are kept.
+        Default is 5.
+    """
+
+    def __init__(
+        self, editor: QtWidgets.QPlainTextEdit, max_lines: int = 5
+    ) -> None:
+        # a child of the editor, not of its viewport: scrolling moves
+        # the viewport's children with the text, which made the pinned
+        # lines jump with every scroll step
+        super().__init__(editor)
+        self.editor = editor
+        self.max_lines = max_lines
+        #: the pinned lines, outermost first
+        self.blocks: list[QtGui.QTextBlock] = []
+        #: what is drawn, to repaint only when it changes
+        self._drawn: tuple = ()
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Parent settings - click to jump to one")
+        self.hide()
+        # scrolling updates at once, in step with the text; edits and
+        # resizing once the editor has laid out its text
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.timeout.connect(self.refresh)
+        editor.verticalScrollBar().valueChanged.connect(
+            lambda _: self.refresh()
+        )
+        editor.horizontalScrollBar().valueChanged.connect(
+            lambda _: self.refresh()
+        )
+        editor.textChanged.connect(lambda: self._timer.start())
+        editor.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Update when the editor's viewport is resized (re-wrapping
+        the lines) or moved.
+
+        Parameters
+        ----------
+        obj : QtCore.QObject
+            The watched object (the editor's viewport).
+        event : QtCore.QEvent
+            The event.
+
+        Returns
+        -------
+        bool
+            Always False: the event is not consumed.
+        """
+        if event.type() in (
+            QtCore.QEvent.Type.Resize,
+            QtCore.QEvent.Type.Move,
+        ):
+            self._timer.start()
+        return False
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Scroll the editor when the wheel turns over the overlay.
+
+        Parameters
+        ----------
+        event : QtGui.QWheelEvent
+            The Qt wheel event.
+        """
+        QtWidgets.QApplication.sendEvent(self.editor.viewport(), event)
+
+    def _line_height(self) -> int:
+        return self.editor.fontMetrics().lineSpacing()
+
+    def refresh(self) -> None:
+        """Find the parent lines of the first line below the overlay
+        and show them, or hide the overlay if there are none."""
+        line_height = self._line_height()
+        blocks: list[QtGui.QTextBlock] = []
+        # the overlay hides the top lines, so the line whose parents
+        # are shown is the one just below it, which depends on how
+        # many lines are pinned; a few rounds settle it
+        for _ in range(self.max_lines + 1):
+            y = len(blocks) * line_height + 1
+            top = self.editor.cursorForPosition(QtCore.QPoint(0, y)).block()
+            new_blocks = yaml_parent_blocks(top)[-self.max_lines :]
+            if [b.blockNumber() for b in new_blocks] == [
+                b.blockNumber() for b in blocks
+            ]:
+                break
+            blocks = new_blocks
+        self.blocks = blocks
+        if not blocks:
+            self._drawn = ()
+            self.hide()
+            return
+        viewport = self.editor.viewport().geometry()
+        geometry = QtCore.QRect(
+            viewport.x(),
+            viewport.y(),
+            viewport.width(),
+            len(blocks) * line_height + 1,
+        )
+        drawn = (
+            tuple(b.blockNumber() for b in blocks),
+            tuple(b.text() for b in blocks),
+            self.editor.horizontalScrollBar().value(),
+            geometry,
+        )
+        if drawn == self._drawn and self.isVisible():
+            return
+        self._drawn = drawn
+        self.setGeometry(geometry)
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Draw the pinned lines on a shaded background with a line
+        below them.
+
+        Parameters
+        ----------
+        event : QtGui.QPaintEvent
+            The Qt paint event.
+        """
+        palette = self.editor.palette()
+        painter = QtGui.QPainter(self)
+        background = palette.color(QtGui.QPalette.ColorRole.Base)
+        background = (
+            background.darker(106)
+            if background.lightness() > 128
+            else background.lighter(130)
+        )
+        painter.fillRect(self.rect(), background)
+        painter.setFont(self.editor.font())
+        painter.setPen(palette.color(QtGui.QPalette.ColorRole.Text))
+        line_height = self._line_height()
+        x = int(
+            self.editor.contentOffset().x()
+            + self.editor.document().documentMargin()
+        )
+        for i, block in enumerate(self.blocks):
+            rect = QtCore.QRect(x, i * line_height, self.width(), line_height)
+            painter.drawText(
+                rect,
+                QtCore.Qt.AlignmentFlag.AlignLeft
+                | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                block.text(),
+            )
+        painter.setPen(palette.color(QtGui.QPalette.ColorRole.Mid))
+        bottom = self.height() - 1
+        painter.drawLine(0, bottom, self.width(), bottom)
+        painter.end()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        """Move the editor's cursor to the clicked line and scroll it
+        into view below the pinned lines.
+
+        Parameters
+        ----------
+        event : QtGui.QMouseEvent
+            The Qt mouse event.
+        """
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        index = int(event.position().y()) // self._line_height()
+        if not 0 <= index < len(self.blocks):
+            return
+        block = self.blocks[index]
+        cursor = QtGui.QTextCursor(block)
+        self.editor.setTextCursor(cursor)
+        # the line's own parents are pinned above it once scrolled
+        self.editor.verticalScrollBar().setValue(
+            max(0, block.firstLineNumber() - index)
+        )
+        self.editor.setFocus()
+
+
 class UserSettingsDialog(Dialog):
     """Dialog for inspecting and editing the user settings YAML file.
 
@@ -161,6 +414,16 @@ class UserSettingsDialog(Dialog):
         # clicking elsewhere ends the current match
         self.editor.cursorPositionChanged.connect(self._sync_current_match)
         layout.addWidget(self.editor)
+        # the sections of the lines scrolled out of view stay visible
+        self.sticky_lines = StickyParentLines(self.editor)
+        # full key of the line with the cursor, e.g., Render > Display
+        self.path_label = QtWidgets.QLabel()
+        self.path_label.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.path_label.setToolTip("Setting at the cursor")
+        self.editor.cursorPositionChanged.connect(self._update_path_label)
+        layout.addWidget(self.path_label)
 
         button_layout = QtWidgets.QHBoxLayout()
         # imported here: picasso.gui.theme imports picasso.lib
@@ -219,6 +482,15 @@ class UserSettingsDialog(Dialog):
             if reply != QtWidgets.QMessageBox.StandardButton.Discard:
                 return
         self.load_settings()
+
+    def _update_path_label(self) -> None:
+        """Show the full key of the line with the cursor, e.g.,
+        "Localize > Columns to save > photons"."""
+        block = self.editor.textCursor().block()
+        keys = [yaml_key(b.text()) for b in yaml_parent_blocks(block)]
+        if _yaml_indent(block.text()) is not None:
+            keys.append(yaml_key(block.text()))
+        self.path_label.setText(" > ".join(keys))
 
     def _focus_search(self) -> None:
         """Move the focus to the search field, its text selected."""
