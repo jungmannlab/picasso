@@ -108,6 +108,12 @@ Arranges the groups (or picks) side by side on a square grid, so that many
 structures can be viewed and compared at once. The user selects the number of elements per column and the
 distance between them (250 nm by default).
 
+With several channels, all of them are unfolded together: a group takes the
+same tile in every channel, and the channels keep their positions relative to
+each other. Picks are used unless every channel is grouped; grouped channels
+must give the same structure the same group index in every channel (see also
+:ref:`Synchronize groups <render-sync-groups>`).
+
 .. dropdown:: Python
    :icon: code
    :class-container: api-example
@@ -119,6 +125,15 @@ distance between them (250 nm by default).
 
       locs, info = lib.unfold_localizations_square(
           locs, info, n_square=10, spacing=250.0
+      )
+
+   For several channels, pass lists; the lists returned have one entry per
+   channel:
+
+   .. code-block:: python
+
+      locs_list, info_list = lib.unfold_localizations_square(
+          [locs1, locs2], [info1, info2], n_square=10, spacing=250.0
       )
 
 

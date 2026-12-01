@@ -104,6 +104,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - *Align channels* can remove the localizations that lie outside the overlap of the aligned channels. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-postprocess.html#render-align-non-overlapping).
 - *Align channels* can align from the displacements between the localizations, without rendering images and with the uncertainty of each shift. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-postprocess.html#render-align-channels).
 - Plot profile (rectangular) allows for lower bin size.
+- *Unfold groups/picks (square grid)* works with several channels.
 - *Show metadata...* (Ctrl+Shift+M) moved from the View menu to the File menu, where Localize, Filter and Average have it.
 - Render remembers the blur method used last and selects it in the next session (`Render method` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file)).
 - Optional confirmation before `File > Remove all localizations`, turned on with the user setting `Confirm removing all localizations` (off by default). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-remove-all-localizations).

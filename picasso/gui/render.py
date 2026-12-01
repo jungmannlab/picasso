@@ -22124,42 +22124,53 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Shifts grouped localizations onto a square grid with a chosen
         number of columns and spacing. Localizations can be grouped, for
         example, by picking (saving picked localizations is not
-        necessary) or clustering."""
-        if len(self.locs) > 1:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Unfold error",
-                "Please load only one channel.",
-            )
-            return
+        necessary) or clustering.
 
+        All channels are unfolded together: a group takes the same tile
+        in each of them. Picks are used unless every channel is grouped.
+        """
         # automatically assign the group if picks are present; the
         # localizations change only once the user confirmed
-        if "group" not in self.locs[0].columns and len(self._picks):
-            locs = self.picked_locs(0, add_group=True)
-            locs = pd.concat(locs, ignore_index=True)
-            remove_group = True
-        elif "group" in self.locs[0].columns:
-            locs = self.locs[0]
-            remove_group = False
+        grouped = ["group" in locs.columns for locs in self.locs]
+        if all(grouped):
+            channels = list(self.locs)
+            use_picks = False
+        elif len(self._picks):
+            channels = []
+            for channel, locs in enumerate(self.locs):
+                picked = self.picked_locs(channel, add_group=True)
+                channels.append(
+                    pd.concat(picked, ignore_index=True)
+                    if picked
+                    else lib.append_group(locs.iloc[:0].copy(), 0)
+                )
+            use_picks = True
         else:
             QtWidgets.QMessageBox.information(
                 self,
                 "Unfold error",
                 (
                     "Localizations need to be grouped before unfolding."
-                    " Alternatively, select circular picks to auto-assign"
-                    " groups based on picks."
+                    " Alternatively, select picks to auto-assign groups"
+                    " based on picks."
                 ),
             )
             return
+        if not any(len(locs) for locs in channels):
+            QtWidgets.QMessageBox.information(
+                self, "Unfold error", "The picks contain no localizations."
+            )
+            return
 
+        n_groups = len(
+            np.unique(np.concatenate([locs["group"] for locs in channels]))
+        )
         n_square, ok = QtWidgets.QInputDialog.getInt(
             self,
             "Input Dialog",
             "Set number of elements per column:",
-            int(np.ceil(np.sqrt(len(np.unique(locs["group"]))))),
-            max=len(np.unique(locs["group"])),
+            int(np.ceil(np.sqrt(n_groups))),
+            max=n_groups,
         )
         if not ok:
             return
@@ -22174,15 +22185,24 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
 
         # the picks are used up, so they come back with Undo
         with self.undo_step("Unfold groups", picks=True):
-            self.locs[0], self.infos[0] = lib.unfold_localizations_square(
-                locs,
-                self.infos[0],
+            channels, infos = lib.unfold_localizations_square(
+                channels,
+                self.infos,
                 n_square=n_square,
                 spacing=spacing,
             )
-            if remove_group:  # discard groups and reset picks
-                self.locs[0].drop(columns="group", inplace=True)
+            if use_picks:  # discard the pick groups and reset picks
+                for locs, had_group in zip(channels, grouped):
+                    locs.drop(columns="group", inplace=True)
+                    if had_group:  # put back the previous grouping
+                        locs.rename(
+                            columns={"group_input": "group"}, inplace=True
+                        )
                 self._set_picks([], [])
+            for channel, (locs, info) in enumerate(zip(channels, infos)):
+                # new lists, the old ones may be shared with linked windows
+                self.locs[channel] = locs
+                self.infos[channel] = info
             self.update_scene(resample_locs=True)
         self.fit_in_view()
 

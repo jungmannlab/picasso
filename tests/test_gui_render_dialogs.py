@@ -2136,12 +2136,53 @@ def test_unfold_clusters_onto_a_grid(window, answers):
     assert locs["group"].nunique() == N_CLUSTERS
 
 
-def test_unfold_needs_groups_and_one_channel(window, window2, answers):
+def test_unfold_needs_groups(window, answers):
     answers.record_messages()
     window.view.unfold_groups_square()
-    window2.view.unfold_groups_square()
     assert "need to be grouped" in answers.messages[0]
-    assert answers.messages[1] == "Please load only one channel."
+
+
+def _second_channel_shifted(window, dx: float = 30.0) -> None:
+    """Make channel 1 a copy of channel 0, ``dx`` nm to the right."""
+    locs = window.view.locs[0].copy()
+    locs["x"] += dx
+    window.view.locs[1] = locs
+
+
+def test_unfold_picks_of_several_channels(window2, answers):
+    view = window2.view
+    _second_channel_shifted(window2)
+    _circle_picks(window2, n=4)
+    view.locs[1]["group"] = np.int32(7)  # kept, the picks are used
+    answers.integer(2, 1000)
+    view.unfold_groups_square()
+    assert view._picks == []
+    assert "group" not in view.locs[0].columns
+    assert (view.locs[1]["group"] == 7).all()
+    # both channels on the same 2 x 2 grid, still 30 nm apart
+    for locs in view.locs:
+        assert np.ptp(locs["x"]) > 1000 and np.ptp(locs["y"]) > 1000
+    np.testing.assert_allclose(
+        view.locs[1]["x"].mean() - view.locs[0]["x"].mean(), 30.0
+    )
+    assert view.infos[0][-1]["Step"] == view.infos[1][-1]["Step"]
+
+
+def test_unfold_clusters_of_several_channels(window2, answers):
+    from tests.test_gui_render_tasks import N_CLUSTERS
+
+    _second_channel_shifted(window2)
+    _group(window2)
+    n_locs = [len(locs) for locs in window2.view.locs]
+    answers.integer(5, 500)
+    window2.view.unfold_groups_square()
+    for locs, n in zip(window2.view.locs, n_locs):
+        assert len(locs) == n
+        assert locs["group"].nunique() == N_CLUSTERS
+    np.testing.assert_allclose(
+        window2.view.locs[1]["x"].mean() - window2.view.locs[0]["x"].mean(),
+        30.0,
+    )
 
 
 def _window_with_a_fiducial(tmp_path) -> gui_render.Window:
