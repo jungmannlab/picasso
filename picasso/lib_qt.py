@@ -477,17 +477,42 @@ def contrast_slider_setting(section: str, default: bool) -> bool:
     return default
 
 
+def picks_summary(regions: dict) -> str:
+    """Short description of pick regions recorded in the metadata (see
+    ``io.recorded_picks``), e.g., "1523 picks (Circle)", shown in place
+    of the (often long) list of picks."""
+    shape = regions.get("Shape", "Circle")
+    try:
+        # pixel size 1: the number of picks does not depend on it
+        picks = io._picks_from_regions_dict(regions, 1.0, "")[0]
+        n = f"{len(picks)} pick" + ("" if len(picks) == 1 else "s")
+    except Exception:
+        n = "pick regions"
+    if shape == io._MIXED_PICKS_SHAPE:
+        shape = "different shapes"
+    return f"{n} ({shape})"
+
+
 class MetadataDialog(Dialog):
     """Dialog for inspecting YAML metadata (list of lists of dicts).
 
     Can be used standalone with any ``infos`` data, making it reusable
     across Picasso modules.
 
+    Pick regions recorded in the metadata (see ``io.recorded_picks``)
+    are shown as one row with their number and shape. If
+    ``load_picks_requested`` is connected, the context menu of that row
+    offers to load them.
+
     Parameters
     ----------
     parent : QWidget or None
         Parent widget.
     """
+
+    #: (channel index, metadata entry index) of picks the user asked to
+    #: load from the context menu
+    load_picks_requested = QtCore.pyqtSignal(int, int)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -518,6 +543,10 @@ class MetadataDialog(Dialog):
         self.tree.setAlternatingRowColors(True)
         self.tree.header().setStretchLastSection(True)
         self.tree.setColumnWidth(0, 250)
+        self.tree.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         layout.addWidget(self.tree)
 
         self._infos: list[list[dict]] = []
@@ -570,6 +599,11 @@ class MetadataDialog(Dialog):
             font = section_item.font(0)
             font.setBold(True)
             section_item.setFont(0, font)
+            if io._is_regions(info_dict.get(io.PICKS_KEY)):
+                info_dict = {
+                    **info_dict,
+                    io.PICKS_KEY: _PicksRow(i, info_dict[io.PICKS_KEY]),
+                }
             self._add_dict_to_tree(section_item, info_dict)
             self.tree.addTopLevelItem(section_item)
         self.tree.expandAll()
@@ -586,6 +620,16 @@ class MetadataDialog(Dialog):
                     child = QtWidgets.QTreeWidgetItem([str(key), ""])
                     self._add_dict_to_tree(child, value)
                     parent.addChild(child)
+                elif isinstance(value, _PicksRow):
+                    child = QtWidgets.QTreeWidgetItem(
+                        [str(key), picks_summary(value.regions)]
+                    )
+                    child.setData(
+                        0, QtCore.Qt.ItemDataRole.UserRole, value.entry
+                    )
+                    if self._can_load_picks():
+                        child.setToolTip(1, "Right-click to load these picks.")
+                    parent.addChild(child)
                 else:
                     child = QtWidgets.QTreeWidgetItem([str(key), str(value)])
                     parent.addChild(child)
@@ -599,16 +643,54 @@ class MetadataDialog(Dialog):
                     child = QtWidgets.QTreeWidgetItem([f"[{i}]", str(value)])
                     parent.addChild(child)
 
+    def _can_load_picks(self) -> bool:
+        """Whether a receiver loads the picks the user asks for."""
+        return self.receivers(self.load_picks_requested) > 0
+
+    def _context_menu(self, position: QtCore.QPoint) -> None:
+        """Offer to load the picks of the row at ``position``."""
+        item = self.tree.itemAt(position)
+        if item is None or not self._can_load_picks():
+            return
+        entry = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        action = menu.addAction("Load these picks")
+        if menu.exec(self.tree.viewport().mapToGlobal(position)) is action:
+            self.load_picks_requested.emit(
+                self.channel_box.currentIndex(), int(entry)
+            )
+
     def _copy_to_clipboard(self) -> None:
-        """Copy the current channel's metadata to clipboard as YAML."""
+        """Copy the current channel's metadata to clipboard as YAML,
+        with recorded picks summarized as in the tree."""
 
         index = self.channel_box.currentIndex()
         if index < 0 or index >= len(self._infos):
             return
-        text = yaml.dump_all(
-            self._infos[index], default_flow_style=False, sort_keys=False
-        )
+        info = [
+            (
+                {**entry, io.PICKS_KEY: picks_summary(entry[io.PICKS_KEY])}
+                if isinstance(entry, dict)
+                and io._is_regions(entry.get(io.PICKS_KEY))
+                else entry
+            )
+            for entry in self._infos[index]
+        ]
+        text = yaml.dump_all(info, default_flow_style=False, sort_keys=False)
         QtWidgets.QApplication.clipboard().setText(text)
+
+
+class _PicksRow:
+    """Pick regions of metadata entry ``entry``, shown as one row of the
+    ``MetadataDialog``."""
+
+    __slots__ = ("entry", "regions")
+
+    def __init__(self, entry: int, regions: dict) -> None:
+        self.entry = entry
+        self.regions = regions
 
 
 def format_time_remaining(elapsed: float, value: int, maximum: int) -> str:

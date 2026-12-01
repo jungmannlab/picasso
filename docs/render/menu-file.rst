@@ -132,14 +132,16 @@ localizations along the rectangle dimensions easily. With picks of other
 shapes among them (see :ref:`render-pick-sizes`), the columns are left out,
 since they are undefined for those picks.
 
-The picked regions themselves (shape, size and positions, in the same format
-as a pick regions ``.yaml`` file, see :ref:`render-save-pick-regions`) can
-additionally be stored in the metadata of the saved file, under the key
-``Picks``. This is switched off by default, since it can add a substantial
-amount of data to the metadata. To switch it on, set
-the key ``Save picks in metadata`` to ``True`` in the
-:ref:`user settings file <user-settings-file>` (``~/.picasso/settings.yaml``,
-also editable via ``File > Picasso settings`` in any module).
+The picks themselves (shape, size and positions) are recorded in the metadata
+of the saved file, so they can be recovered even if they were never saved with
+``File > Save pick regions``: load them with ``File > Load pick regions``
+(choose the ``.hdf5`` file) or right-click the ``Picks`` row in
+``File > Show metadata...`` and select ``Load these picks``. The same holds
+for every other step on picks that saves localizations, e.g.,
+``Remove localizations in picks`` or ``Undrift from picked``. Since there can
+be thousands of picks, the ``.yaml`` metadata file shows only their number,
+shape and size and refers to the ``.hdf5`` file, which stores the positions
+(see :ref:`files-recorded-picks`).
 
 .. dropdown:: Python
    :icon: code
@@ -332,6 +334,9 @@ Load pick regions
 
 Resets the current picked regions and loads regions from a .yaml file that
 contains pick regions. The ``.yaml`` file can also be dropped in the Render window.
+Picks can also be loaded from a localization file (``.hdf5``) saved from picks,
+whose metadata records them (see :ref:`render-save-picked-localizations`); if
+several steps recorded picks, Render asks which ones to load.
 Every pick keeps the shape and size stored in the file. If the file holds
 picks of one shape, the pick shape in ``Tools > Tools settings`` switches to
 it, and so does the size if all picks share one, so that new picks match the
@@ -349,6 +354,8 @@ loaded ones.
    .. code-block:: python
 
       picks, shape, size = io.load_picks("movie_locs_picks.yaml")
+      # the picks recorded in a localization file saved from picks
+      picks, shape, size = io.load_picks("movie_locs_picked.hdf5")
 
 
 .. _render-undo:

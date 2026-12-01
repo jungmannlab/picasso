@@ -80,6 +80,8 @@
   "load_picks",
   "save_picks",
   "picks_dict",
+  "recorded_picks",
+  "picks_from_metadata",
   "load_drift",
   "save_drift",
   "load_mask",

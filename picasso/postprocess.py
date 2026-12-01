@@ -2678,7 +2678,8 @@ def _picks_entry(
     pick_size: float | list[float | None] | None,
 ) -> dict:
     """Metadata entry recording a step on picked localizations: the
-    number, shape and size of the picks (the diameter for circles).
+    number, shape and size of the picks (the diameter for circles) and
+    the picks themselves (``"Picks"``, see ``io.recorded_picks``).
     Shapes and sizes the picks do not share are listed per pick."""
     shape, size = lib._compact_pick_shapes_and_sizes(
         *lib.pick_shapes_and_sizes(picks, pick_shape, pick_size)
@@ -2692,6 +2693,7 @@ def _picks_entry(
         entry["Pick diameter (nm)"] = size
     elif size is not None:
         entry["Pick size (nm)"] = size
+    entry[io.PICKS_KEY] = io.picks_dict(picks, pick_shape, pick_size)
     return entry
 
 

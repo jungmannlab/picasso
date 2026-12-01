@@ -52,6 +52,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - The tools have single-key shortcuts: `Z` (Zoom, whose Ctrl+Z is now Undo), `P` (Pick), `M` (Measure) and `G` (Move); Ctrl+P, Ctrl+M and Ctrl+G still work.
 - New blur methods *Adaptive Histogram (Quad-Tree)* and *Jittered Triangulation* (Baddeley, Cannell & Soeller, *Microsc. Microanal.* 2010). See the [blur documentation](https://picassosr.readthedocs.io/en/latest/render/display-settings.html#render-blur).
 - Picks of different sizes and shapes allowed, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/picking.html#render-pick-sizes).
+- **The picks are always recorded in the metadata** of the files saved from them (picked localizations, pick properties, removing localizations in picks, undrift from picked, ...), so they can be recovered even if they were never saved, see the [documentation](https://picassosr.readthedocs.io/en/latest/files.html#files-recorded-picks).
 - The display settings (main and 3D window) show the minimum blur only for the Gaussian blur methods that use it.
 - New action to move xy positions of localizations with a mouse. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/tools.html#render-move).
 - Apply expression to localizations expands the canvas (metadata's `Height` and `Width`) if x and y positions are out of range.

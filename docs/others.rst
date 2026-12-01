@@ -240,9 +240,6 @@ Top level
    * - ``Save metadata in .yaml``
      - ``True``
      - Also write a sidecar ``.yaml`` metadata file next to saved localizations, in addition to the metadata already embedded in the ``.hdf5`` file. See :ref:`files-metadata-settings`.
-   * - ``Save picks in metadata``
-     - ``False``
-     - Embed the picked regions (shape, size, positions) in the metadata when saving picked localizations from Render. See :ref:`render-save-picks-in-metadata`.
    * - ``Save Micro-Manager metadata``
      - ``True``
      - Keep the (often large) MicroManager property block when copying a movie's metadata into the localizations fitted from it. See :ref:`files-metadata-settings`.

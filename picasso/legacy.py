@@ -272,8 +272,10 @@ def info_to_nm(
     to nm.
 
     The Filter ranges ``column: [min, max]`` of the columns in camera
-    pixels are scaled and a ``Convert units`` step recording the pixel
-    size is appended, so ``Pixelsize`` is present afterwards.
+    pixels and the pick regions recorded in the metadata (see
+    ``io.recorded_picks``, see :func:`picks_to_nm`) are scaled and a
+    ``Convert units`` step recording the pixel size is appended, so
+    ``Pixelsize`` is present afterwards.
 
     Parameters
     ----------
@@ -305,6 +307,9 @@ def info_to_nm(
                 power = column_power(str(key), columns or [key])
                 if power is not None and _is_range(value):
                     entry[key] = [float(v) * pixelsize**power for v in value]
+        regions = entry.get(io.PICKS_KEY)
+        if io._is_regions(regions) and io.FORMAT_VERSION_ATTR not in regions:
+            entry[io.PICKS_KEY] = picks_to_nm(regions, pixelsize)
         new_info.append(entry)
     new_info.append(_step(pixelsize, source))
     return new_info
@@ -705,7 +710,9 @@ def _convert_locs_file(
     # a .yaml next to the input takes precedence over the embedded
     # metadata when loading, so the output gets one as well
     if os.path.isfile(os.path.splitext(path)[0] + ".yaml"):
-        io.save_info(os.path.splitext(output)[0] + ".yaml", new_info)
+        # with the pick regions stored in the .hdf5, as save_locs does
+        written = io._split_picks(new_info)[0]
+        io.save_info(os.path.splitext(output)[0] + ".yaml", written)
 
 
 def _convert_yaml_file(path: str, kind: str, pixelsize, output: str) -> None:

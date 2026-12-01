@@ -292,7 +292,8 @@ Clears all currently selected picks.
 Subtract pick regions
 ---------------------
 
-Loads another pick regions file and removes the current picks whose centers
+Loads another pick regions file (or the picks recorded in a localization file,
+see :ref:`render-load-pick-regions`) and removes the current picks whose centers
 lie inside one of its circles. Only for circular picks, both in Render and in
 the file; the remaining picks keep their sizes. Can be slow for a large number
 of picks.

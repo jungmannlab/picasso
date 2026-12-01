@@ -1896,6 +1896,9 @@ def _load_picks_for(picks_path: str | None, info: list[dict]) -> tuple:
 
     if picks_path is None:
         return None, None, None
+    if not picks_path.endswith(".yaml"):
+        # picks recorded in a localization file: its own pixel size
+        return io.load_picks(picks_path)
     return io.load_picks(picks_path, lib.get_from_metadata(info, "Pixelsize"))
 
 
@@ -1939,7 +1942,8 @@ def _add_pair_statistic_arguments(
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the function is computed (default: the whole field"
             " of view)"
         ),
@@ -6418,7 +6422,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the distances are computed (default: the whole field"
             " of view)"
         ),
@@ -6570,7 +6575,10 @@ def _build_parser() -> tuple[
         "-p",
         "--picks",
         default=None,
-        help="picks file (.yaml) with one docking site per pick",
+        help=(
+            "picks file (.yaml, or an .hdf5 file whose metadata records"
+            " picks) with one docking site per pick"
+        ),
     )
     dye_parser.add_argument(
         "-t",
@@ -6621,7 +6629,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the neighbors are searched (default: the whole field"
             " of view)"
         ),
@@ -6705,7 +6714,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "seed picks (.yaml) saved in Render; the picks similar to"
+            "seed picks saved in Render (.yaml, or an .hdf5 file whose"
+            " metadata records picks); the picks similar to"
             " them are found (circles, squares, rectangles or boxes)"
         ),
     )

@@ -232,6 +232,10 @@ changed:
        ``Quantum Efficiency`` entry in the camera configuration is ignored.
    * - Picasso: Average3 (``picasso average3``)
      - Removed.
+   * - User setting ``Save picks in metadata`` (off by default)
+     - Removed: every step on picks records them in the metadata, and the
+       ``.hdf5`` file stores their positions, see
+       :ref:`files-recorded-picks`.
    * - Picasso Server could be opened from other computers
      - Only from the computer it runs on; start it with
        ``picasso server --network`` to allow other computers, see

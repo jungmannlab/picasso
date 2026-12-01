@@ -100,6 +100,8 @@ __all__ = [
     "load_picks",
     "save_picks",
     "picks_dict",
+    "recorded_picks",
+    "picks_from_metadata",
     "load_drift",
     "save_drift",
     "load_mask",
@@ -2362,6 +2364,10 @@ def load_info(path: str) -> list[dict]:
     did before 1.0, e.g., for numpy numbers) are rebuilt from their data
     and no code named in the file is run.
 
+    Pick regions recorded in the metadata (see ``recorded_picks``) are
+    stored in the HDF5 group ``/pick_regions`` of a localization file, which
+    the metadata refers to; they are read from there.
+
     Parameters
     ----------
     path : str
@@ -2385,13 +2391,14 @@ def load_info(path: str) -> list[dict]:
     # metadata embedded in the HDF5 file, so it can be edited by hand.
     try:
         with open(filename, "r") as info_file:
-            return _parse_yaml(info_file, all_documents=True)
+            info = _parse_yaml(info_file, all_documents=True)
+        return _resolve_picks(path, info)
     except FileNotFoundError:
         pass
     # If absent, fall back to metadata embedded in the HDF5 file itself.
     info = _load_info_from_hdf5(path)
     if info is not None:
-        return info
+        return _resolve_picks(path, info)
     # Neither the sidecar file nor embedded metadata was found. Files
     # written before Picasso v0.11 carry no embedded metadata, so their
     # .yaml is the only copy.
@@ -2512,9 +2519,10 @@ _MIXED_PICK_KEYS = {
 
 
 def load_picks(
-    path: str, pixelsize: float | None = None
+    path: str, pixelsize: float | None = None, *, entry: int | None = None
 ) -> tuple[list, str | list[str], float | list[float | None] | None]:
-    """Load pick regions saved by Picasso Render.
+    """Load pick regions saved by Picasso Render, from a picks .yaml file
+    or from the metadata of a localization file.
 
     Positions and sizes are returned in nm. Files written before Picasso
     1.0 store the positions in camera pixels; they are converted with
@@ -2524,13 +2532,25 @@ def load_picks(
     pick, which every function taking picks accepts (see
     ``lib.pick_shapes_and_sizes``).
 
+    Every step of Picasso on picked localizations records its picks in
+    the metadata of the files it produces (see ``picks_from_metadata``),
+    so the picks can be recovered from such a file (.hdf5) even if they
+    were never saved as a picks file.
+
     Parameters
     ----------
     path : str
-        The path to the picks file.
+        The path to the picks file (.yaml), or to a localization file
+        (.hdf5) whose metadata records picks.
     pixelsize : float, optional
-        Camera pixel size in nm, used only for files written before
-        Picasso 1.0. Default is None.
+        Camera pixel size in nm, used only for picks written before
+        Picasso 1.0. For a localization file, the ``Pixelsize`` of its
+        metadata is used if not given. Default is None.
+    entry : int, optional
+        For a localization file: the index of the metadata entry (the
+        step) whose picks are loaded, see ``recorded_picks``. Default is
+        None, i.e., the last step that recorded picks. Not used for a
+        picks file.
 
     Returns
     -------
@@ -2552,11 +2572,13 @@ def load_picks(
     ------
     ValueError
         If the file is not recognized as a picks file, if the pick
-        shape is unknown, or if a shape that needs a size does not
-        carry a positive one.
+        shape is unknown, if a shape that needs a size does not carry a
+        positive one, or if the metadata of a localization file records
+        no picks (at ``entry``).
     MissingPixelsizeError
-        If the file was written before Picasso 1.0 and ``pixelsize`` is
-        None.
+        If the picks were written before Picasso 1.0 and ``pixelsize``
+        is None (and, for a localization file, its metadata has no
+        ``Pixelsize``).
     FileFormatError
         If the file is in a newer major format version, see
         ``check_format_version``.
@@ -2565,13 +2587,30 @@ def load_picks(
     --------
     >>> from picasso import io
     >>> picks, shape, diameter = io.load_picks("movie_locs_picks.yaml")
+
+    The picks used to save picked localizations:
+
+    >>> picks, shape, diameter = io.load_picks("movie_locs_picked.hdf5")
     """
     _check_path_length(path)
-    assert path.endswith(".yaml"), "Picks should be stored in a .yaml file."
+    if not path.endswith(".yaml"):
+        info = load_info(path)
+        return picks_from_metadata(
+            info, entry=entry, pixelsize=pixelsize, path=path
+        )
 
     # load the file
     with open(path, "r") as f:
         regions = _parse_yaml(f)
+    return _picks_from_regions_dict(regions, pixelsize, path)
+
+
+def _picks_from_regions_dict(
+    regions, pixelsize: float | None, path: str, kind: str = "picks file"
+) -> tuple[list, str | list[str], float | list[float | None] | None]:
+    """Picks (nm), shape and size from the contents of a picks file
+    (``regions``, see ``picks_dict``), written in ``path`` (named in
+    errors as ``kind``); see ``load_picks``."""
     if not isinstance(regions, dict):
         raise ValueError("Unrecognized picks file")
 
@@ -2583,9 +2622,7 @@ def load_picks(
     else:
         raise ValueError("Unrecognized picks file")
 
-    check_format_version(
-        regions.get(FORMAT_VERSION_ATTR), path, kind="picks file"
-    )
+    check_format_version(regions.get(FORMAT_VERSION_ATTR), path, kind=kind)
     if FORMAT_VERSION_ATTR not in regions:
         from . import legacy
 
@@ -2604,6 +2641,127 @@ def load_picks(
         picks, size = _picks_from_regions(regions, shape)
     lib.pick_shapes_and_sizes(picks, shape, size)  # e.g., a size of 0
     return picks, shape, size
+
+
+#: Key of the pick regions in the metadata entry of a step on picks,
+#: see ``recorded_picks``.
+PICKS_KEY = "Picks"
+#: HDF5 group of a localization file holding the pick regions of its
+#: metadata, one JSON string dataset per metadata entry (named by the
+#: index of the entry), see ``_split_picks``.
+_PICKS_GROUP = "pick_regions"
+#: What the metadata (``/metadata`` and the .yaml file) holds in place
+#: of pick regions stored in ``_PICKS_GROUP``.
+_PICKS_REFERENCE = "stored in the .hdf5 file (/" + _PICKS_GROUP + "/{name})"
+_PICKS_REFERENCE_RE = re.compile(
+    r"stored in the \.hdf5 file \(/" + _PICKS_GROUP + r"/(\d+)\)"
+)
+
+
+def _is_regions(value) -> bool:
+    """Whether ``value`` is pick regions in the format of a picks file
+    (see ``picks_dict``), as recorded in the metadata."""
+    return isinstance(value, dict) and (
+        "Shape" in value or ("Centers" in value and "Diameter" in value)
+    )
+
+
+def recorded_picks(info: list[dict]) -> list[int]:
+    """Indices of the metadata entries that record pick regions.
+
+    Every step of Picasso on picked localizations (saving picked
+    localizations from Render, ``postprocess.remove_locs_in_picks``,
+    ``postprocess.combine_locs_in_picks``, ...) records its picks under
+    the key ``"Picks"`` (``PICKS_KEY``) of its metadata entry, in the
+    format of a picks file (see ``picks_dict``). Localization files
+    store them in the HDF5 group ``/pick_regions``, so they do not clutter the
+    metadata; ``load_info`` and ``load_locs`` read them back.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata, e.g., from ``load_locs``.
+
+    Returns
+    -------
+    entries : list of int
+        Indices into ``info``, in order.
+
+    Examples
+    --------
+    >>> from picasso import io
+    >>> locs, info = io.load_locs("movie_locs_picked.hdf5")
+    >>> [info[i]["Step"] for i in io.recorded_picks(info)]
+    ['Render : Pick']
+    """
+    return [
+        i
+        for i, entry in enumerate(info)
+        if isinstance(entry, dict) and _is_regions(entry.get(PICKS_KEY))
+    ]
+
+
+def picks_from_metadata(
+    info: list[dict],
+    *,
+    entry: int | None = None,
+    pixelsize: float | None = None,
+    path: str = "The metadata",
+) -> tuple[list, str | list[str], float | list[float | None] | None]:
+    """Pick regions recorded in the metadata of localizations, see
+    ``recorded_picks``.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata, e.g., from ``load_locs``.
+    entry : int, optional
+        Index of the metadata entry (the step) whose picks are returned.
+        Default is None, i.e., the last step that recorded picks.
+    pixelsize : float, optional
+        Camera pixel size in nm, for picks recorded before Picasso 1.0
+        (in camera pixels). Default is None, i.e., the ``Pixelsize`` of
+        the metadata.
+    path : str, optional
+        The file the metadata comes from, named in errors. Default is
+        "The metadata".
+
+    Returns
+    -------
+    picks, shape, size
+        As returned by ``load_picks``.
+
+    Raises
+    ------
+    ValueError
+        If the metadata records no picks (at ``entry``).
+    MissingPixelsizeError
+        If the picks were recorded before Picasso 1.0 and no pixel size
+        is known.
+
+    Examples
+    --------
+    >>> from picasso import io
+    >>> locs, info = io.load_locs("movie_locs_picked.hdf5")
+    >>> picks, shape, diameter = io.picks_from_metadata(info)
+    """
+    entries = recorded_picks(info)
+    if entry is None:
+        if not entries:
+            raise ValueError(f"{path} records no pick regions.")
+        entry = entries[-1]
+    elif entry < 0:
+        entry += len(info)
+    if entry not in entries:
+        raise ValueError(
+            f"Entry {entry} of {path} records no pick regions; entries "
+            f"that do: {entries}."
+        )
+    if pixelsize is None:
+        pixelsize = lib.get_from_metadata(info, "Pixelsize")
+    return _picks_from_regions_dict(
+        info[entry][PICKS_KEY], pixelsize, path, kind="metadata"
+    )
 
 
 def _mixed_picks_from_regions(regions: dict) -> tuple[list, list, list]:
@@ -3310,33 +3468,6 @@ def _save_metadata_in_yaml() -> bool:
     return bool(settings["Save metadata in .yaml"])
 
 
-def _save_picks_in_metadata() -> bool:
-    """Whether to embed the picked regions (pick shape, size and
-    positions) in the metadata when saving picked localizations from
-    Render.
-
-    The regions are stored in the same format as a picks ``.yaml`` file
-    (see ``load_picks``), so the picks used to generate a file can be
-    recovered from it. This can add a lot of data to the metadata (one
-    entry per pick, and polygonal picks store every vertex), so it
-    defaults to False. When the setting is absent, the default is
-    persisted to the user settings file so it becomes visible and
-    editable.
-
-    Returns
-    -------
-    bool
-        True if the picked regions should be saved in the metadata.
-    """
-    settings = load_user_settings()
-    # cannot rely on truthiness: AutoDict auto-creates an empty (falsy)
-    # dict for a missing key, so check membership explicitly.
-    if "Save picks in metadata" not in settings:
-        settings["Save picks in metadata"] = False
-        save_user_settings(settings)
-    return bool(settings["Save picks in metadata"])
-
-
 #: File formats that the color bar (LUT) of a rendered property can be
 #: saved in, see ``colorbar_export_format``. The first one is the
 #: default.
@@ -3444,6 +3575,115 @@ def strip_mm_metadata(info: list[dict]) -> list[dict]:
         )
         for entry in info
     ]
+
+
+def _split_picks(info: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """Metadata with the pick regions (see ``recorded_picks``) replaced
+    by references to the datasets of the HDF5 group ``/pick_regions`` that
+    store them, and the contents of these datasets (JSON strings) by
+    name. The entries of ``info`` are not modified."""
+    written, datasets = [], {}
+    for i, entry in enumerate(info):
+        if isinstance(entry, dict) and _is_regions(entry.get(PICKS_KEY)):
+            try:
+                payload = json.dumps(_plain_yaml_value(entry[PICKS_KEY]))
+            except (TypeError, ValueError):
+                payload = None  # kept in the metadata
+            if payload is not None:
+                name = str(i)
+                datasets[name] = payload
+                entry = {
+                    **entry,
+                    PICKS_KEY: _PICKS_REFERENCE.format(name=name),
+                }
+        written.append(entry)
+    return written, datasets
+
+
+def _embed_metadata(
+    hdf_file: h5py.File, info: list[dict]
+) -> tuple[list[dict], bool]:
+    """Embed metadata in an open HDF5 file: the pick regions in the
+    group ``/pick_regions`` (see ``_split_picks``) and the rest as the
+    JSON string dataset ``/metadata``, see ``_write_metadata_dataset``.
+    The pick regions stay in the metadata if the file already holds a
+    dataset of that name.
+
+    Returns
+    -------
+    written : list of dict
+        The metadata to write in the .yaml file next to the HDF5 file:
+        with references to ``/pick_regions``, or ``info`` itself if the
+        metadata could not be embedded (then nothing is written to
+        ``/pick_regions``).
+    embedded : bool
+        Whether the metadata was embedded.
+    """
+    if _PICKS_GROUP in hdf_file:
+        written, picks = info, {}
+    else:
+        written, picks = _split_picks(info)
+    if not _write_metadata_dataset(hdf_file, written):
+        return info, False
+    if picks:
+        group = hdf_file.create_group(_PICKS_GROUP)
+        for name, payload in picks.items():
+            group.create_dataset(name, data=payload)
+    return written, True
+
+
+def _resolve_picks(path: str, info: list[dict]) -> list[dict]:
+    """Metadata of the HDF5 file ``path`` with the references to the
+    pick regions it stores in ``/pick_regions`` (see ``_split_picks``) replaced
+    by the regions. A reference that cannot be resolved (e.g., the
+    .yaml file was copied without its .hdf5 file) is kept, with a
+    warning."""
+    references = {}
+    for i, entry in enumerate(info):
+        value = entry.get(PICKS_KEY) if isinstance(entry, dict) else None
+        if isinstance(value, str):
+            match = _PICKS_REFERENCE_RE.search(value)
+            if match is not None:
+                references[i] = match.group(1)
+    if not references:
+        return info
+
+    def read(**kwargs) -> dict:
+        with h5py.File(path, "r", **kwargs) as hdf_file:
+            group = hdf_file.get(_PICKS_GROUP)
+            if not isinstance(group, h5py.Group):
+                return {}
+            return {
+                name: group[name][()]
+                for name in set(references.values())
+                if name in group
+            }
+
+    try:
+        try:
+            stored = read()
+        except OSError:
+            # network storage, see _load_info_from_hdf5
+            stored = read(locking=False)
+    except OSError:
+        stored = {}
+    info = list(info)
+    for i, name in references.items():
+        raw = stored.get(name)
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            regions = json.loads(raw) if raw is not None else None
+        except (ValueError, TypeError):
+            regions = None
+        if not _is_regions(regions):
+            warnings.warn(
+                f"The pick regions of step {i} of the metadata of {path} "
+                f"(/{_PICKS_GROUP}/{name}) could not be read."
+            )
+            continue
+        info[i] = {**info[i], PICKS_KEY: regions}
+    return info
 
 
 def _write_metadata_dataset(hdf_file: h5py.File, info: list[dict]) -> bool:
@@ -6904,8 +7144,8 @@ def save_datasets(path: str, info: dict, **kwargs) -> None:
         for key, val in kwargs.items():
             rec_locs = val.to_records(index=False)
             locs_file.create_dataset(key, data=rec_locs)
-        embedded = _write_metadata_dataset(locs_file, info)
-    _write_sidecar(path, info, embedded)
+        written, embedded = _embed_metadata(locs_file, info)
+    _write_sidecar(path, written, embedded)
 
 
 def save_locs(
@@ -6953,12 +7193,12 @@ def save_locs(
     with h5py.File(path, "w") as locs_file:
         _write_format_attrs(locs_file)
         locs_file.create_dataset("locs", data=rec_locs)
-        embedded = _write_metadata_dataset(locs_file, info)
+        written, embedded = _embed_metadata(locs_file, info)
         if pyramid is not None:
             from . import spatial_index
 
             spatial_index.save_render_index(locs_file, pyramid)
-    _write_sidecar(path, info, embedded)
+    _write_sidecar(path, written, embedded)
 
 
 def _write_sidecar(path: str, info: list[dict], embedded: bool) -> None:
@@ -7617,8 +7857,8 @@ def save_identifications(
     with h5py.File(path, "w") as ids_file:
         _write_format_attrs(ids_file)
         ids_file.create_dataset("identifications", data=rec_ids)
-        embedded = _write_metadata_dataset(ids_file, info)
-    _write_sidecar(path, info, embedded)
+        written, embedded = _embed_metadata(ids_file, info)
+    _write_sidecar(path, written, embedded)
 
 
 def load_identifications(path: str) -> tuple[pd.DataFrame, list[dict]]:
