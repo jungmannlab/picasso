@@ -63,6 +63,7 @@
   "load_movie_all",
   "load_tif_concatenated",
   "find_tif_movies",
+  "find_movies",
   "save_raw",
   "AbstractPicassoMovie",
   "ConcatenatedTiffMovie",

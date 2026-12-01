@@ -15,6 +15,7 @@ import abc
 import copy
 import datetime
 import functools
+import glob
 import logging
 import re
 import json
@@ -80,6 +81,7 @@ __all__ = [
     "load_movie_all",
     "load_tif_concatenated",
     "find_tif_movies",
+    "find_movies",
     "save_raw",
     "AbstractPicassoMovie",
     "ConcatenatedTiffMovie",
@@ -6773,6 +6775,65 @@ def find_tif_movies(
                 continue
             paths.append(os.path.abspath(os.path.join(directory, name)))
     return sorted(paths, key=natural_path_key if key is None else key)
+
+
+def _first_files_of_tif_series(directory: str) -> list[str]:
+    """The .tif files in ``directory``, keeping only the first file of
+    each consecutive ``.ome.tif`` or ``NDTiffStack`` series:
+    ``load_movie`` re-attaches the others to it. E.g., of ``file.ome.tif``,
+    ``file_1.ome.tif`` and ``file_2.ome.tif``, only ``file.ome.tif`` is
+    returned."""
+    files = glob.glob(directory + "/*.tif")
+    newlist = [os.path.abspath(file) for file in files]
+    for file in files:
+        path = os.path.abspath(file)
+        folder = os.path.dirname(path)
+        if "NDTiffStack" in path:
+            base, ext = os.path.splitext(path)
+            base = re.escape(base)
+            pattern = re.compile(base + r"_(\d*).tif")
+        else:
+            # split two extensions as in .ome.tif
+            base, ext = os.path.splitext(os.path.splitext(path)[0])
+            base = re.escape(base)
+            # the basename and the number of the file
+            pattern = re.compile(base + r"_(\d*).ome.tif")
+        entries = [_.path for _ in os.scandir(folder) if _.is_file()]
+        matches = [re.match(pattern, _) for _ in entries]
+        datafiles = [_.group(0) for _ in matches if _ is not None]
+        for element in datafiles:
+            if element in newlist:
+                newlist.remove(element)
+    return newlist
+
+
+def find_movies(directory: str) -> list[str]:
+    """Find the movies in a folder (not its sub-folders), one path per
+    movie, as ``picasso localize`` does for a folder.
+
+    Every format Picasso opens is found (see ``MOVIE_EXTENSIONS``). Of a
+    movie split over consecutive ``.ome.tif`` or ``NDTiffStack`` files,
+    only the first file is returned, which opens the whole movie.
+
+    Parameters
+    ----------
+    directory : str
+        Folder to search.
+
+    Returns
+    -------
+    paths : list of str
+        The .tif movies first, then the other formats sorted by name.
+    """
+    tif_files = _first_files_of_tif_series(directory)
+    others = sorted(
+        path
+        for path in glob.glob(os.path.join(directory, "*"))
+        if os.path.splitext(path)[1].lower() in MOVIE_EXTENSIONS
+        # .tif files are collected series by series above
+        and os.path.splitext(path)[1] != ".tif"
+    )
+    return tif_files + others
 
 
 def load_tif_concatenated(

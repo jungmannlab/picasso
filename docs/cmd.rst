@@ -126,7 +126,8 @@ into the console):
 Picasso will analyze the folder and process every movie in it, in all the
 formats that Localize opens (see :ref:`localize-file-formats`). If ``.tif``
 files have consecutive names (e.g., ``File.ome.tif``, ``File_1.ome.tif``,
-``File_2.ome.tif``), they will be treated as one movie.
+``File_2.ome.tif``), they will be treated as one movie. The same batch can be
+run from the GUI, see :ref:`localize-batch`.
 
 Drift correction
 ~~~~~~~~~~~~~~~~

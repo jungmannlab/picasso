@@ -537,6 +537,37 @@ The metadata is taken from the first file, with the frame count set to the total
       movie, info = io.load_tif_concatenated(["run_1.ome.tif", "run_2.ome.tif"])
 
 
+.. _localize-batch:
+
+Batch localize
+~~~~~~~~~~~~~~
+
+``Analyze`` > ``Batch localize...`` localizes several movies one after another, the GUI counterpart of ``picasso localize foldername`` (see :doc:`../cmd`).
+
+1. Set up the analysis on one movie first: the identification and fit settings of the Parameters dialog, and optionally the ROI, the frame range and the drift correction.
+2. Open ``Batch localize...`` and add the movies with ``Add movies...`` or ``Add folder...``. A folder adds the movies directly in it (not in its sub-folders), in all formats that Localize opens; the continuation files of a split OME-TIFF stack are opened with their first file, as on the command line.
+3. Click ``Localize all``.
+
+Each movie is opened, identified, fitted and saved next to it (``_locs.hdf5``), exactly as ``Localize (Identify & Fit)`` does, with the settings of step 1. The status bar shows the movie the batch is at. A movie without metadata (e.g., ``.raw`` without its ``.yaml``) asks for it when it is opened.
+
+A movie that cannot be opened, has no spots or whose fit fails is skipped and the batch goes on. ``Analyze`` > ``Abort``, or canceling a movie while it opens, stops the batch, as does a fit that cannot start (e.g., a missing calibration), since it would not start for the other movies either. At the end, a summary lists the outcome of each movie.
+
+.. dropdown:: Python
+   :icon: code
+   :class-container: api-example
+
+   ``io.find_movies`` lists the movies of a folder as the batch does; each
+   one is then localized as in :ref:`localize-identification`.
+
+   .. code-block:: python
+
+      from picasso import io
+
+      for path in io.find_movies("data"):
+          movie, info = io.load_movie(path)
+          ...
+
+
 .. _localize-saving-loading-identifications:
 
 Saving and loading identifications

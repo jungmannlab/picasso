@@ -814,6 +814,11 @@ _CONVERGENCE_MINIMUMS = dict.fromkeys(_VECTORFIT_CODES, 1e-12)
 # Steps allotted to each file in the load progress dialog, so the bar can
 # advance smoothly within a file from the loader's per-page reports.
 PROGRESS_RESOLUTION = 1000
+# how often (ms) a batch localization checks whether the current movie
+# is done, see Window._batch_poll
+BATCH_POLL_INTERVAL = 200
+# movies listed by name in the summary of a batch localization
+BATCH_SUMMARY_LINES = 25
 
 # position of a file within a multi-file movie, appended to the loader's
 # phase labels by ``picasso.io``: "(2/3)" or "(2/3, part 1/2)"
@@ -3039,6 +3044,151 @@ class LifetimeDialog(lib.Dialog):
         style.style_axes(axes)
         style.label(axes, "Microtime (ns)", "Counts")
         self.canvas.draw_idle()
+
+
+class BatchLocalizeDialog(lib.Dialog):
+    """Dialog for choosing the movies of a batch localization (see
+    ``Window.start_batch_localize``), the GUI counterpart of
+    ``picasso localize`` on a folder.
+
+    Each movie is localized with the current settings, so the dialog
+    has no settings of its own.
+    """
+
+    def __init__(self, window: QtWidgets.QWidget) -> None:
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Batch localize")
+        self.resize(700, 420)
+        vbox = QtWidgets.QVBoxLayout(self)
+        label = QtWidgets.QLabel(
+            "Each movie is opened, identified, fitted and saved next to"
+            " it (_locs.hdf5), as Localize (Identify & Fit) does, with the"
+            " current settings of the Parameters dialog, including the"
+            " ROI, the frame range and the drift correction. A movie"
+            " without metadata asks for it when it is opened."
+        )
+        label.setWordWrap(True)
+        vbox.addWidget(label)
+
+        hbox = QtWidgets.QHBoxLayout()
+        vbox.addLayout(hbox)
+        self.file_list = QtWidgets.QListWidget()
+        self.file_list.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.file_list.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)
+        hbox.addWidget(self.file_list)
+
+        buttons_vbox = QtWidgets.QVBoxLayout()
+        hbox.addLayout(buttons_vbox)
+        for label_text, slot in (
+            ("Add movies...", self.add_files),
+            ("Add folder...", self.add_folder),
+            ("Remove", self.remove_selected),
+            ("Clear", self.file_list.clear),
+        ):
+            button = QtWidgets.QPushButton(label_text)
+            button.setAutoDefault(False)
+            button.clicked.connect(slot)
+            buttons_vbox.addWidget(button)
+        buttons_vbox.addStretch(1)
+
+        self.count_label = QtWidgets.QLabel()
+        vbox.addWidget(self.count_label)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setText("Localize all")
+        vbox.addWidget(self.buttons)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.file_list.model().rowsInserted.connect(self._update_count)
+        self.file_list.model().rowsRemoved.connect(self._update_count)
+        self._update_count()
+
+    def _directory(self) -> str | None:
+        pwd = getattr(self.window, "pwd", None)
+        if not pwd:
+            return None
+        return pwd if os.path.isdir(pwd) else os.path.dirname(pwd)
+
+    def add_paths(self, paths: list[str]) -> None:
+        """Append ``paths`` that are not listed yet."""
+        existing = set(self.paths())
+        for path in paths:
+            path = os.path.abspath(path)
+            if path in existing:
+                continue
+            existing.add(path)
+            item = QtWidgets.QListWidgetItem(path)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.file_list.addItem(item)
+
+    def add_files(self) -> None:
+        """Add movies chosen in a file dialog."""
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self,
+            "Add movies",
+            directory=self._directory(),
+            filter=IMAGE_FILTER,
+        )
+        if paths:
+            self.window.pwd = paths[0]
+            self.add_paths(paths)
+
+    def add_folder(self) -> None:
+        """Add the movies of a folder (not its sub-folders), as
+        ``picasso localize`` finds them (see ``io.find_movies``)."""
+        directory = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Add the movies of a folder", directory=self._directory()
+        )
+        if not directory:
+            return
+        paths = io.find_movies(directory)
+        if not paths:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                f"No movies were found in {directory}.",
+            )
+            return
+        self.window.pwd = directory
+        self.add_paths(paths)
+
+    def remove_selected(self) -> None:
+        for item in self.file_list.selectedItems():
+            self.file_list.takeItem(self.file_list.row(item))
+
+    def _update_count(self) -> None:
+        n = self.file_list.count()
+        self.count_label.setText(f"{n} movie(s)")
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setEnabled(n > 0)
+
+    def paths(self) -> list[str]:
+        """The absolute movie paths in their order."""
+        return [
+            self.file_list.item(row).data(QtCore.Qt.ItemDataRole.UserRole)
+            for row in range(self.file_list.count())
+        ]
+
+    @staticmethod
+    def getPaths(parent: QtWidgets.QWidget) -> tuple[list[str], bool]:
+        dialog = BatchLocalizeDialog(parent)
+        result = dialog.exec()
+        return (
+            dialog.paths(),
+            result == QtWidgets.QDialog.DialogCode.Accepted,
+        )
 
 
 class ConcatenateMoviesDialog(lib.Dialog):
@@ -9121,6 +9271,10 @@ class Window(QtWidgets.QMainWindow):
         self.status_bar = self.statusBar()
         self.task_status = TaskStatusWidget(self)
         self.status_bar.addPermanentWidget(self.task_status)
+        # the movie a batch localization is at, see start_batch_localize
+        self.batch_label = QtWidgets.QLabel()
+        self.batch_label.setVisible(False)
+        self.status_bar.addPermanentWidget(self.batch_label)
         self.status_bar_frame_indicator = QtWidgets.QLabel()
         self.status_bar.addPermanentWidget(self.status_bar_frame_indicator)
 
@@ -9189,6 +9343,12 @@ class Window(QtWidgets.QMainWindow):
         # ... and for a "Fit" batch that fits every channel (or split-FOV
         # region) on its own, see ``_fit_independent``.
         self._multi_fit = None
+        # Bookkeeping for "Batch localize", which opens and localizes
+        # several movies in turn; None when not running.
+        self._batch = None
+        self._batch_timer = QtCore.QTimer(self)
+        self._batch_timer.setInterval(BATCH_POLL_INTERVAL)
+        self._batch_timer.timeout.connect(self._batch_poll)
         # Split-FOV region currently being fitted on its own: its label is
         # appended to every file that fit writes (see channel_output_base).
         self._region_suffix = ""
@@ -9739,6 +9899,9 @@ class Window(QtWidgets.QMainWindow):
         localize_action.setShortcut("Ctrl+L")
         localize_action.triggered.connect(self.localize)
         analyze_menu.addAction(localize_action)
+        batch_localize_action = analyze_menu.addAction("Batch localize...")
+        batch_localize_action.triggered.connect(self.batch_localize_dialog)
+        analyze_menu.addAction(batch_localize_action)
         analyze_menu.addSeparator()
         self.abort_action = analyze_menu.addAction("Abort")
         self.abort_action.setShortcut("Ctrl+.")
@@ -11073,6 +11236,7 @@ class Window(QtWidgets.QMainWindow):
         no longer wanted) and it is left to wind down on its own, so a
         new movie can be opened right away. Dropping the progress dialog
         is part of that - ``setValue()`` re-shows a canceled one."""
+        self._batch_set_outcome("aborted", "canceled while opening")
         progress, self._load_progress = self._load_progress, None
         if progress is not None:
             # disconnect first: closing re-emits ``canceled``
@@ -11194,6 +11358,10 @@ class Window(QtWidgets.QMainWindow):
                 self._load_progress.canceled.disconnect()
             except TypeError:  # nothing connected
                 pass
+            # reset() also stops the timer that shows the dialog after its
+            # minimum duration; close() alone does not, so a load that
+            # failed within it showed the dialog afterwards, for good
+            self._load_progress.reset()
             self._load_progress.close()
             self._load_progress = None
         if self._load_thread is not None:
@@ -11212,6 +11380,7 @@ class Window(QtWidgets.QMainWindow):
         self._finish_load()
         if not movies:
             return
+        self._batch_set_outcome("loaded", "opened")
         names = [
             self._channel_name(
                 infos[i], paths[i], i, multi_file=self._load_multi_file
@@ -11230,6 +11399,12 @@ class Window(QtWidgets.QMainWindow):
     def _on_load_failed(self, message: str) -> None:
         """Report a load error and tear down the worker."""
         self._finish_load()
+        if self._batch is not None:
+            # one movie of a batch: listed in its summary, which goes on
+            self._batch_set_outcome(
+                "failed", f"could not be opened: {message}"
+            )
+            return
         QtWidgets.QMessageBox.warning(self, "Could not load file", message)
 
     def _channel_name(
@@ -14402,6 +14577,7 @@ class Window(QtWidgets.QMainWindow):
             # one channel aborted: the rest of the batch goes with it
             self._abort_independent_fit()
             return
+        self._batch_set_outcome("aborted", "aborted")
         self.status_bar.showMessage("Aborted.")
 
     def on_fit_failed(self, message: str) -> None:
@@ -14413,10 +14589,14 @@ class Window(QtWidgets.QMainWindow):
         message : str
             The error, from the worker.
         """
+        # before on_worker_aborted, which would record an abort
+        in_batch = self._batch is not None
+        self._batch_set_outcome("failed", f"fit failed: {message}")
         self.on_worker_aborted()
         self.task_status.set_outcome("failed")
         self.status_bar.showMessage("Fit failed.")
-        QtWidgets.QMessageBox.warning(self, "Fit failed", message)
+        if not in_batch:  # a batch lists it in its summary and goes on
+            QtWidgets.QMessageBox.warning(self, "Fit failed", message)
 
     def identify(
         self,
@@ -14660,6 +14840,7 @@ class Window(QtWidgets.QMainWindow):
             self.ready_for_fit = False
             # drawn first: a frame with nothing to fit clears the status bar
             self.draw_frame()
+            self._batch_set_outcome("skipped", "no spots identified")
             self.status_bar.showMessage(
                 f"No spots identified (Box Size: {parameters['Box Size']}; "
                 f"{_format_threshold(parameters)}). Lower the "
@@ -17025,6 +17206,10 @@ class Window(QtWidgets.QMainWindow):
         fiducial_check = self.parameters_dialog.fiducial_check.isChecked()
         if aim_check or fiducial_check:
             self.drift_correction(aim_check, aim_segmentation, fiducial_check)
+        if self._multi_fit is None:
+            self._batch_set_outcome(
+                "saved", f"{len(self.locs):,} localizations"
+            )
         # this channel is done with, drift correction included: on to the
         # next one (see _fit_independent)
         if self._multi_fit is not None:
@@ -17381,6 +17566,149 @@ class Window(QtWidgets.QMainWindow):
             self.fit(calibrate_z=calibrate_z)
         else:
             self.identify(fit_afterwards=True, calibrate_z=calibrate_z)
+
+    def batch_localize_dialog(self) -> None:
+        """Choose movies and localize them one after another, see
+        ``start_batch_localize``."""
+        if self._batch is not None or self._batch_busy():
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                "Wait for the running task to finish (or abort it) before"
+                " starting a batch.",
+            )
+            return
+        paths, ok = BatchLocalizeDialog.getPaths(self)
+        if ok and paths:
+            self.start_batch_localize(paths)
+
+    def start_batch_localize(self, paths: list[str]) -> None:
+        """Open and localize ``paths`` one after another, as Localize
+        (Identify & Fit) does for one movie, with the current settings.
+
+        The batch drives the window's own steps: each movie is opened
+        (``open``), then localized (``localize``), which saves the
+        localizations (and applies the drift correction, if selected).
+        When nothing runs any more (no load, no worker, no open dialog),
+        the movie is done and the next one is opened (see
+        ``_batch_poll``). A movie that cannot be opened, has no spots or
+        whose fit fails is skipped; aborting or canceling stops the
+        batch, as does a fit that is refused before it starts (e.g., a
+        missing calibration), since the other movies would be refused
+        alike.
+
+        Parameters
+        ----------
+        paths : list of str
+            Movies to localize, in order.
+        """
+        self._batch = {
+            "paths": list(paths),
+            "index": -1,
+            "phase": None,
+            "outcome": None,
+            "results": [],
+        }
+        self.batch_label.setVisible(True)
+        self._batch_next()
+        self._batch_timer.start()
+
+    def _batch_busy(self) -> bool:
+        """Whether the window is still working on something: a load, a
+        worker, a multichannel step or a dialog waiting for an answer."""
+        return (
+            self._load_thread is not None
+            or self._active_worker is not None
+            or self._multi_fit is not None
+            or self._multi_identify is not None
+            or QtWidgets.QApplication.activeModalWidget() is not None
+        )
+
+    def _batch_set_outcome(self, kind: str, text: str) -> None:
+        """Record how the current movie of a batch ended, if a batch
+        runs and nothing was recorded yet.
+
+        Parameters
+        ----------
+        kind : {"loaded", "saved", "skipped", "failed", "aborted"}
+            The outcome.
+        text : str
+            What happened, for the summary.
+        """
+        if self._batch is not None and self._batch["outcome"] is None:
+            self._batch["outcome"] = (kind, text)
+
+    def _batch_next(self) -> None:
+        """Open the next movie of the batch, or end it."""
+        batch = self._batch
+        batch["index"] += 1
+        if batch["index"] >= len(batch["paths"]):
+            self._batch_finish()
+            return
+        path = batch["paths"][batch["index"]]
+        batch["phase"] = "load"
+        batch["outcome"] = None
+        self.batch_label.setText(
+            f"Batch {batch['index'] + 1}/{len(batch['paths'])}:"
+            f" {os.path.basename(path)}"
+        )
+        self.pwd = path
+        self.open(path)
+
+    def _batch_poll(self) -> None:
+        """Take the batch a step further once the window is idle: start
+        localizing an opened movie, or record the movie's outcome and go
+        on to the next one."""
+        batch = self._batch
+        if batch is None:
+            self._batch_timer.stop()
+            return
+        if self._batch_busy():
+            return
+        outcome = batch["outcome"]
+        if batch["phase"] == "load":
+            if outcome is not None and outcome[0] == "loaded":
+                batch["phase"] = "localize"
+                batch["outcome"] = None
+                self.localize()
+                return
+            if outcome is None:  # e.g., a metadata prompt was canceled
+                outcome = ("skipped", "not opened")
+        elif outcome is None:
+            # refused before anything ran; its own message said why
+            message = self.status_bar.currentMessage()
+            outcome = ("stopped", message or "not localized")
+        path = batch["paths"][batch["index"]]
+        batch["results"].append((path, *outcome))
+        if outcome[0] in ("aborted", "stopped"):
+            self._batch_finish()
+        else:
+            self._batch_next()
+
+    def _batch_finish(self) -> None:
+        """End the batch and summarize what happened to each movie."""
+        batch, self._batch = self._batch, None
+        self._batch_timer.stop()
+        self.batch_label.setVisible(False)
+        results = batch["results"]
+        n_movies = len(batch["paths"])
+        n_saved = sum(kind == "saved" for _, kind, _ in results)
+        lines = [
+            f"{os.path.basename(path)}: {text}" for path, kind, text in results
+        ]
+        if len(lines) > BATCH_SUMMARY_LINES:
+            n_more = len(lines) - BATCH_SUMMARY_LINES
+            lines = lines[:BATCH_SUMMARY_LINES] + [f"... and {n_more} more"]
+        text = f"Localized {n_saved} of {n_movies} movie(s).\n\n" + "\n".join(
+            lines
+        )
+        n_left = n_movies - len(results)
+        if n_left:
+            text += f"\n\nStopped: {n_left} movie(s) were not opened."
+        self.status_bar.showMessage(
+            f"Batch localize: localized {n_saved} of {n_movies} movie(s)."
+        )
+        QtWidgets.QMessageBox.information(self, "Batch localize", text)
 
     def identifications_outdated(self) -> bool:
         """Check whether the identification settings (box size, min. net

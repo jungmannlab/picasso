@@ -2478,66 +2478,17 @@ def _start_server(network: bool = False) -> None:
     sys.exit(stcli.main())
 
 
-def _check_consecutive_tif(filepath: str) -> list[str]:
-    """Return only the first file of each consecutive ome.tif or
-    NDTiffStack series found in ``filepath``.
-
-    ``load_movie`` detects consecutive files automatically, so passing
-    only the first file avoids redundant reconstructions.
-    E.g. folder with file.ome.tif, file_1.ome.tif, file_2.ome.tif
-    returns only file.ome.tif.
-    """
-    import os as _os
-    import os.path as _ospath
-    import re as _re
-    from glob import glob
-
-    files = glob(filepath + "/*.tif")
-    newlist = [_ospath.abspath(file) for file in files]
-    for file in files:
-        path = _ospath.abspath(file)
-        directory = _ospath.dirname(path)
-        if "NDTiffStack" in path:
-            base, ext = _ospath.splitext(path)
-            base = _re.escape(base)
-            pattern = _re.compile(base + r"_(\d*).tif")
-        else:
-            base, ext = _ospath.splitext(
-                _ospath.splitext(path)[0]
-            )  # split two extensions as in .ome.tif
-            base = _re.escape(base)
-            # This matches the basename + an appendix of the file number
-            pattern = _re.compile(base + r"_(\d*).ome.tif")
-        entries = [_.path for _ in _os.scandir(directory) if _.is_file()]
-        matches = [_re.match(pattern, _) for _ in entries]
-        matches = [_ for _ in matches if _ is not None]
-        datafiles = [_.group(0) for _ in matches]
-        if datafiles != []:
-            for element in datafiles:
-                newlist.remove(element)
-    return newlist
-
-
 def _localize_collect_paths(files: str) -> list[str]:
     """Resolve ``files`` to a list of movie file paths to process: the
     movies of every format Picasso opens (``io.MOVIE_EXTENSIONS``) in a
     folder, or the files matching a pattern."""
     from glob import glob
-    from os.path import isdir, join, splitext
-    from .io import MOVIE_EXTENSIONS
+    from os.path import isdir
+    from .io import find_movies
 
     if isdir(files):
         print("Analyzing folder")
-        # the first file of each movie split over several .tif files
-        tif_files = _check_consecutive_tif(files)
-        others = sorted(
-            path
-            for path in glob(join(files, "*"))
-            if splitext(path)[1].lower() in MOVIE_EXTENSIONS
-            # .tif files are collected series by series above
-            and splitext(path)[1] != ".tif"
-        )
-        paths = tif_files + others
+        paths = find_movies(files)
         print("A total of {} files detected".format(len(paths)))
     else:
         paths = glob(files)
