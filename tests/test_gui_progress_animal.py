@@ -8,7 +8,7 @@ settings.
 
 from __future__ import annotations
 
-from PyQt6 import QtWidgets
+from PyQt6 import QtCore, QtWidgets
 
 from picasso import io, lib_qt
 
@@ -110,3 +110,66 @@ def test_paints_and_animates(qt_offscreen):
     assert not bar._timer.isActive()
     assert not bar.grab().isNull()
     bar.close()
+
+
+# ---------------------------------------------------------------------------
+# Status bars that end long messages with "..."
+# ---------------------------------------------------------------------------
+
+LONG = (
+    "Identifying spots: frame 4,321 / 10,000 "
+    "(Box Size: 7; Min. Net Gradient: 5,000) ..."
+)
+
+
+def test_status_bar_elides_long_message(qt_offscreen):
+    window = QtWidgets.QMainWindow()
+    status_bar = lib_qt.use_elided_status_bar(window)
+    assert window.statusBar() is status_bar
+    label = QtWidgets.QLabel("Frame 1,234 / 10,000")
+    status_bar.addPermanentWidget(label)
+    window.resize(300, 200)
+    window.show()
+    qt_offscreen.processEvents()
+    status_bar.showMessage(LONG)
+    text = status_bar.elided_message()
+    assert text != LONG and text.endswith("…")
+    # it ends before the permanent widget
+    assert status_bar.message_rect().right() < label.x()
+    status_bar.grab()  # paints
+    assert status_bar._elided
+    window.resize(1600, 200)
+    qt_offscreen.processEvents()
+    assert status_bar.elided_message() == LONG
+    status_bar.removeWidget(label)
+    assert status_bar._items == []
+    window.close()
+
+
+def test_localize_play_button_shrinks_to_icon(qt_offscreen):
+    from picasso.gui import localize, minigame
+
+    settings = io.load_user_settings()
+    settings[minigame.SETTINGS_KEY] = {minigame.OFFER_KEY: True}
+    io.save_user_settings(settings)
+    window = localize.Window()
+    try:
+        assert isinstance(window.status_bar, lib_qt.ElidedStatusBar)
+        window.show()
+        widget = window.task_status
+        widget._begin()
+        button = widget.play_button
+        style = QtCore.Qt.ToolButtonStyle
+        window.resize(1600, window.height())
+        qt_offscreen.processEvents()
+        assert button.toolButtonStyle() == style.ToolButtonTextBesideIcon
+        window.resize(600, window.height())
+        qt_offscreen.processEvents()
+        assert button.toolButtonStyle() == style.ToolButtonIconOnly
+        assert button.toolTip() == button.text()
+        window.resize(1600, window.height())
+        qt_offscreen.processEvents()
+        assert button.toolButtonStyle() == style.ToolButtonTextBesideIcon
+        widget._end_if_idle()
+    finally:
+        window.close()

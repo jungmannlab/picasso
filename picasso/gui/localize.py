@@ -8974,9 +8974,17 @@ class TaskStatusWidget(QtWidgets.QWidget):
         self.bar.setTextVisible(False)
         self.bar.setFixedWidth(120)
         self.remaining = QtWidgets.QLabel()
+        # room for the usual text, so the message next to it does not
+        # jump with every update
+        self.remaining.setMinimumWidth(
+            self.remaining.fontMetrics().horizontalAdvance(
+                "100 %, 00m:00s left"
+            )
+        )
         self.play_button = QtWidgets.QToolButton()
         self.play_button.setIcon(minigame.play_icon())
         self.play_button.setText(minigame.play_button_text())
+        self.play_button.setToolTip(minigame.play_button_text())
         self.play_button.setToolButtonStyle(
             QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
@@ -8987,13 +8995,67 @@ class TaskStatusWidget(QtWidgets.QWidget):
         layout.setSpacing(4)
         for widget in (self.bar, self.remaining, self.play_button):
             layout.addWidget(widget)
+        # as wide as its contents: the rest is the message's
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         self._workers: list[QtCore.QThread] = []
         self._outcome: str | None = None
         self._message = ""
         self.link: minigame.TaskLink | None = None
         window.abort_action.changed.connect(self._on_abort_changed)
         window.status_bar.messageChanged.connect(self._on_message)
+        window.status_bar.installEventFilter(self)
         self.hide()
+
+    #: The message left of the widget keeps at least this many average
+    #: characters; with less room, the Play button shows only its icon.
+    MIN_MESSAGE_CHARS = 45
+
+    def eventFilter(
+        self, watched: QtCore.QObject, event: QtCore.QEvent
+    ) -> bool:
+        """Fit the Play button to the status bar's new width."""
+        if event.type() == QtCore.QEvent.Type.Resize:
+            self._fit_play_button()
+        return False
+
+    def _set_play_text(self, text: str) -> None:
+        self.play_button.setText(text)
+        self.play_button.setToolTip(text)
+        self._fit_play_button()
+
+    def _fit_play_button(self) -> None:
+        """Show the Play button's text only if the message keeps room
+        for ``MIN_MESSAGE_CHARS`` characters; otherwise only its icon,
+        with the text as the tooltip."""
+        window = self._window
+        status_bar = getattr(window, "status_bar", None)
+        if status_bar is None:
+            return
+        button = self.play_button
+        metrics = button.fontMetrics()
+        text_width = metrics.horizontalAdvance(button.text()) + 8
+        compact = (
+            button.toolButtonStyle()
+            == QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        # the permanent widgets as wide as with the text on the button
+        used = self.sizeHint().width() + (text_width if compact else 0)
+        for name in ("batch_label", "status_bar_frame_indicator"):
+            widget = getattr(window, name, None)
+            if widget is not None and not widget.isHidden():
+                used += widget.sizeHint().width() + 6
+        room = status_bar.width() - used - 24  # margins, size grip
+        wanted = self.MIN_MESSAGE_CHARS * metrics.averageCharWidth()
+        style = (
+            QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+            if room < wanted
+            else QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        if button.toolButtonStyle() != style:
+            button.setToolButtonStyle(style)
 
     def track(self, worker: QtCore.QThread) -> None:
         """Show the task of ``worker`` until it and the workers started
@@ -9021,7 +9083,7 @@ class TaskStatusWidget(QtWidgets.QWidget):
         if self._message:
             self.link.set_label(self._message)
         self.link.set_cancelable(window.abort_action.isEnabled())
-        self.play_button.setText(minigame.play_button_text())
+        self._set_play_text(minigame.play_button_text())
         # read anew for every task: the user settings may have changed
         self.play_button.setVisible(minigame.offered())
         self.bar.set_animal_shown(lib_qt.progress_animal_shown())
@@ -9084,7 +9146,7 @@ class TaskStatusWidget(QtWidgets.QWidget):
     def play(self) -> None:
         """Open the minigame, showing the running task."""
         minigame.play(self.link)
-        self.play_button.setText(minigame.play_button_text())
+        self._set_play_text(minigame.play_button_text())
 
 
 class Window(QtWidgets.QMainWindow):
@@ -9272,7 +9334,8 @@ class Window(QtWidgets.QMainWindow):
         central_layout.addWidget(self.frame_slider)
         central_layout.addWidget(self.contrast_bar)
         self.setCentralWidget(central_widget)
-        self.status_bar = self.statusBar()
+        # long messages end with "..." instead of being cut off
+        self.status_bar = lib_qt.use_elided_status_bar(self)
         self.task_status = TaskStatusWidget(self)
         self.status_bar.addPermanentWidget(self.task_status)
         # the movie a batch localization is at, see start_batch_localize

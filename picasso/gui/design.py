@@ -1437,6 +1437,8 @@ class Window(QtWidgets.QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        # long messages end with "..." instead of being cut off
+        lib.use_elided_status_bar(self)
         self.mainscene = Scene(self)
         # the design follows the light or dark theme of the windows
         self.mainscene.apply_theme()

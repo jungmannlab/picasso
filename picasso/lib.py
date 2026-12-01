@@ -238,6 +238,8 @@ _QT_NAMES = (
     "MetadataDialog",
     "ProgressDialog",
     "StatusDialog",
+    "ElidedStatusBar",
+    "use_elided_status_bar",
     "TaskProgressDialog",
     "TaskProgress",
     "Task",

@@ -639,6 +639,185 @@ def format_time_remaining(elapsed: float, value: int, maximum: int) -> str:
     return f"{minutes:02d}m:{seconds:02d}s"
 
 
+class ElidedStatusBar(QtWidgets.QStatusBar):
+    """Status bar that shortens a message too long for it with "...".
+
+    ``QStatusBar`` cuts a long message off mid-word wherever the
+    permanent widgets (a progress bar, a frame counter) begin. This one
+    ends it with an ellipsis instead and shows the whole message as the
+    tooltip of the message area. Otherwise it is a ``QStatusBar``;
+    install it with :func:`use_elided_status_bar`.
+
+    Parameters
+    ----------
+    parent : QtWidgets.QWidget, optional
+        The parent widget.
+    """
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # (widget, permanent) in the order of the status bar's layout:
+        # QStatusBar keeps its items private
+        self._items: list[tuple[QtWidgets.QWidget, bool]] = []
+        self._elided = False
+        self.messageChanged.connect(self._on_message_changed)
+
+    # -- items -------------------------------------------------------------
+
+    def addWidget(self, widget: QtWidgets.QWidget, stretch: int = 0) -> None:
+        """See ``QStatusBar.addWidget``."""
+        super().addWidget(widget, stretch)
+        normal = sum(1 for _, permanent in self._items if not permanent)
+        self._items.insert(normal, (widget, False))
+
+    def insertWidget(
+        self, index: int, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> int:
+        """See ``QStatusBar.insertWidget``."""
+        index = super().insertWidget(index, widget, stretch)
+        if index >= 0:
+            self._items.insert(index, (widget, False))
+        return index
+
+    def addPermanentWidget(
+        self, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> None:
+        """See ``QStatusBar.addPermanentWidget``."""
+        super().addPermanentWidget(widget, stretch)
+        self._items.append((widget, True))
+
+    def insertPermanentWidget(
+        self, index: int, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> int:
+        """See ``QStatusBar.insertPermanentWidget``."""
+        index = super().insertPermanentWidget(index, widget, stretch)
+        if index >= 0:
+            self._items.insert(index, (widget, True))
+        return index
+
+    def removeWidget(self, widget: QtWidgets.QWidget) -> None:
+        """See ``QStatusBar.removeWidget``."""
+        super().removeWidget(widget)
+        self._items = [item for item in self._items if item[0] is not widget]
+
+    # -- message -----------------------------------------------------------
+
+    def message_rect(self) -> QtCore.QRect:
+        """Where the message is drawn: from the left margin to the first
+        visible permanent widget (as in ``QStatusBar``)."""
+        rtl = self.layoutDirection() == QtCore.Qt.LayoutDirection.RightToLeft
+        left, right = 6, self.width() - 12
+        for widget, permanent in self._items:
+            if sip.isdeleted(widget):
+                continue
+            if permanent and widget.isVisible():
+                if rtl:
+                    left = max(left, widget.x() + widget.width() + 2)
+                else:
+                    right = min(right, widget.x() - 2)
+                break
+        return QtCore.QRect(left, 0, right - left, self.height())
+
+    def elided_message(self) -> str:
+        """The current message as drawn: on one line, ending with "..."
+        if it does not fit."""
+        message = " ".join(self.currentMessage().split())
+        return self.fontMetrics().elidedText(
+            message,
+            QtCore.Qt.TextElideMode.ElideRight,
+            max(self.message_rect().width(), 0),
+        )
+
+    def _on_message_changed(self, message: str) -> None:
+        if not message:
+            self._elided = False
+            QtWidgets.QToolTip.hideText()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Paint as ``QStatusBar`` does, with the message elided."""
+        message = self.currentMessage()
+        painter = QtGui.QPainter(self)
+        option = QtWidgets.QStyleOption()
+        option.initFrom(self)
+        style = self.style()
+        style.drawPrimitive(
+            QtWidgets.QStyle.PrimitiveElement.PE_PanelStatusBar,
+            option,
+            painter,
+            self,
+        )
+        for widget, permanent in self._items:
+            if sip.isdeleted(widget) or not widget.isVisible():
+                continue
+            if message and not permanent:
+                continue
+            rect = widget.geometry().adjusted(-2, -1, 2, 1)
+            if not event.rect().intersects(rect):
+                continue
+            item = QtWidgets.QStyleOption()
+            item.rect = rect
+            item.palette = self.palette()
+            item.state = QtWidgets.QStyle.StateFlag.State_None
+            style.drawPrimitive(
+                QtWidgets.QStyle.PrimitiveElement.PE_FrameStatusBarItem,
+                item,
+                painter,
+                widget,
+            )
+        if message:
+            text = self.elided_message()
+            self._elided = text != " ".join(message.split())
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(
+                self.message_rect(),
+                QtCore.Qt.AlignmentFlag.AlignLeading
+                | QtCore.Qt.AlignmentFlag.AlignVCenter
+                | QtCore.Qt.TextFlag.TextSingleLine,
+                text,
+            )
+        else:
+            self._elided = False
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Show the whole message as the tooltip if it was shortened."""
+        if event.type() == QtCore.QEvent.Type.ToolTip:
+            message = self.currentMessage()
+            if (
+                message
+                and self._elided
+                and self.message_rect().contains(event.pos())
+            ):
+                QtWidgets.QToolTip.showText(
+                    event.globalPos(), message, self, self.message_rect()
+                )
+                return True
+        return super().event(event)
+
+
+def use_elided_status_bar(
+    window: QtWidgets.QMainWindow,
+) -> ElidedStatusBar:
+    """Give ``window`` an :class:`ElidedStatusBar`, which ends messages
+    too long for it with "..." instead of cutting them off.
+
+    Call before the window's first ``statusBar()``.
+
+    Parameters
+    ----------
+    window : QtWidgets.QMainWindow
+        The window.
+
+    Returns
+    -------
+    ElidedStatusBar
+        The window's new status bar, also returned by
+        ``window.statusBar()``.
+    """
+    status_bar = ElidedStatusBar(window)
+    window.setStatusBar(status_bar)
+    return status_bar
+
+
 #: Top-level key of the user settings that puts a turtle on the
 #: progress bars (False by default, see :func:`progress_animal_shown`).
 PROGRESS_ANIMAL_SETTING = "Turtle on progress bars"
