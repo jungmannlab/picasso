@@ -639,6 +639,418 @@ def format_time_remaining(elapsed: float, value: int, maximum: int) -> str:
     return f"{minutes:02d}m:{seconds:02d}s"
 
 
+#: Top-level key of the user settings that puts a turtle on the
+#: progress bars (False by default, see :func:`progress_animal_shown`).
+PROGRESS_ANIMAL_SETTING = "Turtle on progress bars"
+
+
+def progress_animal_shown() -> bool:
+    """Whether the progress bars show a turtle (a rabbit when the task
+    goes fast), see :class:`AnimalProgressBar`.
+
+    Read anew for every progress display, so a change in the user
+    settings applies from the next one on. A missing setting is saved
+    as False (off by default).
+
+    Returns
+    -------
+    bool
+        The setting ``PROGRESS_ANIMAL_SETTING``.
+    """
+    settings = io.load_user_settings()
+    # AutoDict creates a (falsy) empty dict for a missing key
+    if PROGRESS_ANIMAL_SETTING not in settings:
+        settings[PROGRESS_ANIMAL_SETTING] = False
+        io.save_user_settings(settings)
+        return False
+    return settings[PROGRESS_ANIMAL_SETTING] is True
+
+
+class AnimalProgressBar(QtWidgets.QProgressBar):
+    """Progress bar with a turtle walking along on top of it, at the
+    front of the progress. When the task goes fast (the whole bar would
+    take less than ``RABBIT_ENTER`` s at the current pace), a rabbit
+    hops along instead. With a busy indicator (no progress known), the
+    turtle walks to and fro.
+
+    The animals are painted, so they look alike on every platform and
+    in every theme. Without the animal (``set_animal_shown(False)``)
+    the bar is a plain ``QProgressBar``.
+
+    Parameters
+    ----------
+    parent : QtWidgets.QWidget, optional
+        The parent widget.
+    animal_height : int, optional
+        Height of the strip above the bar where the animal walks, in
+        pixels. Default: a little more than the height of a line of
+        text.
+    bar_height : int, optional
+        Fixed height of the bar below the animal, in pixels; the style's
+        height if None (default).
+    """
+
+    #: The rabbit takes over when the whole bar would take less than
+    #: this many seconds at the current pace...
+    RABBIT_ENTER = 10.0
+    #: ...and hands back to the turtle above this many seconds.
+    RABBIT_LEAVE = 15.0
+    #: Pace measured over the last seconds.
+    PACE_WINDOW = 3.0
+    #: The animal keeps walking this long after the last progress, in s.
+    WALK_AFTER = 1.5
+    #: Frame interval of the animation, in ms.
+    FRAME_MS = 40
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        animal_height: int | None = None,
+        bar_height: int | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._animal_height = animal_height
+        self._bar_height = bar_height
+        self._shown = True
+        #: "turtle" or "rabbit"
+        self.animal = "turtle"
+        # (time, fraction) of the recent progress, for the pace
+        self._samples: list[tuple[float, float]] = []
+        self._last_progress = -math.inf
+        # left edge of the animal on screen (None: place it at once)
+        self._x: float | None = None
+        self._phase = 0.0  # of the steps or hops, in radians
+        self._facing = 1  # 1: right, -1: left (busy indicator)
+        self._last_frame: float | None = None
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(self.FRAME_MS)
+        self._timer.timeout.connect(self._animate)
+        self.valueChanged.connect(self._on_value_changed)
+
+    # -- public ------------------------------------------------------------
+
+    def set_animal_shown(self, shown: bool) -> None:
+        """Show or hide the animal.
+
+        Parameters
+        ----------
+        shown : bool
+            Whether the animal walks on the bar.
+        """
+        shown = bool(shown)
+        if shown == self._shown:
+            return
+        self._shown = shown
+        self._reset_pace()
+        self._x = None
+        if not shown:
+            self._timer.stop()
+        elif self.isVisible():
+            self._start()
+        self.updateGeometry()
+        self.update()
+
+    def animal_shown(self) -> bool:
+        """Whether the animal walks on the bar."""
+        return self._shown
+
+    def setRange(self, minimum: int, maximum: int) -> None:
+        """Set the range; a new range starts the pace anew."""
+        super().setRange(minimum, maximum)
+        self._reset_pace()
+
+    # -- sizes -------------------------------------------------------------
+
+    def _strip_height(self) -> int:
+        if self._animal_height is not None:
+            return int(self._animal_height)
+        return max(14, round(1.2 * self.fontMetrics().height()))
+
+    def _bar_rect(self) -> QtCore.QRect:
+        strip = self._strip_height()
+        height = self.height() - strip
+        if self._bar_height is not None:
+            height = min(height, int(self._bar_height))
+        return QtCore.QRect(0, self.height() - height, self.width(), height)
+
+    def _with_strip(self, hint: QtCore.QSize) -> QtCore.QSize:
+        if not self._shown:
+            return hint
+        height = hint.height()
+        if self._bar_height is not None:
+            height = int(self._bar_height)
+        return QtCore.QSize(hint.width(), height + self._strip_height())
+
+    def sizeHint(self) -> QtCore.QSize:
+        """The style's size, plus the strip for the animal."""
+        return self._with_strip(super().sizeHint())
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        """The style's minimum size, plus the strip for the animal."""
+        return self._with_strip(super().minimumSizeHint())
+
+    # -- pace --------------------------------------------------------------
+
+    def _fraction(self) -> float | None:
+        """Progress as a fraction of the bar; None for a busy
+        indicator."""
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return None
+        value = min(max(self.value(), self.minimum()), self.maximum())
+        return (value - self.minimum()) / span
+
+    def _reset_pace(self) -> None:
+        self._samples.clear()
+        self.animal = "turtle"
+
+    def _on_value_changed(self, value: int) -> None:
+        self._record(time.monotonic(), self._fraction())
+
+    def _record(self, now: float, fraction: float | None) -> None:
+        """Note the progress ``fraction`` at time ``now`` (s) and choose
+        the animal from the pace."""
+        if fraction is None:
+            self._reset_pace()
+            return
+        if self._samples and fraction < self._samples[-1][1]:
+            self._reset_pace()  # a new phase starts from the left
+        if self._samples and fraction > self._samples[-1][1]:
+            self._last_progress = now
+        self._samples.append((now, fraction))
+        while len(self._samples) > 2 and (
+            now - self._samples[1][0] >= self.PACE_WINDOW
+        ):
+            self._samples.pop(0)
+        self._choose_animal(now)
+
+    def _choose_animal(self, now: float) -> None:
+        if len(self._samples) < 2:
+            return
+        t0, f0 = self._samples[0]
+        # no progress since the last sample counts as slowing down
+        elapsed = now - t0
+        if elapsed < 0.5:  # too short to tell
+            return
+        rate = (self._samples[-1][1] - f0) / elapsed
+        whole_bar = math.inf if rate <= 0 else 1 / rate
+        if self.animal == "turtle" and whole_bar < self.RABBIT_ENTER:
+            self.animal = "rabbit"
+        elif self.animal == "rabbit" and whole_bar > self.RABBIT_LEAVE:
+            self.animal = "turtle"
+
+    # -- animation ---------------------------------------------------------
+
+    def _start(self) -> None:
+        self._last_frame = None
+        self._timer.start()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """Start the animation."""
+        super().showEvent(event)
+        if self._shown:
+            self._start()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        """Stop the animation, which costs nothing while hidden."""
+        super().hideEvent(event)
+        self._timer.stop()
+        self._x = None
+
+    def _animal_width(self) -> float:
+        return self._strip_height() * (1.6 if self.animal == "turtle" else 1.0)
+
+    def _animate(self) -> None:
+        now = time.monotonic()
+        dt = 0.0 if self._last_frame is None else now - self._last_frame
+        dt = min(dt, 0.2)  # a busy GUI thread: no leaps
+        self._last_frame = now
+        if self._samples:
+            self._choose_animal(now)  # a stall slows the rabbit down
+        width = self._animal_width()
+        room = max(self.width() - width, 0.0)
+        fraction = self._fraction()
+        walking = True
+        if fraction is None:  # busy indicator: to and fro
+            if self._x is None:
+                self._x = 0.0
+            self._x += self._facing * dt * max(0.12 * self.width(), 20.0)
+            if self._x >= room:
+                self._x, self._facing = room, -1
+            elif self._x <= 0:
+                self._x, self._facing = 0.0, 1
+        else:
+            self._facing = 1
+            target = min(max(fraction * self.width() - width, 0.0), room)
+            if self._x is None:
+                self._x = target
+            # stroll to the front of the progress
+            self._x += (target - self._x) * min(1.0, 4 * dt)
+            walking = (
+                abs(target - self._x) > 0.5
+                or now - self._last_progress < self.WALK_AFTER
+            )
+        if walking:
+            steps = 2.0 if self.animal == "turtle" else 2.5  # per s
+            self._phase = (self._phase + 2 * math.pi * steps * dt) % (
+                2 * math.pi
+            )
+        else:
+            self._phase = 0.0  # stands (sits) still
+        self.update()
+
+    # -- painting ----------------------------------------------------------
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Paint the bar below the strip and the animal on top of it."""
+        if not self._shown:
+            super().paintEvent(event)
+            return
+        painter = QtWidgets.QStylePainter(self)
+        option = QtWidgets.QStyleOptionProgressBar()
+        self.initStyleOption(option)
+        option.rect = self._bar_rect()
+        painter.drawControl(
+            QtWidgets.QStyle.ControlElement.CE_ProgressBar, option
+        )
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        width = self._animal_width()
+        x = self._x
+        if x is None:
+            fraction = self._fraction() or 0.0
+            x = fraction * self.width() - width
+        x = min(max(x, 0.0), max(self.width() - width, 0.0))
+        ground = float(self._bar_rect().top())
+        painter.save()
+        painter.translate(x + (width if self._facing < 0 else 0), ground)
+        painter.scale(self._facing, 1)
+        if self.animal == "rabbit":
+            self._paint_rabbit(painter, self._strip_height())
+        else:
+            self._paint_turtle(painter, self._strip_height())
+        painter.restore()
+
+    @staticmethod
+    def _outlined(
+        painter: QtGui.QPainter, fill: QtGui.QColor, width: float = 1.0
+    ) -> None:
+        pen = QtGui.QPen(fill.darker(165), width)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(fill)
+
+    def _paint_face(
+        self,
+        painter: QtGui.QPainter,
+        eye: QtCore.QPointF,
+        cheek: QtCore.QPointF,
+    ) -> None:
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#2B2B2B"))
+        painter.drawEllipse(eye, 1.25, 1.35)
+        painter.setBrush(QtGui.QColor("white"))
+        painter.drawEllipse(eye + QtCore.QPointF(0.4, -0.5), 0.45, 0.45)
+        blush = QtGui.QColor("#F49AB0")
+        blush.setAlphaF(0.8)
+        painter.setBrush(blush)
+        painter.drawEllipse(cheek, 1.3, 0.85)
+
+    def _paint_turtle(self, painter: QtGui.QPainter, height: int) -> None:
+        """A turtle facing right, standing on y = 0; 32 x 20 units."""
+        painter.scale(height / 20, height / 20)
+        painter.translate(0, -20)
+        phase = self._phase
+        painter.translate(0, -0.6 * abs(math.sin(phase)))  # waddle
+        skin = QtGui.QColor("#9BCB6B")
+        # legs: the pairs lift in turn
+        self._outlined(painter, skin)
+        for x, offset in ((7.0, 0.0), (19.0, math.pi)):
+            lift = 1.6 * max(0.0, math.sin(phase + offset))
+            painter.drawRoundedRect(
+                QtCore.QRectF(x, 14.0 - lift, 4.5, 6.0), 2.0, 2.0
+            )
+        # tail
+        painter.drawPolygon(
+            QtGui.QPolygonF(
+                [
+                    QtCore.QPointF(5.0, 13.5),
+                    QtCore.QPointF(1.5, 15.5),
+                    QtCore.QPointF(5.0, 16.0),
+                ]
+            )
+        )
+        # head, nodding a little
+        nod = 0.5 * math.sin(2 * phase)
+        head = QtCore.QPointF(27.2, 11.0 + nod)
+        painter.drawRoundedRect(QtCore.QRectF(21.0, 10.5, 5.0, 4.5), 2, 2)
+        painter.drawEllipse(head, 4.4, 4.0)
+        # shell: a dome with a rim
+        shell = QtGui.QColor("#4E9A55")
+        self._outlined(painter, shell)
+        dome = QtGui.QPainterPath()
+        dome.moveTo(3.5, 15.5)
+        dome.arcTo(QtCore.QRectF(3.5, 2.5, 21.0, 26.0), 180.0, -180.0)
+        dome.closeSubpath()
+        painter.drawPath(dome)
+        self._outlined(painter, QtGui.QColor("#7CC07A"))
+        painter.drawRoundedRect(QtCore.QRectF(2.5, 14.5, 23.0, 3.0), 1.5, 1.5)
+        # spots on the shell
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#6DB56F"))
+        painter.drawEllipse(QtCore.QPointF(14.0, 8.5), 3.6, 2.8)
+        painter.drawEllipse(QtCore.QPointF(8.3, 12.0), 2.3, 1.8)
+        painter.drawEllipse(QtCore.QPointF(19.7, 12.0), 2.3, 1.8)
+        # face
+        self._paint_face(
+            painter,
+            QtCore.QPointF(28.6, 10.0 + nod),
+            QtCore.QPointF(27.6, 12.6 + nod),
+        )
+        smile = QtGui.QPen(QtGui.QColor("#3D6B2E"), 0.7)
+        smile.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        painter.setPen(smile)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawArc(
+            QtCore.QRectF(28.8, 11.0 + nod, 2.4, 2.0), 200 * 16, 140 * 16
+        )
+
+    def _paint_rabbit(self, painter: QtGui.QPainter, height: int) -> None:
+        """A rabbit facing right, hopping on y = 0; 25 x 25 units, the
+        top 3 for the hops."""
+        painter.scale(height / 25, height / 25)
+        painter.translate(0, -22)
+        phase = self._phase
+        hop = abs(math.sin(phase))
+        painter.translate(0, -3.0 * hop)
+        fur = QtGui.QColor("#F2EEEA")
+        inner = QtGui.QColor("#F6B3C2")
+        # ears, laid back while in the air
+        for x, tilt in ((15.5, -14.0), (18.0, -4.0)):
+            painter.save()
+            painter.translate(x, 7.5)
+            painter.rotate(tilt - 18.0 * hop)
+            self._outlined(painter, fur)
+            painter.drawEllipse(QtCore.QRectF(-1.8, -8.0, 3.6, 9.5))
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(inner)
+            painter.drawEllipse(QtCore.QRectF(-0.8, -6.5, 1.6, 6.5))
+            painter.restore()
+        self._outlined(painter, fur)
+        # hind foot, stretched out in the air
+        painter.drawEllipse(QtCore.QRectF(5.0 - 2.0 * hop, 18.5, 7.0, 3.5))
+        # body, tail, front paw, head
+        painter.drawEllipse(QtCore.QPointF(10.5, 14.5), 8.5, 5.8)
+        painter.drawEllipse(QtCore.QPointF(2.4, 12.5), 2.5, 2.5)
+        painter.drawEllipse(QtCore.QRectF(15.5 + 1.5 * hop, 18.8, 3.4, 3.0))
+        painter.drawEllipse(QtCore.QPointF(18.8, 10.0), 4.8, 4.4)
+        # face
+        self._paint_face(
+            painter, QtCore.QPointF(20.3, 9.2), QtCore.QPointF(19.6, 11.8)
+        )
+        painter.setBrush(inner)
+        painter.drawEllipse(QtCore.QPointF(23.3, 10.6), 0.9, 0.7)
+
+
 class ProgressDialog(QtWidgets.QProgressDialog):
     """ProgressDialog displays a progress dialog with a progress bar."""
 
@@ -662,6 +1074,10 @@ class ProgressDialog(QtWidgets.QProgressDialog):
         )
         self.description_base = description  # without time estimate
         self.initalized = None
+        if progress_animal_shown():
+            # a new bar has the default range
+            self.setBar(AnimalProgressBar())
+            self.setRange(minimum, maximum)
         # functions report several phases to one dialog: Qt's auto-reset
         # would hide it whenever a phase reaches its maximum; the caller
         # closes it when the function returns
@@ -800,7 +1216,10 @@ class StatusDialog(Dialog):
         label = QtWidgets.QLabel(description)
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         vbox.addWidget(label)
-        bar = QtWidgets.QProgressBar()
+        if progress_animal_shown():
+            bar = AnimalProgressBar()
+        else:
+            bar = QtWidgets.QProgressBar()
         bar.setRange(0, 0)  # busy indicator
         bar.setTextVisible(False)
         bar.setMinimumWidth(250)

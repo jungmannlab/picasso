@@ -46,6 +46,16 @@ switching to another window. The progress of the task and its Cancel button
 move above the game, and the game stays open when the task is done, until you
 close it.
 
+.. _progress-turtle:
+
+Turtle on progress bars
+-----------------------
+A turtle can walk along the progress bars, at the front of the progress;
+when a task goes fast, a rabbit hops along instead. It is off by default: to
+switch it on, set ``Turtle on progress bars`` to ``True`` in the
+:ref:`user settings <user-settings-file>` (``File > Picasso settings``); it
+applies from the next progress bar on.
+
 .. _appearance:
 
 Appearance
@@ -239,6 +249,9 @@ Top level
    * - ``Release memory after idle (min)``
      - ``30``
      - Minutes without input (clicks, keys, scrolling) after which an open module releases the memory it rebuilds on demand - in Render the cached renders and the GPU memory, in Localize the frames cached for the identification preview - and hands freed memory back to the operating system. Render and Filter also move their localizations (200 MB or more) to ``~/.picasso/spill`` and read them back on the next action that needs them, while the rendered image and the rows of Filter's table stay on screen; linked Render windows keep sharing their channels. Nothing closes or changes on screen; the first action afterwards may take a moment longer (e.g., the first render starts the GPU again). A running task, such as clustering, counts as activity. ``0`` never releases memory.
+   * - ``Turtle on progress bars``
+     - ``False``
+     - Whether a turtle walks along the progress bars (a rabbit when the task goes fast). See :ref:`progress-turtle`.
    * - ``ScaleBar``
      - *(last used)*
      - The look of the scale bars of Localize and SPINNA (position, margins, thickness, color, background, unit, label position and font), set with ``View`` > ``Scale bar settings...`` in Localize or the button next to a scale bar in SPINNA. Saved at each change. Render's scale bars have their own settings, see ``ScaleBar`` in the ``Render`` section.

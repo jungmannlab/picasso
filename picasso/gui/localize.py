@@ -8967,7 +8967,10 @@ class TaskStatusWidget(QtWidgets.QWidget):
     def __init__(self, window: Window) -> None:
         super().__init__(window)
         self._window = window
-        self.bar = QtWidgets.QProgressBar()
+        # the animal (if switched on) walks above a thin bar, to keep
+        # the status bar low
+        self.bar = lib_qt.AnimalProgressBar(animal_height=14, bar_height=6)
+        self.bar.set_animal_shown(False)  # read anew for each task
         self.bar.setTextVisible(False)
         self.bar.setFixedWidth(120)
         self.remaining = QtWidgets.QLabel()
@@ -9021,6 +9024,7 @@ class TaskStatusWidget(QtWidgets.QWidget):
         self.play_button.setText(minigame.play_button_text())
         # read anew for every task: the user settings may have changed
         self.play_button.setVisible(minigame.offered())
+        self.bar.set_animal_shown(lib_qt.progress_animal_shown())
         self._update_bar()
         self.show()
         minigame.follow(self.link)
