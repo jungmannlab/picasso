@@ -21018,7 +21018,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         return qimage
 
     def read_colors(
-        self, n_channels: int | None = None
+        self,
+        n_channels: int | None = None,
+        render_property: bool | None = None,
     ) -> list[lib.FloatArray2D]:
         """Find currently selected colors/colormaps for multicolor
         rendering.
@@ -21036,6 +21038,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         n_channels : int
             Number of channels to be rendered. If None, it is taken
             automatically as the number of locs files loaded.
+        render_property : bool, optional
+            Whether to return the colors of the rendered property's
+            bins. If None, follows this window's render-by-property
+            state.
 
         Returns
         -------
@@ -21084,7 +21090,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             ]
 
         # render properties
-        if self.x_render_state:
+        if render_property is None:
+            render_property = self.x_render_state
+        if render_property:
             prop_rgbs = render.get_colors_from_colormap(
                 len(self.property_locs()),
                 self.window.display_settings_dlg.colormap_prop.currentText(),
@@ -21093,7 +21101,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
 
         return colors
 
-    def read_channel_contrast(self) -> list[tuple[float, float]]:
+    def read_channel_contrast(
+        self, render_property: bool | None = None
+    ) -> list[tuple[float, float]]:
         """Find the currently selected per-channel contrast for
         multicolor rendering.
 
@@ -21104,6 +21114,13 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         If render by property is selected or a single channel is split
         by its groups, every 'channel', i.e., color, uses the global
         contrast.
+
+        Parameters
+        ----------
+        render_property : bool, optional
+            Whether to return the contrast of the rendered property's
+            bins. If None, follows this window's render-by-property
+            state.
 
         Returns
         -------
@@ -21119,7 +21136,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             for i in range(len(self.locs))
             if dataset_dialog.checks[i].isChecked()
         ]
-        if self.x_render_state:
+        if render_property is None:
+            render_property = self.x_render_state
+        if render_property:
             channel_contrast = [(0.0, 1.0)] * len(self.property_locs())
         elif len(self.locs) == 1 and "group" in self.locs[0].columns:
             channel_contrast = [(0.0, 1.0)] * N_GROUP_COLORS
@@ -21609,6 +21628,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self.update_scene()
         self.activate_property_menu()  # allows changing render parameters
         self.window.display_settings_dlg.update_histogram()
+        # the 3D view follows the render-by-property settings too
+        window_rot = getattr(self.window, "window_rot", None)
+        if (
+            window_rot is not None
+            and window_rot.isVisible()
+            and window_rot.view_rot.locs
+            and getattr(window_rot.view_rot, "viewport", None)
+        ):
+            window_rot.view_rot.update_scene()
 
     def property_locs(self) -> list[pd.DataFrame]:
         """The localizations of the first channel split by the chosen

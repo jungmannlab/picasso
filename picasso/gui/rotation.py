@@ -1333,7 +1333,7 @@ class AnimationDialog(lib.Dialog):
             locs = view._apply_pan_z(locs)
         n_frames = int(self.fps.value() * sum(durations))
         adjust_display_pixel = disp_dlg.dynamic_disp_px.isChecked()
-        channel_contrast = self.window.window.view.read_channel_contrast()
+        channel_contrast = view.read_channel_contrast()
         positions = [(p["R"], p["viewport"]) for p in self.positions]
         segment_rotations = [p["segment_rotvec"] for p in self.positions[1:]]
         # the frames are rendered at the output resolution: the display
@@ -1361,7 +1361,7 @@ class AnimationDialog(lib.Dialog):
             contrast=(disp_dlg.minimum.value(), disp_dlg.maximum.value()),
             invert_colors=data_dlg.wbackground.isChecked(),
             single_channel_colormap=disp_dlg.colormap.currentText(),
-            colors=self.window.window.view.read_colors(),
+            colors=view.read_colors(),
             channel_contrast=channel_contrast,
             fps=self.fps.value(),
             adjust_pixel_size=adjust_display_pixel,
@@ -1728,6 +1728,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self._fov_viewport = None  # the loaded field of view (fov mode)
         self.group_color = []
         self.x_render_state = False
+        self._x_settings = None  # see _sync_render_property
         self.x_locs = []
         self._z_shift = 0.0
         # bounding box of the loaded localizations (nm, the loaded
@@ -1945,16 +1946,74 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self.paths = w.view.locs_paths
 
         # copy render property state from the main window
-        self.x_render_state = w.view.x_render_state
-        if self.x_render_state:
-            ds = w.display_settings_dlg
-            self.x_property = ds.parameter.currentText()
-            self.x_n_colors = ds.color_step.value()
-            self.x_min_val = ds.minimum_render.value()
-            self.x_max_val = ds.maximum_render.value()
-            self.x_colormap = ds.colormap_prop.currentText()
-        else:
+        self._copy_render_property(w)
+
+    @staticmethod
+    def _render_property_settings(w) -> tuple | None:
+        """The main window's render-by-property settings (property,
+        number of colors, limits, colormap), None when it does not
+        render by property."""
+        if not w.view.x_render_state:
+            return None
+        ds = w.display_settings_dlg
+        return (
+            ds.parameter.currentText(),
+            ds.color_step.value(),
+            ds.minimum_render.value(),
+            ds.maximum_render.value(),
+            ds.colormap_prop.currentText(),
+        )
+
+    def _copy_render_property(self, w) -> None:
+        """Copy the main window's render-by-property state (see
+        ``_render_property_settings``); the split itself is done by
+        ``_apply_render_property_split``."""
+        settings = self._render_property_settings(w)
+        self._x_settings = settings
+        self.x_render_state = settings is not None
+        if settings is None:
             self.x_locs = []
+            return
+        (
+            self.x_property,
+            self.x_n_colors,
+            self.x_min_val,
+            self.x_max_val,
+            self.x_colormap,
+        ) = settings
+
+    def _sync_render_property(self) -> None:
+        """Follow the main window's render-by-property settings, which
+        may have changed since the localizations were loaded: copy them
+        and split the localizations again, so that the colors and the
+        per-channel contrast agree with the rendered channels."""
+        w = self.window.window
+        if self._render_property_settings(w) == self._x_settings:
+            return
+        self._copy_render_property(w)
+        if self.locs:
+            self._apply_render_property_split()
+        self.image = None  # the cached render has other channels
+
+    def read_colors(self) -> list[lib.FloatArray2D]:
+        """The colors (LUTs) of the rendered channels: those of the
+        property bins when rendering by property, else the main
+        window's channel colors."""
+        if self.x_render_state:
+            rgbs = render.get_colors_from_colormap(
+                len(self.x_locs), self.x_colormap
+            )
+            return [render.solid_to_lut(rgb) for rgb in rgbs]
+        return self.window.window.view.read_colors(render_property=False)
+
+    def read_channel_contrast(self) -> list[tuple[float, float]]:
+        """The ``(low, high)`` contrast window of each rendered channel,
+        see ``read_colors``."""
+        if self.x_render_state:
+            return [(0.0, 1.0)] * len(self.x_locs)
+        return self.window.window.view.read_channel_contrast(
+            render_property=False
+        )
 
     def _collect_picked_locs(self, w):
         n_channels = len(self.paths)
@@ -2016,6 +2075,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         else:
             self.x_render_state = False
             self.x_locs = []
+        self.image = None
 
     def load_locs(self, update_window=False, source=None):
         """Load localizations from the main window: those of its single
@@ -2253,8 +2313,8 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         cmap = self.window.display_settings_dlg.colormap.currentText()
         contrast = None if autoscale else (vmin, vmax)
         raw_image = self.image if use_cache else None
-        channel_contrast = self.window.window.view.read_channel_contrast()
-        colors = self.window.window.view.read_colors()
+        channel_contrast = self.read_channel_contrast()
+        colors = self.read_colors()
         invert = self.window.dataset_dialog.wbackground.isChecked()
         self._color_range = render.color_range(
             None if isinstance(locs, pd.DataFrame) else len(locs),
@@ -3741,6 +3801,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
     ) -> tuple[list[pd.DataFrame], list[list[dict]]]:
         """Return locs list and use render-property-colored locs if
         requested."""
+        self._sync_render_property()
         # render by property - use x_locs like multichannel rendering
         if self.x_render_state:
             locs = self.x_locs.copy()
@@ -3757,9 +3818,6 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
 
         # if multiple channels are loaded, selected only the ones which
         # are checked in the Dataset Dialog
-        render_check = (
-            self.window.window.display_settings_dlg.render_check.isChecked()
-        )
         if len(self.locs) > 1:
             locs_ = []
             info_ = []
@@ -3772,7 +3830,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         elif (
             len(self.locs) == 1
             and "group" not in self.locs[0].columns
-            and not render_check
+            and not self.x_render_state
         ):
             locs = locs[0]
             infos = infos[0]
