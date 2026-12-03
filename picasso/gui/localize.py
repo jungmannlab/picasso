@@ -1324,6 +1324,8 @@ class View(QtWidgets.QGraphicsView):
         self.window = window
         self.setAcceptDrops(True)
         self.pan = False
+        # move events without a button pressed, for the pixel value readout
+        self.viewport().setMouseTracking(True)
         self.hscrollbar = self.horizontalScrollBar()
         self.hscrollbar.valueChanged.connect(self.on_scroll)
         self.vscrollbar = self.verticalScrollBar()
@@ -1449,7 +1451,9 @@ class View(QtWidgets.QGraphicsView):
             event.ignore()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Update the rubber band or pan the view."""
+        """Show the value of the pixel under the cursor; update the
+        rubber band or pan the view."""
+        self.window.update_pixel_value(self.mapToScene(event.pos()))
         if (
             self.split_fov_mode
             and self._moving_roi is not None
@@ -1606,6 +1610,11 @@ class View(QtWidgets.QGraphicsView):
         self.window.draw_frame()
         event.accept()
 
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        """Clear the pixel value readout when the cursor leaves."""
+        self.window.update_pixel_value(None)
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Zoom in/out with the mouse wheel, centered on the cursor."""
         scale = 1.008 ** (-event.angleDelta().y())
@@ -1671,6 +1680,19 @@ class Scene(QtWidgets.QGraphicsScene):
         """Loads when dropped into the scene."""
         path, ext = self.path_from_drop(event)
         self.window.open(path)
+
+
+def _format_pixel_value(value: float) -> str:
+    """Format a movie pixel value for the status bar: integers exactly,
+    floats (filtered or summed frames) with six significant digits."""
+    value = np.asarray(value).item()
+    if isinstance(value, (int, np.integer)):
+        return f"{value:,}"
+    if not np.isfinite(value):
+        return str(value)
+    if float(value).is_integer() and abs(value) < 1e15:
+        return f"{int(value):,}"
+    return f"{value:,.6g}"
 
 
 def format_hover_tooltip(row: pd.Series) -> str:
@@ -9043,7 +9065,11 @@ class TaskStatusWidget(QtWidgets.QWidget):
         )
         # the permanent widgets as wide as with the text on the button
         used = self.sizeHint().width() + (text_width if compact else 0)
-        for name in ("batch_label", "status_bar_frame_indicator"):
+        for name in (
+            "pixel_value_label",
+            "batch_label",
+            "status_bar_frame_indicator",
+        ):
             widget = getattr(window, name, None)
             if widget is not None and not widget.isHidden():
                 used += widget.sizeHint().width() + 6
@@ -9336,6 +9362,26 @@ class Window(QtWidgets.QMainWindow):
         self.setCentralWidget(central_widget)
         # long messages end with "..." instead of being cut off
         self.status_bar = lib_qt.use_elided_status_bar(self)
+        # the value of the pixel under the cursor, see update_pixel_value;
+        # shown once a movie is open
+        self.pixel_value_label = QtWidgets.QLabel()
+        self.pixel_value_label.setToolTip(
+            "Position (x, y) and value of the movie pixel under the cursor,"
+            "\nindependent of the contrast. With an identification filter"
+            "\n(or a channel sum) on, the displayed value follows the raw one."
+        )
+        self.pixel_value_label.setVisible(False)
+        # wide enough for a typical value, so that the status message
+        # does not jump while the cursor moves
+        self.pixel_value_label.setMinimumWidth(
+            self.pixel_value_label.fontMetrics().horizontalAdvance(
+                "Pixel x 0000, y 0000: 00,000"
+            )
+        )
+        self.status_bar.addPermanentWidget(self.pixel_value_label)
+        # (frame number, raw frame) of the last raw value read, so that
+        # hovering does not read the frame from disk on every move
+        self._pixel_raw_frame = None
         self.task_status = TaskStatusWidget(self)
         self.status_bar.addPermanentWidget(self.task_status)
         # the movie a batch localization is at, see start_batch_localize
@@ -12324,6 +12370,72 @@ class Window(QtWidgets.QMainWindow):
             if ok:
                 self.set_frame(number - 1)
 
+    def update_pixel_value(
+        self, scene_pos: QtCore.QPointF | None | bool = False
+    ) -> None:
+        """Show the value of the movie pixel under the cursor in the
+        status bar, independent of the contrast.
+
+        Parameters
+        ----------
+        scene_pos : QtCore.QPointF, None or False, optional
+            Cursor position in scene (pixel) coordinates; None when the
+            cursor left the view. False (default) reads the cursor
+            position, for a frame redrawn under a resting cursor.
+        """
+        label = getattr(self, "pixel_value_label", None)
+        if label is None:
+            return
+        frame = getattr(self, "_shown_frame", None)
+        if self.movie is None or frame is None:
+            label.setVisible(False)
+            return
+        label.setVisible(True)
+        if scene_pos is False:
+            viewport = self.view.viewport()
+            pos = viewport.mapFromGlobal(QtGui.QCursor.pos())
+            scene_pos = (
+                self.view.mapToScene(pos)
+                if viewport.rect().contains(pos)
+                else None
+            )
+        height, width = frame.shape[:2]
+        x = y = None
+        if scene_pos is not None:
+            x = int(np.floor(scene_pos.x()))
+            y = int(np.floor(scene_pos.y()))
+        if x is None or not (0 <= x < width and 0 <= y < height):
+            label.setText("Pixel value: -")
+            return
+        shown = frame[y, x]
+        text = f"Pixel x {x}, y {y}: "
+        if self._shown_differs:
+            raw = self._raw_pixel_value(y, x)
+            if raw is not None:
+                text += f"{_format_pixel_value(raw)}, displayed "
+        text += _format_pixel_value(shown)
+        label.setText(text)
+
+    def _raw_pixel_value(self, y: int, x: int) -> float | None:
+        """Value of pixel (``y``, ``x``) of the current frame of the raw
+        movie, or None if it cannot be read."""
+        number = self.curr_frame_number
+        cached = self._pixel_raw_frame
+        if (
+            cached is None
+            or cached[0] != number
+            or cached[1] is not self.movie
+        ):
+            try:
+                raw = np.asarray(self.movie[number])
+            except Exception:
+                return None
+            self._pixel_raw_frame = cached = (number, self.movie, raw)
+        raw = cached[2]
+        if not (0 <= y < raw.shape[0] and 0 <= x < raw.shape[1]):
+            return None
+        return raw[y, x]
+
     def set_frame(self, number: int) -> None:
         """Set the current frame to the specified number."""
         self.curr_frame_number = number
@@ -12564,7 +12676,11 @@ class Window(QtWidgets.QMainWindow):
         if self.movie is not None:
             # show what the identification sees, so that the contrast and
             # the preview boxes agree with the min. net gradient being set
-            frame = self.identification_movie()[self.curr_frame_number]
+            shown_movie = self.identification_movie()
+            frame = shown_movie[self.curr_frame_number]
+            # before the contrast, for the pixel value readout
+            self._shown_frame = np.asarray(frame)
+            self._shown_differs = shown_movie is not self.movie
             frame = self.contrast_dialog.to_uint8(frame)
             height, width = frame.shape
             rgb = None
@@ -12625,6 +12741,8 @@ class Window(QtWidgets.QMainWindow):
                     )
                     marker.setToolTip(format_hover_tooltip(loc))
                     self.scene.addItem(marker)
+            # a new frame under a cursor that did not move
+            self.update_pixel_value()
 
     def set_affine_pairing(self, qc: dict) -> None:
         """Keep the bead pairing of an affine calibration so it can be drawn
