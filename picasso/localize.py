@@ -4328,6 +4328,10 @@ def fit(
           nm, default 0;
         - "Discard outliers": drop the spots VectorFit flags as outliers,
           default True.
+        - "Mirror z after fitting": multiply the fitted ``z`` by -1
+          (3D model only), default False. The model cannot tell ``z``
+          from ``-z`` together with the opposite astigmatism and spherical
+          aberration, so which way ``z`` points depends on the setup;
         - "Estimate aberrations": estimate the field-dependent
           aberrations from the spots before the fit (see
           ``picasso.vectorfit_aberrations``) instead of using the
@@ -10484,6 +10488,7 @@ def _fit2d_vectorfit(
         pixelsize=pixelsize,
         em=em,
         discard_outliers=parameters["Discard outliers"],
+        mirror_z=parameters["Mirror z after fitting"],
         spots=spots,
     )
 

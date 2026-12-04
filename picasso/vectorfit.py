@@ -110,6 +110,9 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #:   batch mean, or fitted position far from the box center), as its own
 #:   ``localize`` script does. ``localize.fit`` records how many were
 #:   discarded in the metadata, as "VectorFit outliers discarded".
+#: - "Mirror z after fitting": multiply the fitted z by -1 (3D model only).
+#:   The model cannot tell z from -z (see :func:`locs_from_fits`), so
+#:   which way z points depends on the setup; by default, z is VectorFit's.
 #: - "Estimate aberrations": estimate the field-dependent aberrations from
 #:   the spots before the fit (see ``picasso.vectorfit_aberrations``),
 #:   instead of using the primary aberrations above, which are then
@@ -141,6 +144,7 @@ DEFAULT_PARAMETERS = {
     "Vertical coma": 0.0,
     "Spherical aberration": 0.0,
     "Discard outliers": True,
+    "Mirror z after fitting": False,
     "Estimate aberrations": False,
     "Aberration estimation spots": 1000,
     "Aberration estimation max total iterations": 20,
@@ -442,6 +446,10 @@ def parameters_with_defaults(parameters: dict | None = None) -> dict:
                 "positive, or None for the immersion index."
             )
         parameters["Refractive index immersion (nominal)"] = float(nominal)
+    if not isinstance(parameters["Mirror z after fitting"], (bool, np.bool_)):
+        raise ValueError(
+            "VectorFit 'Mirror z after fitting' must be True or False."
+        )
     if not isinstance(parameters["Estimate aberrations"], (bool, np.bool_)):
         raise ValueError(
             "VectorFit 'Estimate aberrations' must be True or False."
@@ -837,8 +845,17 @@ def locs_from_fits(
     em: bool,
     discard_outliers: bool = True,
     spots: np.ndarray | None = None,
+    mirror_z: bool = False,
 ) -> pd.DataFrame:
     """Convert VectorFit results into a data frame of localizations.
+
+    The sign of z: the PSF of an emitter at z with aberrations of even
+    azimuthal order (astigmatism, spherical aberration) A is the same as at
+    -z with -A. The likelihood thus has two equal maxima, and which one is
+    the real orientation of the sample depends on the setup (e.g. the
+    orientation of the cylindrical lens and the camera), which the fit
+    cannot know. ``z`` is VectorFit's by default; ``mirror_z`` turns it
+    over.
 
     Parameters
     ----------
@@ -858,6 +875,8 @@ def locs_from_fits(
         The fitted spots in photons; with them, the ``reduced_chi_square``
         column is added (see ``localize.reduced_chi_square``). Default
         None.
+    mirror_z : bool, optional
+        Multiply the fitted z by -1 (3D model only). Default False.
 
     Returns
     -------
@@ -892,8 +911,9 @@ def locs_from_fits(
         **lib.net_gradient_column(identifications),
     }
     if is_3d:
-        # VectorFit's z axis points the other way
-        columns["z"] = (-theta[:, 2]).astype(np.float32)
+        # z or -z describe the data equally well (see the docstring)
+        z = -theta[:, 2] if mirror_z else theta[:, 2]
+        columns["z"] = z.astype(np.float32)
         columns["lpz"] = crlb[:, 2].astype(np.float32)
     columns["photons_unc"] = crlb[:, -2].astype(np.float32)
     columns["bg_unc"] = crlb[:, -1].astype(np.float32)

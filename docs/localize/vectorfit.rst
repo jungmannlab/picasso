@@ -83,6 +83,8 @@ Besides the driver, the GPU build needs a GPU of compute capability 8.0 (Ampere,
 5. Choose how the aberrations are set with **Aberrations**: ``Define aberrations manually`` (below) or ``Estimate field-dependent aberrations`` (see :ref:`localize-vectorfit-estimate`), which shows **Spots for the estimation** instead of the aberrations. When defining them manually, set the aberrations you know. For 3D imaging with a cylindrical lens, enter its astigmatism. The ``3D`` fit model can only be selected once the vertical or oblique astigmatism or the spherical aberration is set: an aberration-free PSF is symmetric about focus, so ``z`` above and below focus cannot be told apart. Coma alone does not help, as it only mirrors the spot sideways. The command line and the Python API stop with an error if ``3D`` is asked for without one of these aberrations. When the aberrations are estimated from the data, ``3D`` needs none of them.
 6. Run ``Analyze`` > ``Localize (Identify & Fit)`` (or ``Fit`` for already-identified spots).
 
+**Orientation of z.** For the ``3D`` model, tick **Mirror z after fitting** if ``z`` comes out upside down (see :ref:`localize-vectorfit-z-sign`).
+
 **Outliers.** VectorFit flags the spots whose fit did not converge, whose likelihood is far below the others' or whose position lies far from the box center. They are discarded unless **Discard outliers** is unticked. Their number is shown in the status bar and saved in the metadata as ``VectorFit outliers discarded``.
 
 In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``z``, ``lpz`` for 3D), ``photons_unc``, ``bg_unc``, ``log_likelihood``, ``reduced_chi_square`` and ``iterations``. The settings are recorded in the ``_locs.yaml`` metadata.
@@ -97,7 +99,7 @@ In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``
              --vf-model 3D --vf-wavelength 670 --vf-na 1.49 \
              --vf-vertical-astigmatism 80
 
-      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``, ``--vf-n-immersion-nominal``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
+      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``, ``--vf-n-immersion-nominal``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-mirror-z`` multiplies ``z`` by −1 (see :ref:`localize-vectorfit-z-sign`). ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
 
    .. tab-item:: Python
 
@@ -123,6 +125,17 @@ In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``
 
       Settings left out take the defaults of ``picasso.vectorfit.DEFAULT_PARAMETERS``. ``fitting_method="vectorfit-gpu"`` fits on the GPU; ``picasso.vectorfit.gpu_unavailable_reason()`` returns why it cannot, or None if it can.
 
+.. _localize-vectorfit-z-sign:
+
+Orientation of z
+----------------
+
+**Why z has two solutions.** An astigmatic spot is elongated one way above focus and the other way below it: the shape of the spot tells how far a molecule is from focus, and the astigmatism tells on which side. Turn the sign of the astigmatism around, and the same elongation means the opposite side of focus. More generally, the PSF of a molecule at ``z`` with given aberrations is exactly the same as that of a molecule at ``−z`` with the aberrations of even symmetry (astigmatism, spherical aberration) of the opposite sign; coma, which only shifts the spot sideways, is unchanged. The model, and thus the fit, cannot tell these two descriptions apart: the likelihood has two equal maxima, ``z`` and ``−z``.
+
+**Which one is right depends on the setup.** Which way ``z`` really points (towards the cover slip or away from it) depends on how the microscope is built: the orientation of the cylindrical lens, the camera, the mirrors in the light path. The sign convention of the aberrations, whether entered by hand or estimated (where the vertical astigmatism is kept positive), picks one of the two solutions, but not necessarily the one that matches the sample.
+
+**Mirror z after fitting.** Picasso therefore reports ``z`` as VectorFit fits it, and lets you turn it over: tick **Mirror z after fitting** (``--vf-mirror-z``, or ``"Mirror z after fitting": True`` in ``vectorfit_parameters``) to multiply ``z`` by −1. It is unticked by default and only applies to the ``3D`` model. To find out which way is right for your setup, image a sample whose orientation is known, e.g. beads or a cell on the cover slip, whose bottom must be closer to the cover slip than its top, or move the stage by a known amount. Once you know, keep the same setting for every measurement made with the same setup and aberration settings. The setting is saved in the metadata as ``VectorFit Mirror z after fitting``.
+
 .. _localize-vectorfit-estimate:
 
 Estimating field-dependent aberrations
@@ -147,7 +160,7 @@ until the total likelihood no longer improves. Then every spot is fitted with th
 
 The fits of the spots during the estimation use the **Convergence criterion** and **Max. iterations** of the fit, as the final fit does, and so does each global update for its tolerance.
 
-**Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. Flipping the sign of the astigmatism and the spherical aberration together with the sign of ``z`` gives the same PSFs, so the data cannot tell the two apart: the estimated vertical astigmatism is kept positive, which sets the sign of ``z``. With a cylindrical lens whose astigmatism is negative in the manual convention, ``z`` therefore comes out with the opposite sign of a fit with that manual astigmatism.
+**Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. The estimated vertical astigmatism is kept positive: of the two equally good solutions (see :ref:`localize-vectorfit-z-sign`), this picks one, and so the orientation of ``z``. If it is upside down for your setup, tick **Mirror z after fitting**.
 
 **Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.
 

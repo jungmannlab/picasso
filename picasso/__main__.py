@@ -2537,6 +2537,15 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--vf-mirror-z",
+        action="store_true",
+        help=(
+            "VectorFit: multiply the fitted z by -1 (3D model only). The "
+            "model cannot tell z from -z with the opposite astigmatism, so "
+            "which way z points depends on the setup"
+        ),
+    )
+    parser.add_argument(
         "--vf-estimate-aberrations",
         action="store_true",
         help=(
@@ -2597,6 +2606,8 @@ def _vectorfit_parameters_from_args(args: argparse.Namespace) -> dict:
     }
     if getattr(args, "vf_keep_outliers", False):
         parameters["Discard outliers"] = False
+    if getattr(args, "vf_mirror_z", False):
+        parameters["Mirror z after fitting"] = True
     if getattr(args, "vf_estimate_aberrations", False):
         parameters["Estimate aberrations"] = True
     for name, key in (

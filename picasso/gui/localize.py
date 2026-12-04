@@ -6502,8 +6502,32 @@ class ParametersDialog(lib.Dialog):
         vectorfit_grid.addWidget(
             self.vectorfit_outliers_checkbox, row, 0, 1, 2
         )
+        row += 1
+        self.vectorfit_mirror_z_checkbox = QtWidgets.QCheckBox(
+            "Mirror z after fitting"
+        )
+        self.vectorfit_mirror_z_checkbox.setToolTip(
+            "Multiply the fitted z by -1 (3D only).\n\n"
+            "The PSF of a molecule at z with a given astigmatism and\n"
+            "spherical aberration is the same as at -z with the opposite\n"
+            "ones, so the fit has two equally good solutions. Which one is\n"
+            "the real orientation of the sample depends on the setup (e.g.\n"
+            "the cylindrical lens and the camera); check your data, e.g.\n"
+            "the side of the cell on the cover slip, and tick this box if\n"
+            "z comes out upside down."
+        )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            defaults["Mirror z after fitting"]
+        )
+        vectorfit_grid.addWidget(
+            self.vectorfit_mirror_z_checkbox, row, 0, 1, 2
+        )
+        self.vectorfit_model.currentTextChanged.connect(
+            self.update_vectorfit_mirror_z
+        )
         self.update_vectorfit_3d()
         self.update_vectorfit_estimate()
+        self.update_vectorfit_mirror_z()
 
         # Channel registration for the multichannel (joint) 2D spherical
         # Gaussian fit. Shown only for that model; unlike the spline path this
@@ -7065,6 +7089,9 @@ class ParametersDialog(lib.Dialog):
         parameters["Discard outliers"] = (
             self.vectorfit_outliers_checkbox.isChecked()
         )
+        parameters["Mirror z after fitting"] = (
+            self.vectorfit_mirror_z_checkbox.isChecked()
+        )
         parameters["Estimate aberrations"] = self.vectorfit_estimating()
         parameters["Aberration estimation spots"] = (
             self.vectorfit_estimate_spots.value()
@@ -7120,12 +7147,22 @@ class ParametersDialog(lib.Dialog):
         self.vectorfit_outliers_checkbox.setChecked(
             parameters["Discard outliers"]
         )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            parameters["Mirror z after fitting"]
+        )
+        self.update_vectorfit_mirror_z()
 
     def _set_vectorfit_nominal_immersion(self, value: float | None) -> None:
         """Show the nominal immersion index, None as "Same as
         immersion"."""
         self.vectorfit_nominal_immersion.setValue(
             self.VECTORFIT_SAME_AS_IMMERSION if value is None else value
+        )
+
+    def update_vectorfit_mirror_z(self, _text: str = "") -> None:
+        """Enable "Mirror z after fitting" only for the 3D model."""
+        self.vectorfit_mirror_z_checkbox.setEnabled(
+            self.vectorfit_model.currentText() == "3D"
         )
 
     def vectorfit_estimating(self) -> bool:
