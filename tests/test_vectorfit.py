@@ -1799,6 +1799,9 @@ class TestNominalImmersion:
             dialog.set_vectorfit_parameters({NOMINAL: None})
             assert dialog.vectorfit_parameters()[NOMINAL] is None
             assert spinbox.text() == "Same as immersion"
+            # one step up from "Same as immersion" is a real index, 1.0 (air)
+            spinbox.stepBy(1)
+            assert dialog.vectorfit_parameters()[NOMINAL] == pytest.approx(1.0)
         finally:
             dialog.deleteLater()
 

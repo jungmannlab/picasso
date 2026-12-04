@@ -4280,8 +4280,7 @@ def fit(
         PSF model with the optional VectorFit library (CPU), configured by
         ``vectorfit_parameters``; its 3D model yields ``z`` directly.
         "vectorfit-gpu" for the same on the GPU, which needs VectorFit's
-        GPU build, vectorfit-py-cu12. Despite its name, that is built with
-        CUDA 13, so it needs NVIDIA driver 580 or newer (see
+        GPU build, vectorfit-py-cu12 (CUDA 12; see
         ``vectorfit.gpu_unavailable_reason``). "phasor" for phasor
         localization (Martens et al., J. Chem. Phys. 148, 123311, 2018):
         non-iterative, from the first Fourier coefficients of each spot,
@@ -4348,7 +4347,8 @@ def fit(
           once the summed log-likelihood changes by less than this
           (relative), default 1e-06;
         - "Aberration estimation max global iterations": most iterations
-          of one global update, default 20. The global updates take
+          of one global update (at least 2: the first one evaluates the
+          starting aberrations), default 20. The global updates take
           ``eps`` as tolerance, and the fits of the spots during the
           estimation take ``eps`` and ``max_it``, as the final fit does.
 
@@ -4448,6 +4448,12 @@ def fit(
             from . import vectorfit_aberrations
 
             vectorfit_aberrations.check_supported()
+            if len(identifications) < vectorfit_aberrations.MIN_SPOTS:
+                raise ValueError(
+                    "Estimating aberrations needs at least "
+                    f"{vectorfit_aberrations.MIN_SPOTS} spots, got "
+                    f"{len(identifications)}."
+                )
     with lib.tracked_progress(progress, "Fitting spots", "spot") as progress:
         spots, variance = get_spots(
             movie,
@@ -4913,7 +4919,9 @@ def _fit_localize_info(
         localize_info["Max iterations"] = (
             vectorfit.MAX_ITERATIONS if max_it is None else max_it
         )
-        for key, value in vectorfit.parameters_with_defaults(
+        # only the settings that apply (e.g. not the manual aberrations
+        # when they are estimated)
+        for key, value in vectorfit.applicable_parameters(
             vectorfit_parameters
         ).items():
             localize_info[f"VectorFit {key}"] = value

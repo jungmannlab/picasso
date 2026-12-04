@@ -546,9 +546,8 @@ GPU_TOOLTIP = (
 VECTORFIT_GPU_TOOLTIP = (
     "Fit the vectorial PSF on a CUDA-capable GPU, with VectorFit's GPU\n"
     "build (vectorfit-py-cu12, installed in place of vectorfit-py).\n\n"
-    "Despite its name, it needs CUDA 13, i.e. an NVIDIA driver of\n"
-    "version 580 or newer, and an Ampere or newer GPU; a driver that\n"
-    "supports CUDA 12 only is not enough."
+    "It needs an NVIDIA driver that supports CUDA 12 (version 525\n"
+    "or newer) and a GPU of compute capability 6.0 or higher."
 )
 
 CAMERA_CALIB_TOOLTIP = (
@@ -5088,7 +5087,7 @@ class ParametersDialog(lib.Dialog):
     VECTORFIT_URL = docs_url("localize/vectorfit.html#localize-vectorfit")
     #: Value of the nominal immersion index spin box that stands for "the
     #: immersion index" (None), shown as "Same as immersion".
-    VECTORFIT_SAME_AS_IMMERSION = 0.0
+    VECTORFIT_SAME_AS_IMMERSION = 0.99
     #: Choices of the VectorFit Aberrations drop-down; the second one sets
     #: "Estimate aberrations".
     VECTORFIT_ABERRATION_MODES = (
@@ -6250,8 +6249,7 @@ class ParametersDialog(lib.Dialog):
             "Optics of the vectorial PSF model fitted by VectorFit.\n"
             "Runs on the CPU, or on the GPU with Use GPU; requires the\n"
             "optional VectorFit library (pip install picassosr[vectorfit],\n"
-            "or vectorfit-py-cu12 for the GPU, which needs CUDA 13 despite\n"
-            "its name). Supported box sizes are\n"
+            "or vectorfit-py-cu12 for the GPU). Supported box sizes are\n"
             f"{vectorfit.supported_boxes_text()}."
         )
         vbox.addWidget(vectorfit_groupbox)
@@ -6368,6 +6366,7 @@ class ParametersDialog(lib.Dialog):
         )
         nominal_label.setToolTip(nominal_tip)
         self.vectorfit_nominal_immersion = QtWidgets.QDoubleSpinBox()
+        # 0.99 stands for "Same as immersion"; real indices from 1 (air)
         self.vectorfit_nominal_immersion.setRange(
             self.VECTORFIT_SAME_AS_IMMERSION, 3
         )
@@ -6415,7 +6414,7 @@ class ParametersDialog(lib.Dialog):
             "Spots for the estimation:"
         )
         self.vectorfit_estimate_spots = QtWidgets.QSpinBox()
-        self.vectorfit_estimate_spots.setRange(50, 100_000)
+        self.vectorfit_estimate_spots.setRange(50, 10_000_000)
         self.vectorfit_estimate_spots.setSingleStep(100)
         self.vectorfit_estimate_spots.setValue(
             defaults["Aberration estimation spots"]
@@ -6443,12 +6442,13 @@ class ParametersDialog(lib.Dialog):
             defaults["Aberration estimation max total iterations"]
         )
         self.vectorfit_estimate_total_tolerance = ToleranceSpinBox()
-        self.vectorfit_estimate_total_tolerance.setRange(1e-15, 0.1)
+        self.vectorfit_estimate_total_tolerance.setRange(1e-15, 0.999)
         self.vectorfit_estimate_total_tolerance.setValue(
             defaults["Aberration estimation total tolerance"]
         )
         self.vectorfit_estimate_global_iterations = QtWidgets.QSpinBox()
-        self.vectorfit_estimate_global_iterations.setRange(1, 1000)
+        # the first iteration evaluates the starting aberrations
+        self.vectorfit_estimate_global_iterations.setRange(2, 1000)
         self.vectorfit_estimate_global_iterations.setValue(
             defaults["Aberration estimation max global iterations"]
         )
@@ -6471,8 +6471,9 @@ class ParametersDialog(lib.Dialog):
                 "Max. global iterations:",
                 self.vectorfit_estimate_global_iterations,
                 "Most iterations of each fit of the aberrations (global\n"
-                "update). It stops earlier once its log-likelihood changes\n"
-                "by less than the Convergence criterion of the fit.",
+                "update), at least 2: the first one evaluates the starting\n"
+                "aberrations. It stops earlier once its log-likelihood\n"
+                "changes by less than the Convergence criterion of the fit.",
             ),
         ):
             label = QtWidgets.QLabel(text)

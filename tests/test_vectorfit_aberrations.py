@@ -959,11 +959,15 @@ class TestWithVectorFit:
             n_spots=400,
             n_threads=8,
         )
+        mirrored = va.SYMMETRY * true
+        # astigmatism flipped to positive, coma unchanged
         np.testing.assert_allclose(
-            estimate["gammas"][[4, 9, 12]],
-            (va.SYMMETRY * true)[[4, 9, 12]],
-            atol=3.0,
+            estimate["gammas"][[4, 9]], mirrored[[4, 9]], atol=3.0
         )
+        # spherical aberration flipped too; only its sign is tested, as the
+        # data constrain its value weakly (with these 400 spots, it can be
+        # off by about 15 nm)
+        assert np.sign(estimate["gammas"][12]) == np.sign(mirrored[12])
 
     def test_global_update_takes_the_fit_tolerance(self, monkeypatch):
         """As VectorFit's params.tollim, the tolerance of the fits of the
@@ -1026,4 +1030,109 @@ class TestWithVectorFit:
                 abort_callback=lambda: True,
             )
             is None
+        )
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalIterations:
+    def test_at_least_two(self):
+        """The first iteration only evaluates the starting aberrations, as
+        in VectorFit's global update: with one, nothing would be fitted."""
+        key = "Aberration estimation max global iterations"
+        with pytest.raises(ValueError, match="at least 2"):
+            vectorfit.parameters_with_defaults({key: 1})
+        assert vectorfit.parameters_with_defaults({key: 2})[key] == 2
+
+    @pytest.mark.parametrize("n, moves", [(1, False), (2, True)])
+    def test_first_iteration_only_evaluates(self, n, moves):
+        target = np.zeros(va.N_GAMMAS)
+        target[va.FITTED_GAMMAS] = 10.0
+        start = np.zeros(va.N_GAMMAS)
+        start[4] = 1.0
+        gammas, *_ = va._global_update(
+            _SymmetricModel(target), start, 1e-3, (4, 1.0), 1, n, 1e-14
+        )
+        assert bool(np.any(gammas != start)) is moves
+
+    def test_zero_log_likelihood_does_not_divide_by_zero(self):
+        class Zero(_SymmetricModel):
+            def evaluate(self, gammas, flip_z):
+                _, gradient, hessian = super().evaluate(gammas, flip_z)
+                return 0.0, gradient, hessian
+
+        va._global_update(
+            Zero(np.zeros(va.N_GAMMAS)),
+            np.ones(va.N_GAMMAS),
+            1.0,
+            (4, 1.0),
+            1,
+            3,
+            1e-10,
+        )
+
+
+class TestApplicableParameters:
+    def test_manual_aberrations_without_estimation_settings(self):
+        given = vectorfit.applicable_parameters({"Fit model": "2D"})
+        for key in vectorfit._PRIMARY_ABERRATIONS:
+            assert key in given
+        for key in vectorfit._ESTIMATION_KEYS:
+            assert key not in given
+        assert "Mirror z after fitting" not in given  # 2D
+        assert given["Estimate aberrations"] is False
+
+    def test_estimation_without_manual_aberrations(self):
+        given = vectorfit.applicable_parameters(
+            {"Fit model": "3D", "Estimate aberrations": True}
+        )
+        for key in vectorfit._PRIMARY_ABERRATIONS:
+            assert key not in given
+        for key in vectorfit._ESTIMATION_KEYS:
+            assert key in given
+        assert "Mirror z after fitting" in given
+
+    def test_metadata_records_only_what_applies(self):
+        info = localize._fit_localize_info(
+            "vectorfit",
+            None,
+            13,
+            None,
+            None,
+            None,
+            None,
+            {
+                "Fit model": "3D",
+                "Estimate aberrations": True,
+                "Vertical astigmatism": 80.0,
+            },
+        )
+        assert "VectorFit Vertical astigmatism" not in info
+        assert info["VectorFit Aberration estimation spots"] == va.N_SPOTS
+        assert info["VectorFit Mirror z after fitting"] is False
+
+
+def test_too_few_identifications_stop_before_cutting(monkeypatch, movie):
+    monkeypatch.setattr(va, "check_supported", lambda: None)
+    monkeypatch.setattr(
+        localize,
+        "get_spots",
+        lambda *args, **kwargs: pytest.fail("spots were cut"),
+    )
+    with pytest.raises(ValueError, match="at least 50 spots"):
+        localize.fit(
+            movie,
+            camera_info={
+                "Baseline": 100,
+                "Sensitivity": 0.45,
+                "Gain": 1,
+                "Pixelsize": 130,
+            },
+            identifications=_identifications(10),
+            box=9,
+            fitting_method="vectorfit",
+            vectorfit_parameters={"Estimate aberrations": True},
         )

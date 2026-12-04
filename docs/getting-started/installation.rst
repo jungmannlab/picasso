@@ -29,9 +29,11 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
       - The **CUDA13** build, the same with the CUDA 13 runtime. It needs
         an NVIDIA GPU of the Turing generation or newer (compute capability
         7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
-        of version 580 or newer. On an Ampere or newer GPU (compute
-        capability 8.0, e.g., RTX 30xx or A-series), it also fits vectorial
-        PSFs on the GPU (VectorFit, ``vectorfit-gpu``).
+        of version 580 or newer.
+
+      Both CUDA builds also fit vectorial PSFs on the GPU (VectorFit,
+      ``vectorfit-gpu``, on a GPU of compute capability 6.0 or higher); the
+      default build fits them on the CPU.
 
       All builds render on the graphics card in Render (via ``wgpu``, any
       vendor). Choose a CUDA build only if you have a compatible NVIDIA GPU
@@ -78,8 +80,7 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
            - Which build
          * - *CUDA Version* 13.0 or higher and compute capability 7.5 or
              higher
-           - **CUDA13** (VectorFit on the GPU needs compute capability 8.0
-             or higher)
+           - **CUDA13**
          * - *CUDA Version* 12.x, or compute capability below 7.5
            - **CUDA12**
          * - *CUDA Version* below 12.0
@@ -203,9 +204,9 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
              Linux only.
          * - ``pip install picassosr[vectorfit-gpu]``
            - The same on an NVIDIA GPU, with VectorFit's GPU build. Install
-             it instead of ``[vectorfit]``, not alongside it. **Needs CUDA
-             13 (NVIDIA driver 580 or newer), not CUDA 12**, and an Ampere
-             or newer GPU, see
+             it instead of ``[vectorfit]``, not alongside it. Needs CUDA 12
+             (NVIDIA driver 525 or newer) and a GPU of compute capability
+             6.0 or higher, see
              :ref:`VectorFit on the GPU <localize-vectorfit-gpu>`. Windows
              and Linux only.
          * - ``pip install picassosr[gpu]``

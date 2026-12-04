@@ -8,10 +8,11 @@ picassosr[vectorfit]``; its GPU (CUDA) build is the ``vectorfit-py-cu12``
 package, which installs the same ``vectorfit_py`` module. Both exist for
 Windows and Linux only.
 
-Despite its name, ``vectorfit-py-cu12`` is built with CUDA 13 (driver 580
-or newer). On an older driver its GPU fit crashes the process, so
-:func:`gpu_unavailable_reason` checks the binary against the driver before
-VectorFit touches the GPU. Its CPU fit runs on an older driver, too.
+On a driver too old for the CUDA version ``vectorfit-py-cu12`` is built
+with, or on a GPU it has no code for, its GPU fit crashes the process, so
+:func:`gpu_unavailable_reason` checks the binary against the driver and the
+GPU before VectorFit touches the GPU. Its CPU fit runs on an older driver,
+too.
 
 The vectorial model describes the PSF from the optics (numerical aperture,
 emission wavelength, refractive indices) rather than from a measured
@@ -34,9 +35,9 @@ from __future__ import annotations
 
 import functools
 import importlib
-import numbers
 import importlib.machinery
 import importlib.util
+import numbers
 import re
 from pathlib import Path
 from typing import Callable, Literal
@@ -56,9 +57,9 @@ VECTORFIT_AVAILABLE = importlib.util.find_spec("vectorfit_py") is not None
 GPU_DEVICE = "gpu-lowaccuracy"
 
 #: Oldest NVIDIA driver of each CUDA major version (its minor versions run
-#: on it). Despite its name, vectorfit-py-cu12 (0.3.0 to 0.3.2) is built
-#: with CUDA 13.1, so it needs driver 580: on a CUDA 12 driver it cannot
-#: use the GPU, see :func:`gpu_unavailable_reason`.
+#: on it). vectorfit-py-cu12 is built with CUDA 12 (versions 0.3.0 to
+#: 0.3.2, older than Picasso supports, with CUDA 13.1), see
+#: :func:`gpu_unavailable_reason`.
 _MIN_DRIVER = {11: 450, 12: 525, 13: 580}
 
 #: Default convergence schedule, Vermeer's. Tighter than the defaults of
@@ -127,7 +128,9 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #:   the summed log-likelihood of the spots changes by less than this,
 #:   relative to its magnitude.
 #: - "Aberration estimation max global iterations": most iterations of
-#:   one global update. Its tolerance, and the tolerance and most
+#:   one global update, at least 2: the first one evaluates the starting
+#:   aberrations, each further one tries a step. Its tolerance, and the
+#:   tolerance and most
 #:   iterations of the fits of the spots, are the fit's own convergence
 #:   criterion and maximum number of iterations.
 DEFAULT_PARAMETERS = {
@@ -156,8 +159,17 @@ DEFAULT_PARAMETERS = {
 _ESTIMATION_INTEGERS = {
     "Aberration estimation spots": 50,
     "Aberration estimation max total iterations": 1,
-    "Aberration estimation max global iterations": 1,
+    "Aberration estimation max global iterations": 2,
 }
+
+#: The settings of the aberration estimation, which only apply with
+#: "Estimate aberrations" (see :func:`applicable_parameters`).
+_ESTIMATION_KEYS = (
+    "Aberration estimation spots",
+    "Aberration estimation max total iterations",
+    "Aberration estimation total tolerance",
+    "Aberration estimation max global iterations",
+)
 
 #: Number of VectorFit's Legendre (nodal aberration theory) coefficients
 #: for ``NAT_order=1``.
@@ -491,6 +503,32 @@ def parameters_with_defaults(parameters: dict | None = None) -> dict:
             "fit in 2D."
         )
     return parameters
+
+
+def applicable_parameters(parameters: dict | None) -> dict:
+    """The VectorFit settings that apply to a fit with ``parameters``,
+    e.g. for its metadata: the primary aberrations only with manual
+    aberrations, the estimation settings only with "Estimate aberrations",
+    "Mirror z after fitting" only for the 3D model.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        VectorFit settings, see ``DEFAULT_PARAMETERS``.
+
+    Returns
+    -------
+    parameters : dict
+        The validated settings without those that do not apply.
+    """
+    parameters = parameters_with_defaults(parameters)
+    if parameters["Estimate aberrations"]:
+        skip = set(_PRIMARY_ABERRATIONS)
+    else:
+        skip = set(_ESTIMATION_KEYS)
+    if parameters["Fit model"] != "3D":
+        skip.add("Mirror z after fitting")
+    return {k: v for k, v in parameters.items() if k not in skip}
 
 
 def supported_boxes_text() -> str:

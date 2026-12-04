@@ -460,7 +460,8 @@ def _global_update(
         else:
             if accepted is not None:
                 damping /= LAMBDA_FACTOR
-            monitor = abs((merit - (accepted or 0.0)) / merit)
+            previous = 0.0 if accepted is None else accepted
+            monitor = abs((merit - previous) / merit) if merit else 0.0
             accepted = merit
             gammas = trial
             flip_z ^= trial_flip

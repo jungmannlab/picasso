@@ -2588,8 +2588,8 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "VectorFit: most iterations of each fit of the aberrations "
-            "(global update) in the estimation (default 20); its "
+            "VectorFit: most iterations, at least 2, of each fit of the "
+            "aberrations (global update) in the estimation (default 20); its "
             "tolerance is --convergence, and the fits of the spots take "
             "--convergence and --max-iterations"
         ),
@@ -5039,8 +5039,7 @@ def _build_parser() -> (
             "computed from the optics (see the --vf-* options) with the "
             "optional VectorFit library (pip install picassosr[vectorfit]), "
             "'vectorfit-gpu' does the same on the GPU with VectorFit's GPU "
-            "build (pip install vectorfit-py-cu12), which, despite its "
-            "name, needs CUDA 13 (NVIDIA driver 580 or newer). 'phasor' "
+            "build (pip install vectorfit-py-cu12, CUDA 12). 'phasor' "
             "localizes by phasors (Martens et al. 2018; non-iterative, CPU; "
             "its lpx/lpy are Picasso's error-propagation estimate, not part "
             "of the published method), 'phasor-3d' adds z from an "
