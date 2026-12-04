@@ -13,7 +13,7 @@ Theory
 **Vectorial model.** At high numerical aperture, the scalar (and Gaussian) approximations of the PSF break down: the polarization of the emitted light and the refraction at the interfaces between sample medium, cover slip and immersion fluid shape the spot. The vectorial model propagates the field of the emitter, a freely rotating dipole, through the objective's pupil and images it onto the camera. It depends on:
 
 - the numerical aperture and the emission wavelength,
-- the refractive indices of the medium, the cover slip and the immersion fluid,
+- the refractive indices of the medium, the cover slip and the immersion fluid, and that of the immersion fluid the objective is designed for (the *nominal* immersion index, the same as the immersion fluid's unless the objective is used with another fluid),
 - the camera pixel size and the fit box size,
 - the aberrations of the system, described in the pupil by Zernike modes.
 
@@ -79,7 +79,7 @@ Besides the driver, the GPU build needs a GPU of compute capability 8.0 (Ampere,
 1. Identify the spots as usual (see :ref:`localize-identification`). The **box size** must be one VectorFit supports: an odd size from 5 to 21, or 27.
 2. Make sure the **pixel size** of the camera is right: the model is computed in nm.
 3. Open ``Analyze`` > ``Parameters`` and set **Model** to ``Vectorial PSF (VectorFit)``; it is listed only where VectorFit is installed. There is no optimizer to choose. Tick **Use GPU** to fit on the GPU (see above).
-4. In the **Vectorial PSF (VectorFit)** box, set the **Fit model** (``2D`` or ``3D``), the emission wavelength, the NA and the three refractive indices of your setup.
+4. In the **Vectorial PSF (VectorFit)** box, set the **Fit model** (``2D`` or ``3D``), the emission wavelength, the NA and the three refractive indices of your setup. If the objective is used with another immersion fluid than the one it is designed for (e.g. an oil objective with water), set the index of the fluid it is designed for as **Refractive index immersion (nominal)**; by default it is the same as the immersion fluid's.
 5. Choose how the aberrations are set with **Aberrations**: ``Define aberrations manually`` (below) or ``Estimate field-dependent aberrations`` (see :ref:`localize-vectorfit-estimate`), which shows **Spots for the estimation** instead of the aberrations. When defining them manually, set the aberrations you know. For 3D imaging with a cylindrical lens, enter its astigmatism. The ``3D`` fit model can only be selected once the vertical or oblique astigmatism or the spherical aberration is set: an aberration-free PSF is symmetric about focus, so ``z`` above and below focus cannot be told apart. Coma alone does not help, as it only mirrors the spot sideways. The command line and the Python API stop with an error if ``3D`` is asked for without one of these aberrations. When the aberrations are estimated from the data, ``3D`` needs none of them.
 6. Run ``Analyze`` > ``Localize (Identify & Fit)`` (or ``Fit`` for already-identified spots).
 
@@ -97,7 +97,7 @@ In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``
              --vf-model 3D --vf-wavelength 670 --vf-na 1.49 \
              --vf-vertical-astigmatism 80
 
-      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000).
+      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``, ``--vf-n-immersion-nominal``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
 
    .. tab-item:: Python
 
@@ -135,9 +135,17 @@ The aberrations of a microscope are rarely the same across a large field of view
 **Estimation.** A selection of the spots, spread uniformly over the field of view (**Spots for the estimation**, 1000 by default), is fitted repeatedly, alternating between
 
 - fitting every selected spot (``x``, ``y``, ``z``, photons, background) with the aberrations at its position, and
-- fitting the aberration coefficients to a random subset of 200 of them, with the spots' own parameters fixed,
+- fitting the aberration coefficients (a *global update*) to a random fifth of them, drawn anew each time, with the spots' own parameters fixed,
 
 until the total likelihood no longer improves. Then every spot is fitted with the aberrations at its position. With **Define aberrations manually**, there is no estimation: every spot is fitted directly with the constant aberrations you set. ``z`` is fitted during the estimation also for 2D data, so that a spot's defocus is not mistaken for an aberration; for the same reason, defocus and field curvature are not estimated.
+
+**Convergence.** Besides **Spots for the estimation**, three settings control the estimation:
+
+- **Max. total iterations** (20): the most alternations between fitting the spots and fitting the aberrations;
+- **Total tolerance** (1e-6): the alternation stops, after at least 5 alternations, once the summed log-likelihood of the spots changes by less than this, relative to its magnitude;
+- **Max. global iterations** (20): the most iterations of each global update.
+
+The fits of the spots during the estimation use the **Convergence criterion** and **Max. iterations** of the fit, as the final fit does, and so does each global update for its tolerance.
 
 **Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. Flipping the sign of the astigmatism and the spherical aberration together with the sign of ``z`` gives the same PSFs, so the data cannot tell the two apart: the estimated vertical astigmatism is kept positive, which sets the sign of ``z``. With a cylindrical lens whose astigmatism is negative in the manual convention, ``z`` therefore comes out with the opposite sign of a fit with that manual astigmatism.
 
