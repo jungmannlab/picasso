@@ -4319,6 +4319,9 @@ def fit(
         - "NA": numerical aperture, default 1.5;
         - "Refractive index medium", "Refractive index cover slip",
           "Refractive index immersion": defaults 1.406, 1.525, 1.515;
+        - "Refractive index immersion (nominal)": of the immersion fluid
+          the objective is designed for (e.g. 1.52 for an oil objective
+          used with water), default None, i.e. the immersion index;
         - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
           "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1),
           "Spherical aberration" (Z_4^0): fixed primary aberrations in
@@ -4332,7 +4335,18 @@ def fit(
           estimate is recorded in the metadata as "VectorFit estimated
           aberrations";
         - "Aberration estimation spots": spots the estimation uses,
-          default 1000.
+          default 1000; each global update (the fit of the aberrations)
+          uses a random fifth of them;
+        - "Aberration estimation max total iterations": most
+          alternations between fitting the spots and the aberrations,
+          default 20;
+        - "Aberration estimation total tolerance": the alternation stops
+          once the summed log-likelihood changes by less than this
+          (relative), default 1e-06;
+        - "Aberration estimation max global iterations": most iterations
+          of one global update, default 20. The global updates take
+          ``eps`` as tolerance, and the fits of the spots during the
+          estimation take ``eps`` and ``max_it``, as the final fit does.
 
         The pixel size is read from ``camera_info``. The number of
         outliers the fit discarded is recorded in the metadata as
@@ -10429,6 +10443,15 @@ def _fit2d_vectorfit(
             n_spots=parameters["Aberration estimation spots"],
             tolerance=tolerance,
             max_iterations=max_iterations,
+            max_total_iterations=parameters[
+                "Aberration estimation max total iterations"
+            ],
+            tolerance_total=parameters[
+                "Aberration estimation total tolerance"
+            ],
+            max_global_iterations=parameters[
+                "Aberration estimation max global iterations"
+            ],
             n_threads=lib.n_workers() if parallel else 1,
             use_gpu=use_gpu,
             progress=progress,

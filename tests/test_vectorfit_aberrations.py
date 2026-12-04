@@ -63,6 +63,50 @@ class TestParameters:
         assert parameters["Aberration estimation spots"] == 500
         assert isinstance(parameters["Aberration estimation spots"], int)
 
+    def test_schedule_defaults(self):
+        parameters = vectorfit.parameters_with_defaults(None)
+        assert parameters["Aberration estimation max total iterations"] == (
+            va.MAX_TOTAL_ITERATIONS
+        )
+        assert parameters["Aberration estimation total tolerance"] == (
+            va.TOLERANCE_TOTAL
+        )
+        assert parameters["Aberration estimation max global iterations"] == (
+            va.MAX_GLOBAL_ITERATIONS
+        )
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "Aberration estimation max total iterations",
+            "Aberration estimation max global iterations",
+        ],
+    )
+    @pytest.mark.parametrize("value", [0, 2.5, True, "10"])
+    def test_iterations_must_be_positive_integers(self, key, value):
+        with pytest.raises(ValueError, match=key):
+            vectorfit.parameters_with_defaults({key: value})
+
+    @pytest.mark.parametrize("value", [0, -1e-6, 1, True, "1e-6"])
+    def test_total_tolerance_must_be_in_0_1(self, value):
+        key = "Aberration estimation total tolerance"
+        with pytest.raises(ValueError, match=key):
+            vectorfit.parameters_with_defaults({key: value})
+
+    def test_schedule_values_pass(self):
+        parameters = vectorfit.parameters_with_defaults(
+            {
+                "Aberration estimation max total iterations": 15.0,
+                "Aberration estimation total tolerance": 1e-5,
+                "Aberration estimation max global iterations": 10,
+            }
+        )
+        assert parameters["Aberration estimation max total iterations"] == 15
+        assert isinstance(
+            parameters["Aberration estimation max total iterations"], int
+        )
+        assert parameters["Aberration estimation total tolerance"] == 1e-5
+
     def test_3d_estimation_needs_no_aberration(self):
         parameters = vectorfit.parameters_with_defaults(
             {"Fit model": "3D", "Estimate aberrations": True}
@@ -199,6 +243,16 @@ class TestSelectSpots:
             roi, (1000, 1000), 100, np.random.default_rng(0)
         )
         assert len(indices) == 100
+
+
+@pytest.mark.parametrize(
+    "n_spots, expected",
+    [(1000, 200), (5000, 1000), (2500, 500), (100, 50), (60, 50), (40, 40)],
+)
+def test_spots_per_global_update(n_spots, expected):
+    """A fifth of the estimation spots, as VectorFit's Ncfg = 5 Ncfg_global,
+    at least 50 (or all)."""
+    assert va.spots_per_global_update(n_spots) == expected
 
 
 def test_normalized_fov_matches_vectorfit():
@@ -470,6 +524,8 @@ class TestLocalizeWiring:
             parameters=vectorfit.parameters_with_defaults(parameters),
             pixelsize=110.0,
             image_shape=(64, 64),
+            tolerance=1e-6,
+            max_iterations=10,
             fit_stats=fit_stats,
         )
         return calls, fit_stats, identifications, gammas
@@ -477,7 +533,13 @@ class TestLocalizeWiring:
     def test_estimate_is_used_by_the_fit_and_recorded(self, monkeypatch):
         calls, stats, identifications, gammas = self._run(
             monkeypatch,
-            {"Estimate aberrations": True, "Aberration estimation spots": 60},
+            {
+                "Estimate aberrations": True,
+                "Aberration estimation spots": 60,
+                "Aberration estimation max total iterations": 15,
+                "Aberration estimation total tolerance": 1e-5,
+                "Aberration estimation max global iterations": 12,
+            },
         )
         roi, kwargs = calls["estimate"]
         np.testing.assert_array_equal(
@@ -485,6 +547,13 @@ class TestLocalizeWiring:
         )
         assert kwargs["n_spots"] == 60
         assert kwargs["image_shape"] == (64, 64)
+        # the schedule of the estimation comes from the settings
+        assert kwargs["max_total_iterations"] == 15
+        assert kwargs["tolerance_total"] == 1e-5
+        assert kwargs["max_global_iterations"] == 12
+        # the fits of the spots (and the global updates) take the fit's own
+        assert kwargs["tolerance"] == 1e-6
+        assert kwargs["max_iterations"] == 10
         np.testing.assert_array_equal(calls["fit"]["gammas"], gammas)
         recorded = stats[vectorfit.ESTIMATED_ABERRATIONS_KEY]
         assert list(recorded) == list(vectorfit.LEGENDRE_LABELS)
@@ -583,10 +652,21 @@ class TestCommandLine:
 
     def test_flags(self):
         parameters = self._parse(
-            "--vf-estimate-aberrations", "--vf-estimation-spots", "400"
+            "--vf-estimate-aberrations",
+            "--vf-estimation-spots",
+            "400",
+            "--vf-estimation-total-iterations",
+            "15",
+            "--vf-estimation-total-tolerance",
+            "1e-5",
+            "--vf-estimation-global-iterations",
+            "12",
         )
         assert parameters["Estimate aberrations"] is True
         assert parameters["Aberration estimation spots"] == 400
+        assert parameters["Aberration estimation max total iterations"] == 15
+        assert parameters["Aberration estimation total tolerance"] == 1e-5
+        assert parameters["Aberration estimation max global iterations"] == 12
         vectorfit.parameters_with_defaults(parameters)
 
 
@@ -629,8 +709,16 @@ class TestGui:
                 assert shown(dialog.vectorfit_labels[key])
             assert not shown(dialog.vectorfit_estimate_spots)
             assert not shown(dialog.vectorfit_estimate_spots_label)
+            schedule = (
+                dialog.vectorfit_estimate_total_iterations,
+                dialog.vectorfit_estimate_total_tolerance,
+                dialog.vectorfit_estimate_global_iterations,
+                *dialog.vectorfit_estimate_schedule_labels,
+            )
+            assert not any(shown(w) for w in schedule)
 
             combo.setCurrentIndex(1)
+            assert all(shown(w) for w in schedule)
             for key in vectorfit._PRIMARY_ABERRATIONS:
                 assert not shown(dialog.vectorfit_spinboxes[key])
                 assert not shown(dialog.vectorfit_labels[key])
@@ -655,12 +743,22 @@ class TestGui:
                     "Estimate aberrations": True,
                     "Aberration estimation spots": 2500,
                     "Vertical astigmatism": 30.0,
+                    "Aberration estimation max total iterations": 15,
+                    "Aberration estimation total tolerance": 1e-6,
+                    "Aberration estimation max global iterations": 10,
                 }
             )
             assert dialog.vectorfit_aberrations.currentIndex() == 1
             parameters = dialog.vectorfit_parameters()
             assert parameters["Estimate aberrations"] is True
             assert parameters["Aberration estimation spots"] == 2500
+            assert (
+                parameters["Aberration estimation max total iterations"] == 15
+            )
+            assert parameters["Aberration estimation total tolerance"] == 1e-6
+            assert (
+                parameters["Aberration estimation max global iterations"] == 10
+            )
             # the hidden manual aberrations are kept for the first choice
             assert parameters["Vertical astigmatism"] == 30.0
             assert set(parameters) == set(vectorfit.DEFAULT_PARAMETERS)
@@ -866,6 +964,43 @@ class TestWithVectorFit:
             (va.SYMMETRY * true)[[4, 9, 12]],
             atol=3.0,
         )
+
+    def test_global_update_takes_the_fit_tolerance(self, monkeypatch):
+        """As VectorFit's params.tollim, the tolerance of the fits of the
+        spots is also that of the global updates; each uses a fifth of
+        the spots (at least 50)."""
+        import vectorfit_py
+
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def capture(
+            model, gammas, damping, reference, min_it, max_it, tol, **kwargs
+        ):
+            seen.update(n=len(model.spots), max_it=max_it, tol=tol)
+            raise Stop
+
+        monkeypatch.setattr(va, "_global_update", capture)
+        rng = np.random.default_rng(0)
+        spots, roi, *_ = _simulate(
+            vectorfit_py, {}, np.zeros(13), 300, 9, 100.0, (128, 128), rng
+        )
+        with pytest.raises(Stop):
+            va.estimate_aberrations(
+                spots,
+                roi,
+                parameters={},
+                pixelsize=100.0,
+                image_shape=(128, 128),
+                n_spots=300,
+                tolerance=1e-6,
+                max_global_iterations=7,
+            )
+        assert seen["tol"] == 1e-6
+        assert seen["max_it"] == 7
+        assert seen["n"] <= 60  # a fifth, outliers removed
 
     def test_abort(self):
         import vectorfit_py

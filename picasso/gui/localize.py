@@ -5086,6 +5086,9 @@ class ParametersDialog(lib.Dialog):
     ROI_URL = docs_url("localize/identification.html#localize-rois")
     SPLINE_URL = docs_url("localize/spline.html#localize-spline")
     VECTORFIT_URL = docs_url("localize/vectorfit.html#localize-vectorfit")
+    #: Value of the nominal immersion index spin box that stands for "the
+    #: immersion index" (None), shown as "Same as immersion".
+    VECTORFIT_SAME_AS_IMMERSION = 0.0
     #: Choices of the VectorFit Aberrations drop-down; the second one sets
     #: "Estimate aberrations".
     VECTORFIT_ABERRATION_MODES = (
@@ -6352,6 +6355,34 @@ class ParametersDialog(lib.Dialog):
         for key, text, (low, high), decimals, step, tip in spinboxes:
             if key not in vectorfit._PRIMARY_ABERRATIONS:
                 add_spinbox(key, text, low, high, decimals, step, tip)
+        # the nominal immersion index; its lowest value stands for "the
+        # immersion index" (None)
+        nominal_tip = (
+            "Refractive index of the immersion fluid the objective is\n"
+            "designed for, e.g. 1.52 for an oil objective used with water.\n"
+            "Same as immersion (the default): the objective is used with\n"
+            "the immersion fluid it is designed for."
+        )
+        nominal_label = QtWidgets.QLabel(
+            "Refractive index immersion (nominal):"
+        )
+        nominal_label.setToolTip(nominal_tip)
+        self.vectorfit_nominal_immersion = QtWidgets.QDoubleSpinBox()
+        self.vectorfit_nominal_immersion.setRange(
+            self.VECTORFIT_SAME_AS_IMMERSION, 3
+        )
+        self.vectorfit_nominal_immersion.setDecimals(3)
+        self.vectorfit_nominal_immersion.setSingleStep(0.01)
+        self.vectorfit_nominal_immersion.setSpecialValueText(
+            "Same as immersion"
+        )
+        self.vectorfit_nominal_immersion.setToolTip(nominal_tip)
+        self._set_vectorfit_nominal_immersion(
+            defaults["Refractive index immersion (nominal)"]
+        )
+        vectorfit_grid.addWidget(nominal_label, row, 0)
+        vectorfit_grid.addWidget(self.vectorfit_nominal_immersion, row, 1)
+        row += 1
 
         # aberrations: set by hand, or estimated from the data (VectorFit's
         # nodal aberration theory estimation), see update_vectorfit_estimate
@@ -6392,13 +6423,65 @@ class ParametersDialog(lib.Dialog):
         spots_tip = (
             "Number of spots, selected uniformly over the field of view,\n"
             "the aberrations are estimated from. More spots give a more\n"
-            "precise estimate, at the cost of time."
+            "precise estimate, at the cost of time. Each fit of the\n"
+            "aberrations (global update) uses a random fifth of them."
         )
         self.vectorfit_estimate_spots_label.setToolTip(spots_tip)
         self.vectorfit_estimate_spots.setToolTip(spots_tip)
         vectorfit_grid.addWidget(self.vectorfit_estimate_spots_label, row, 0)
         vectorfit_grid.addWidget(self.vectorfit_estimate_spots, row, 1)
         row += 1
+        # convergence schedule of the estimation; the fits of the spots
+        # take the Convergence criterion and Max. iterations above
+        local_note = (
+            "\n\nThe fits of the spots during the estimation use the\n"
+            "Convergence criterion and Max. iterations of the fit."
+        )
+        self.vectorfit_estimate_total_iterations = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_total_iterations.setRange(1, 1000)
+        self.vectorfit_estimate_total_iterations.setValue(
+            defaults["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance = ToleranceSpinBox()
+        self.vectorfit_estimate_total_tolerance.setRange(1e-15, 0.1)
+        self.vectorfit_estimate_total_tolerance.setValue(
+            defaults["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_global_iterations.setRange(1, 1000)
+        self.vectorfit_estimate_global_iterations.setValue(
+            defaults["Aberration estimation max global iterations"]
+        )
+        self.vectorfit_estimate_schedule_labels = []
+        for text, widget, tip in (
+            (
+                "Max. total iterations:",
+                self.vectorfit_estimate_total_iterations,
+                "The estimation alternates between fitting the spots and\n"
+                "fitting the aberrations; this is the most alternations.",
+            ),
+            (
+                "Total tolerance:",
+                self.vectorfit_estimate_total_tolerance,
+                "The alternation stops once the summed log-likelihood of\n"
+                "the spots changes by less than this, relative to its\n"
+                "magnitude (after at least 5 alternations).",
+            ),
+            (
+                "Max. global iterations:",
+                self.vectorfit_estimate_global_iterations,
+                "Most iterations of each fit of the aberrations (global\n"
+                "update). It stops earlier once its log-likelihood changes\n"
+                "by less than the Convergence criterion of the fit.",
+            ),
+        ):
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tip + local_note)
+            widget.setToolTip(tip + local_note)
+            vectorfit_grid.addWidget(label, row, 0)
+            vectorfit_grid.addWidget(widget, row, 1)
+            self.vectorfit_estimate_schedule_labels.append(label)
+            row += 1
 
         # first choice: the fixed primary aberrations
         for key, text, (low, high), decimals, step, tip in spinboxes:
@@ -6975,12 +7058,25 @@ class ParametersDialog(lib.Dialog):
         parameters = {"Fit model": self.vectorfit_model.currentText()}
         for key, spinbox in self.vectorfit_spinboxes.items():
             parameters[key] = spinbox.value()
+        nominal = self.vectorfit_nominal_immersion.value()
+        parameters["Refractive index immersion (nominal)"] = (
+            None if nominal == self.VECTORFIT_SAME_AS_IMMERSION else nominal
+        )
         parameters["Discard outliers"] = (
             self.vectorfit_outliers_checkbox.isChecked()
         )
         parameters["Estimate aberrations"] = self.vectorfit_estimating()
         parameters["Aberration estimation spots"] = (
             self.vectorfit_estimate_spots.value()
+        )
+        parameters["Aberration estimation max total iterations"] = (
+            self.vectorfit_estimate_total_iterations.value()
+        )
+        parameters["Aberration estimation total tolerance"] = (
+            self.vectorfit_estimate_total_tolerance.value()
+        )
+        parameters["Aberration estimation max global iterations"] = (
+            self.vectorfit_estimate_global_iterations.value()
         )
         return parameters
 
@@ -7000,17 +7096,36 @@ class ParametersDialog(lib.Dialog):
         # the aberrations first: they decide whether 3D can be selected
         for key, spinbox in self.vectorfit_spinboxes.items():
             spinbox.setValue(parameters[key])
+        self._set_vectorfit_nominal_immersion(
+            parameters["Refractive index immersion (nominal)"]
+        )
         self.vectorfit_aberrations.setCurrentIndex(
             int(parameters["Estimate aberrations"])
         )
         self.vectorfit_estimate_spots.setValue(
             parameters["Aberration estimation spots"]
         )
+        self.vectorfit_estimate_total_iterations.setValue(
+            parameters["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance.setValue(
+            parameters["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations.setValue(
+            parameters["Aberration estimation max global iterations"]
+        )
         self.update_vectorfit_estimate()
         self.vectorfit_model.setCurrentText(parameters["Fit model"])
         self.update_vectorfit_3d()
         self.vectorfit_outliers_checkbox.setChecked(
             parameters["Discard outliers"]
+        )
+
+    def _set_vectorfit_nominal_immersion(self, value: float | None) -> None:
+        """Show the nominal immersion index, None as "Same as
+        immersion"."""
+        self.vectorfit_nominal_immersion.setValue(
+            self.VECTORFIT_SAME_AS_IMMERSION if value is None else value
         )
 
     def vectorfit_estimating(self) -> bool:
@@ -7026,8 +7141,15 @@ class ParametersDialog(lib.Dialog):
         for key in vectorfit._PRIMARY_ABERRATIONS:
             self.vectorfit_spinboxes[key].setVisible(not estimate)
             self.vectorfit_labels[key].setVisible(not estimate)
-        self.vectorfit_estimate_spots.setVisible(estimate)
-        self.vectorfit_estimate_spots_label.setVisible(estimate)
+        for widget in (
+            self.vectorfit_estimate_spots,
+            self.vectorfit_estimate_spots_label,
+            self.vectorfit_estimate_total_iterations,
+            self.vectorfit_estimate_total_tolerance,
+            self.vectorfit_estimate_global_iterations,
+            *self.vectorfit_estimate_schedule_labels,
+        ):
+            widget.setVisible(estimate)
         self.update_vectorfit_3d()
 
     def update_vectorfit_3d(self, _value: float = 0.0) -> None:

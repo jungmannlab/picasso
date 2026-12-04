@@ -67,14 +67,16 @@ from . import lib, vectorfit
 #:
 #: - N_SPOTS: spots selected (uniformly over the field of view) for the
 #:   estimation (``params.Ncfg``);
-#: - N_SPOTS_GLOBAL: random subset of them used by each global update
-#:   (``params.Ncfg_global``);
+#: - GLOBAL_FRACTION: fraction of them, drawn at random, that each global
+#:   update uses (``params.Ncfg_global``, a fifth of ``params.Ncfg``), at
+#:   least MIN_SPOTS_GLOBAL (or all of them, if fewer);
 #: - MIN/MAX_TOTAL_ITERATIONS, TOLERANCE_TOTAL: the alternation between
 #:   local and global updates stops once the summed log-likelihood
 #:   changes by less than TOLERANCE_TOTAL (relative), after at least
 #:   MIN_TOTAL_ITERATIONS;
-#: - MIN/MAX_GLOBAL_ITERATIONS, TOLERANCE_GLOBAL: the same for the
-#:   Levenberg-Marquardt iterations of one global update;
+#: - MIN/MAX_GLOBAL_ITERATIONS: the same for the Levenberg-Marquardt
+#:   iterations of one global update, whose tolerance is that of the
+#:   fits of the spots (``params.tollim`` for both);
 #: - LAMBDA_GLOBAL, LAMBDA_FACTOR: initial Levenberg-Marquardt damping of
 #:   the global update and its factor;
 #: - INITIAL_LEVEL: RMS level of the random initial gammas (mlambda);
@@ -88,13 +90,13 @@ from . import lib, vectorfit
 #: - MAX_CANDIDATES: most spots :func:`select_spots` sorts into the grid
 #:   (``Ncfg_max`` of ``select_spots.m``).
 N_SPOTS = 1000
-N_SPOTS_GLOBAL = 200
+GLOBAL_FRACTION = 0.2
+MIN_SPOTS_GLOBAL = 50
 MIN_TOTAL_ITERATIONS = 5
 MAX_TOTAL_ITERATIONS = 20
 TOLERANCE_TOTAL = 1e-6
 MIN_GLOBAL_ITERATIONS = 1
 MAX_GLOBAL_ITERATIONS = 20
-TOLERANCE_GLOBAL = 5e-10
 LAMBDA_GLOBAL = 1e3
 LAMBDA_FACTOR = 10.0
 INITIAL_LEVEL = 1.0
@@ -470,6 +472,14 @@ def _global_update(
     return gammas, damping, flip_z, iterations
 
 
+def spots_per_global_update(n_spots: int) -> int:
+    """Spots each global update uses out of ``n_spots``: a fifth
+    (``GLOBAL_FRACTION``), at least ``MIN_SPOTS_GLOBAL``, at most all."""
+    return min(
+        n_spots, max(round(GLOBAL_FRACTION * n_spots), MIN_SPOTS_GLOBAL)
+    )
+
+
 def check_supported() -> None:
     """Raise an ImportError if VectorFit is missing or its bindings cannot
     evaluate the model at given parameters (``Fitter.evaluate``), which
@@ -494,14 +504,14 @@ def estimate_aberrations(
     pixelsize: float,
     image_shape: tuple[int, int],
     n_spots: int = N_SPOTS,
-    n_spots_global: int = N_SPOTS_GLOBAL,
+    n_spots_global: int | None = None,
     tolerance: float | None = None,
     max_iterations: int | None = None,
     min_total_iterations: int = MIN_TOTAL_ITERATIONS,
     max_total_iterations: int = MAX_TOTAL_ITERATIONS,
     tolerance_total: float = TOLERANCE_TOTAL,
     max_global_iterations: int = MAX_GLOBAL_ITERATIONS,
-    tolerance_global: float = TOLERANCE_GLOBAL,
+    tolerance_global: float | None = None,
     seed: int | None = 0,
     n_threads: int | None = None,
     use_gpu: bool = False,
@@ -532,16 +542,20 @@ def estimate_aberrations(
     n_spots : int, optional
         Spots selected for the estimation, uniformly over the field of
         view (see :func:`select_spots`). Default ``N_SPOTS``.
-    n_spots_global : int, optional
+    n_spots_global : int or None, optional
         Random subset of them that each global update fits the gammas to.
-        Default ``N_SPOTS_GLOBAL``.
+        None (default) uses ``GLOBAL_FRACTION`` of them, at least
+        ``MIN_SPOTS_GLOBAL`` (see :func:`spots_per_global_update`).
     tolerance, max_iterations : float, int or None, optional
         Convergence schedule of the local fits; None picks VectorFit's
         (``vectorfit.TOLERANCE``, ``vectorfit.MAX_ITERATIONS``).
     min_total_iterations, max_total_iterations, tolerance_total, \
-            max_global_iterations, tolerance_global : optional
+            max_global_iterations : optional
         Convergence schedule of the alternation and of the global updates,
         see ``N_SPOTS``.
+    tolerance_global : float or None, optional
+        Tolerance of the global updates; None (default) uses that of the
+        local fits, ``tolerance``.
     seed : int or None, optional
         Seed of the random spot selection and initial values; None for a
         different estimate on each call. Default 0.
@@ -635,7 +649,13 @@ def estimate_aberrations(
     selected = np.maximum(np.asarray(spots[indices], np.float64), 1e-3)
     roi_selected = np.ascontiguousarray(roi[:, indices], dtype=np.float64)
     n_selected = len(indices)
+    if n_spots_global is None:
+        n_spots_global = spots_per_global_update(n_selected)
     n_global = min(n_spots_global, n_selected)
+    if tolerance_global is None:
+        tolerance_global = (
+            vectorfit.TOLERANCE if tolerance is None else tolerance
+        )
     aberrations = vectorfit._aberrations(vectorfit_py, orders)
     device = vectorfit.GPU_DEVICE if use_gpu else "cpu"
 

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import numbers
 import importlib.machinery
 import importlib.util
 import re
@@ -98,6 +99,9 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #: - "Refractive index medium", "Refractive index cover slip",
 #:   "Refractive index immersion": of the sample medium, the cover slip
 #:   and the immersion fluid.
+#: - "Refractive index immersion (nominal)": of the immersion fluid the
+#:   objective is designed for (e.g. 1.52 for an oil objective used with
+#:   water); None, the default, takes "Refractive index immersion".
 #: - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
 #:   "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1), "Spherical
 #:   aberration" (Z_4^0): fixed primary aberrations (nm).
@@ -112,7 +116,17 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #:   ignored (the 3D model needs none of them). ``localize.fit`` records
 #:   the estimate in the metadata, as "VectorFit estimated aberrations".
 #: - "Aberration estimation spots": number of spots, selected uniformly
-#:   over the field of view, the estimation uses.
+#:   over the field of view, the estimation uses; each global update (the
+#:   fit of the aberrations) uses a random fifth of them.
+#: - "Aberration estimation max total iterations": most alternations
+#:   between fitting the spots and fitting the aberrations.
+#: - "Aberration estimation total tolerance": the alternation stops once
+#:   the summed log-likelihood of the spots changes by less than this,
+#:   relative to its magnitude.
+#: - "Aberration estimation max global iterations": most iterations of
+#:   one global update. Its tolerance, and the tolerance and most
+#:   iterations of the fits of the spots, are the fit's own convergence
+#:   criterion and maximum number of iterations.
 DEFAULT_PARAMETERS = {
     "Fit model": "2D",
     "Wavelength": 680.0,
@@ -120,6 +134,7 @@ DEFAULT_PARAMETERS = {
     "Refractive index medium": 1.406,
     "Refractive index cover slip": 1.525,
     "Refractive index immersion": 1.515,
+    "Refractive index immersion (nominal)": None,
     "Vertical astigmatism": 0.0,
     "Oblique astigmatism": 0.0,
     "Horizontal coma": 0.0,
@@ -128,6 +143,16 @@ DEFAULT_PARAMETERS = {
     "Discard outliers": True,
     "Estimate aberrations": False,
     "Aberration estimation spots": 1000,
+    "Aberration estimation max total iterations": 20,
+    "Aberration estimation total tolerance": 1e-6,
+    "Aberration estimation max global iterations": 20,
+}
+
+#: The integer settings of the aberration estimation and their minimum.
+_ESTIMATION_INTEGERS = {
+    "Aberration estimation spots": 50,
+    "Aberration estimation max total iterations": 1,
+    "Aberration estimation max global iterations": 1,
 }
 
 #: Number of VectorFit's Legendre (nodal aberration theory) coefficients
@@ -405,17 +430,45 @@ def parameters_with_defaults(parameters: dict | None = None) -> dict:
     ):
         if not parameters[key] > 0:
             raise ValueError(f"VectorFit '{key}' must be positive.")
+    nominal = parameters["Refractive index immersion (nominal)"]
+    if nominal is not None:
+        if (
+            isinstance(nominal, bool)
+            or not isinstance(nominal, numbers.Real)
+            or not nominal > 0
+        ):
+            raise ValueError(
+                "VectorFit 'Refractive index immersion (nominal)' must be "
+                "positive, or None for the immersion index."
+            )
+        parameters["Refractive index immersion (nominal)"] = float(nominal)
     if not isinstance(parameters["Estimate aberrations"], (bool, np.bool_)):
         raise ValueError(
             "VectorFit 'Estimate aberrations' must be True or False."
         )
-    spots = parameters["Aberration estimation spots"]
-    if isinstance(spots, bool) or not float(spots).is_integer() or spots < 50:
+    for key, minimum in _ESTIMATION_INTEGERS.items():
+        value = parameters[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not float(value).is_integer()
+            or value < minimum
+        ):
+            raise ValueError(
+                f"VectorFit '{key}' must be an integer of at least {minimum}."
+            )
+        parameters[key] = int(value)
+    tolerance = parameters["Aberration estimation total tolerance"]
+    if (
+        isinstance(tolerance, bool)
+        or not isinstance(tolerance, numbers.Real)
+        or not 0 < tolerance < 1
+    ):
         raise ValueError(
-            "VectorFit 'Aberration estimation spots' must be an integer of "
-            "at least 50."
+            "VectorFit 'Aberration estimation total tolerance' must be "
+            "between 0 and 1."
         )
-    parameters["Aberration estimation spots"] = int(spots)
+    parameters["Aberration estimation total tolerance"] = float(tolerance)
     if (
         parameters["Fit model"] == "3D"
         and not parameters["Estimate aberrations"]
@@ -512,7 +565,8 @@ def fit_params(
     params.RefMed = parameters["Refractive index medium"]
     params.RefCov = parameters["Refractive index cover slip"]
     params.RefImm = parameters["Refractive index immersion"]
-    params.RefImmNom = params.RefImm
+    nominal = parameters["Refractive index immersion (nominal)"]
+    params.RefImmNom = params.RefImm if nominal is None else nominal
     params.Depth = 0
     params.Lambda = parameters["Wavelength"]
     params.PupilSize = params.NA / params.Lambda
