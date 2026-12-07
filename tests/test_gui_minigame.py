@@ -171,18 +171,36 @@ def test_serpentine_is_played_with_w_a_s_d(qt_offscreen):
     window.close()
 
 
-def test_the_arrow_keys_are_not_the_games(qt_offscreen):
-    """Localize steps through frames and channels with them."""
-    from PyQt6 import QtCore
+def test_the_arrow_keys_steer(qt_offscreen):
+    """The arrow keys steer like W, A, S and D, also against a shortcut
+    on them (Localize steps through frames and channels with them), and
+    with the keypad modifier macOS sends them with."""
+    from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
+    Key = QtCore.Qt.Key
+    other = QtWidgets.QWidget()
+    fired = []
+    action = QtGui.QAction(other)
+    action.setShortcut(QtGui.QKeySequence(Key.Key_Right))
+    action.setShortcutContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
+    action.triggered.connect(lambda: fired.append("Right"))
+    other.addAction(action)
+    other.show()  # shortcuts of hidden widgets never fire
     window = minigame.play()
-    for key in ("Up", "Down", "Left", "Right"):
-        _press(qt_offscreen, window, getattr(QtCore.Qt.Key, f"Key_{key}"))
-    assert window.game.state == "intro"
-    window.go_on()
-    _press(qt_offscreen, window, QtCore.Qt.Key.Key_Up)
-    assert window.game._turns == []
+    _activate(qt_offscreen, window)
+    game = window.game
+    _press(qt_offscreen, window, Key.Key_Up)  # a steering key starts
+    assert game.state == "playing"
+    assert game._turns == [minigame.UP]
+    QtTest.QTest.keyClick(
+        qt_offscreen.focusWidget() or window.board,
+        Key.Key_Right,
+        QtCore.Qt.KeyboardModifier.KeypadModifier,
+    )
+    assert game._turns == [minigame.UP, minigame.RIGHT]
+    assert fired == []
     window.close()
+    other.close()
 
 
 def test_the_game_keys_win_over_shortcuts(qt_offscreen):
@@ -219,6 +237,28 @@ def test_a_click_starts_and_resumes(qt_offscreen):
     window.pause()
     window.board.clicked.emit()
     assert window.game.state == "playing"
+    window.close()
+
+
+def test_only_space_starts_the_next_game(qt_offscreen):
+    """After a game over, steering keys and clicks (the player may still
+    be steering) leave the score on screen; only Space plays again."""
+    from PyQt6 import QtCore
+
+    Key = QtCore.Qt.Key
+    window = minigame.play()
+    _activate(qt_offscreen, window)
+    game = window.game
+    window.go_on()
+    game._end()
+    window.refresh()
+    for key in (Key.Key_W, Key.Key_A, Key.Key_S, Key.Key_D, Key.Key_Escape):
+        _press(qt_offscreen, window, key)
+    window.board.clicked.emit()
+    assert game.state == "game_over"
+    assert any("Game over" in line for line in window.board.message)
+    _press(qt_offscreen, window, Key.Key_Space)
+    assert game.state == "playing"
     window.close()
 
 

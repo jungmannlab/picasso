@@ -11,13 +11,15 @@ section of the user settings (it is False by default) are offered
 every task run with ``picasso.lib_qt.run_task`` and in the task bar
 of Localize's status bar.
 
-How to play: steer a line with W, A, S and D to the dots; each dot
-makes it longer and faster. The game ends when the line runs into a
-wall or into itself; Space starts the next one. Space also pauses (as
-does switching to another window); the best score is kept in the user
-settings. The arrow keys are left alone, as Localize steps through
-frames and channels with them. When Picasso is busy, the line slows
-down rather than jumping ahead.
+How to play: steer a line with W, A, S and D or the arrow keys to the
+dots; each dot makes it longer and faster. The game ends when the line
+runs into a wall or into itself; Space (and only Space, so that the
+score stays on screen) starts the next one. Space also pauses (as does
+switching to another window); the best score is kept in the user
+settings. While the game window has the keyboard, its keys go to the
+game, not to Picasso's shortcuts (e.g., Localize's frame and channel
+steps on the arrow keys). When Picasso is busy, the line slows down
+rather than jumping ahead.
 
 The task the player waits for is shown above the game, with its
 progress and a Cancel button. The game never closes itself: when the
@@ -594,7 +596,10 @@ class SerpentineBoard(QtWidgets.QWidget):
         if (
             event.type() == QtCore.QEvent.Type.ShortcutOverride
             and event.key() in GameWindow.KEYS
-            and not event.modifiers()
+            # macOS sends the arrow keys with the keypad modifier
+            and not (
+                event.modifiers() & ~QtCore.Qt.KeyboardModifier.KeypadModifier
+            )
         ):
             event.accept()
             return True
@@ -700,13 +705,16 @@ class GameWindow(QtWidgets.QWidget):
 
     #: Interval of the game's timer in ms.
     TICK = 30
-    #: The keys that steer the line; not the arrow keys, with which
-    #: Localize steps through frames and channels.
+    #: The keys that steer the line.
     STEER = {
         QtCore.Qt.Key.Key_W: UP,
         QtCore.Qt.Key.Key_A: LEFT,
         QtCore.Qt.Key.Key_S: DOWN,
         QtCore.Qt.Key.Key_D: RIGHT,
+        QtCore.Qt.Key.Key_Up: UP,
+        QtCore.Qt.Key.Key_Left: LEFT,
+        QtCore.Qt.Key.Key_Down: DOWN,
+        QtCore.Qt.Key.Key_Right: RIGHT,
     }
     #: All keys of the game.
     KEYS = frozenset(
@@ -737,7 +745,9 @@ class GameWindow(QtWidgets.QWidget):
         self.board = SerpentineBoard(self.game, self)
         self.board.clicked.connect(self._on_click)
         self.hud = QtWidgets.QLabel()
-        hint = QtWidgets.QLabel("W, A, S, D: steer. Space: pause.")
+        hint = QtWidgets.QLabel(
+            "W, A, S, D or arrow keys: steer. Space: pause."
+        )
         hint.setEnabled(False)  # dimmed
         bottom = QtWidgets.QHBoxLayout()
         bottom.addWidget(self.hud, 1)
@@ -772,11 +782,15 @@ class GameWindow(QtWidgets.QWidget):
             self._update_hud()
 
     def handle_key(self, event: QtGui.QKeyEvent) -> bool:
-        """W, A, S, D: steer (and start); Space: start, pause or go on;
-        Escape: pause. Returns whether the key was used."""
+        """W, A, S, D or the arrow keys: steer (and start or go on); Space: start, pause or
+        go on; Escape: pause. After a game over, only Space starts the
+        next game, so that the player sees the score when still steering.
+        Returns whether the key was used."""
         key = event.key()
         game = self.game
         if key in self.STEER:
+            if game.state == "game_over":
+                return True
             if game.state != "playing":
                 self.go_on()
             game.turn(self.STEER[key])
@@ -792,7 +806,8 @@ class GameWindow(QtWidgets.QWidget):
         return True
 
     def _on_click(self) -> None:
-        if self.game.state != "playing":
+        # after a game over, only Space starts the next game
+        if self.game.state not in ("playing", "game_over"):
             self.go_on()
 
     def go_on(self) -> None:
@@ -817,7 +832,7 @@ class GameWindow(QtWidgets.QWidget):
         if state == "intro":
             message = [
                 "Serpentine",
-                "Steer the line with W, A, S and D.",
+                "Steer the line with W, A, S and D or the arrow keys.",
                 "Each dot makes it longer and faster.",
                 "Don't run into the walls or into yourself.",
                 "Press Space or a steering key to start.",

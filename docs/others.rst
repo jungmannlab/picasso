@@ -39,12 +39,12 @@ applies from the next task on.
 
 The progress display then offers *Play a minigame*: a button in the progress
 dialog and, in Localize, in the status bar next to the progress bar. It opens
-Serpentine: steer a line with :kbd:`W`, :kbd:`A`, :kbd:`S` and :kbd:`D` to
-the dots; each dot makes it longer and faster, and the game ends when it runs
-into a wall or into itself. :kbd:`Space` starts a game and pauses it, as does
-switching to another window. The progress of the task and its Cancel button
-move above the game, and the game stays open when the task is done, until you
-close it.
+Serpentine: steer a line with :kbd:`W`, :kbd:`A`, :kbd:`S` and :kbd:`D` or
+the arrow keys to the dots; each dot makes it longer and faster, and the game
+ends when it runs into a wall or into itself. :kbd:`Space` starts a game and
+pauses it, as does switching to another window. The progress of the task and
+its Cancel button move above the game, and the game stays open when the task
+is done, until you close it.
 
 .. _progress-turtle:
 
