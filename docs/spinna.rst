@@ -30,7 +30,14 @@ Structures tab
 
 .. figure:: /images/spinna_structures_tab.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Structures tab of Picasso SPINNA with the preview of a tetramer structure, the structures summary and the table of molecular targets with their coordinates
+
+   The *Structures* tab with the example EGFR structures.
+
+.. figure:: /images/spinna_structures_tab-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Structures tab of Picasso SPINNA with the preview of a tetramer structure, the structures summary and the table of molecular targets with their coordinates
 
    The *Structures* tab with the example EGFR structures.
@@ -106,7 +113,14 @@ Simulate tab
 
 .. figure:: /images/spinna_simulate_tab_before_load.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Simulate tab of Picasso SPINNA before loading data, with only the Load structures button active
+
+   The *Simulate* tab before loading data.
+
+.. figure:: /images/spinna_simulate_tab_before_load-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Simulate tab of Picasso SPINNA before loading data, with only the Load structures button active
 
    The *Simulate* tab before loading data.
@@ -391,7 +405,14 @@ brute force
 
 .. figure:: /images/spinna_simulate_tab_after_fit.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Simulate tab of Picasso SPINNA after fitting, with the fitted proportions of monomers, dimers and tetramers and the simulated and experimental nearest neighbor distance histograms
+
+   The *Simulate* tab after fitting.
+
+.. figure:: /images/spinna_simulate_tab_after_fit-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Simulate tab of Picasso SPINNA after fitting, with the fitted proportions of monomers, dimers and tetramers and the simulated and experimental nearest neighbor distance histograms
 
    The *Simulate* tab after fitting.
@@ -441,7 +462,15 @@ Plotting
 
 .. figure:: /images/spinna_nnd_plot_settings.png
    :width: 260px
-   :class: screenshot
+   :class: screenshot only-light
+   :align: right
+   :alt: Nearest neighbors plots dialog of Picasso SPINNA with the legend, bin size, distance range, labels and colors of the nearest neighbor histograms
+
+   The *Nearest neighbors plots* dialog.
+
+.. figure:: /images/spinna_nnd_plot_settings-dark.png
+   :width: 260px
+   :class: screenshot only-dark
    :align: right
    :alt: Nearest neighbors plots dialog of Picasso SPINNA with the legend, bin size, distance range, labels and colors of the nearest neighbor histograms
 
@@ -501,7 +530,14 @@ Mask generation tab
 
 .. figure:: /images/spinna_mask_generation_tab.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Mask generation tab of Picasso SPINNA with the preview of a 2D density mask, the mask parameters, navigation buttons and mask information
+
+   The *Mask generation* tab with a 2D density mask.
+
+.. figure:: /images/spinna_mask_generation_tab-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Mask generation tab of Picasso SPINNA with the preview of a 2D density mask, the mask parameters, navigation buttons and mask information
 
    The *Mask generation* tab with a 2D density mask.

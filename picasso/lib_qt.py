@@ -2229,16 +2229,25 @@ def gui_busy() -> bool:
     return _input_blocker is not None and _input_blocker._count > 0
 
 
+def image_cursors_crash() -> bool:
+    """Whether the running Qt crashes when it shows a cursor drawn from
+    an image: Qt 6.11.0 and 6.11.1 on macOS (QTBUG-147602)."""
+    return sys.platform == "darwin" and QtCore.qVersion() in (
+        "6.11.0",
+        "6.11.1",
+    )
+
+
 @contextlib.contextmanager
 def wait_cursor():
     """Show the busy cursor while the ``with`` block runs.
 
-    On macOS the cursor is left as it is: Qt draws the busy cursor from
-    an image there, which crashed the application on macOS 27 after the
-    display woke from sleep. macOS shows its own busy cursor when the
-    application does not respond.
+    With Qt 6.11.0 and 6.11.1 on macOS the cursor is left as it is: Qt
+    draws the busy cursor from an image there, which crashes on recent
+    macOS versions (QTBUG-147602, fixed in Qt 6.11.2). macOS shows its
+    own busy cursor when the application does not respond.
     """
-    if sys.platform == "darwin":
+    if image_cursors_crash():
         yield
         return
     QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
@@ -2246,6 +2255,35 @@ def wait_cursor():
         yield
     finally:
         QtWidgets.QApplication.restoreOverrideCursor()
+
+
+def _skip_matplotlib_wait_cursor() -> None:
+    """Keep matplotlib's Qt canvases from showing the busy cursor where
+    it crashes (:func:`image_cursors_crash`).
+
+    matplotlib sets it on the first draw of a plot (and on draws more
+    than a second apart), which crashed the plot windows of Filter,
+    Render and the other modules. Other cursors are left as they are.
+    """
+    if not image_cursors_crash():
+        return
+    from matplotlib.backend_tools import Cursors
+    from matplotlib.backends import backend_qt
+
+    canvas = backend_qt.FigureCanvasQT
+    if getattr(canvas.set_cursor, "_picasso_skips_wait", False):
+        return
+    set_cursor = canvas.set_cursor
+
+    def set_cursor_without_wait(self, cursor):
+        if cursor != Cursors.WAIT:
+            set_cursor(self, cursor)
+
+    set_cursor_without_wait._picasso_skips_wait = True
+    canvas.set_cursor = set_cursor_without_wait
+
+
+_skip_matplotlib_wait_cursor()
 
 
 class Task(QtCore.QObject):

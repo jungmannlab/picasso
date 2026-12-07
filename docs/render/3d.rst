@@ -6,6 +6,22 @@
 The 3D view allows the user to render 3D localization data. Open it
 with ``View > 3D view`` (:kbd:`Ctrl+Shift+R`):
 
+.. figure:: /images/render-3d.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Two Render 3D windows showing the same nuclear pore complex; left, seen from the top, a ring of eight clusters; right, rotated to be seen from the side, two rows of clusters, one above the other
+
+   The same nuclear pore complex in the 3D view, seen from the top (left)
+   and rotated to be seen from the side (right).
+
+.. figure:: /images/render-3d-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Two Render 3D windows showing the same nuclear pore complex; left, seen from the top, a ring of eight clusters; right, rotated to be seen from the side, two rows of clusters, one above the other
+
+   The same nuclear pore complex in the 3D view, seen from the top (left)
+   and rotated to be seen from the side (right).
+
 - With a single pick region selected (``Tools > Pick``) it shows that pick.
 - Without a pick (or with several) it shows the current field of view of the
   main window, rotated about its center - so any region can be looked at in 3D

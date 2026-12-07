@@ -140,6 +140,20 @@ Tools settings
 
 Shortcut: :kbd:`Ctrl+T`
 
+.. figure:: /images/render-tools-settings.png
+   :width: 400px
+   :class: screenshot only-light
+   :alt: The Tools Settings dialog of Picasso Render: the Pick section with shape Circle, diameter 100 nm, Same size for all picks ticked and Pick similar range 2; the Move section listing the channels; the collapsed Appearance section
+
+   The ``Tools Settings`` dialog with its default values.
+
+.. figure:: /images/render-tools-settings-dark.png
+   :width: 400px
+   :class: screenshot only-dark
+   :alt: The Tools Settings dialog of Picasso Render: the Pick section with shape Circle, diameter 100 nm, Same size for all picks ticked and Pick similar range 2; the Move section listing the channels; the collapsed Appearance section
+
+   The ``Tools Settings`` dialog with its default values.
+
 Define the settings of the tools:
 
 - The **Pick** section sets:

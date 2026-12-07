@@ -13,6 +13,14 @@ RESI
 .. figure:: /images/render_resi.png
    :width: 374px
    :alt: Picasso Render RESI dialog with per-channel clustering parameters
+   :class: screenshot only-light
+
+   The RESI dialog.
+
+.. figure:: /images/render_resi-dark.png
+   :width: 374px
+   :alt: Picasso Render RESI dialog with per-channel clustering parameters
+   :class: screenshot only-dark
 
    The RESI dialog.
 

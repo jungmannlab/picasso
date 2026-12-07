@@ -16,7 +16,14 @@ for the whole movie.
 
 .. figure:: /images/simulate.png
    :width: 360px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Picasso Simulate window with the Structure, PAINT, Imager and Camera parameter groups and the structure and positions previews
+
+   The ``Picasso: Simulate`` window.
+
+.. figure:: /images/simulate-dark.png
+   :width: 360px
+   :class: screenshot only-dark
    :alt: Picasso Simulate window with the Structure, PAINT, Imager and Camera parameter groups and the structure and positions previews
 
    The ``Picasso: Simulate`` window.

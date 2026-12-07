@@ -8,7 +8,14 @@ molecular maps.
 
 .. figure:: /images/filter.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Picasso Filter window with the localization table, one row per localization and one column per property
+
+   The localization table in ``Picasso: Filter``.
+
+.. figure:: /images/filter-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Picasso Filter window with the localization table, one row per localization and one column per property
 
    The localization table in ``Picasso: Filter``.
@@ -33,6 +40,26 @@ Filtering of localizations
    Press :kbd:`Esc` before releasing the mouse button to stop drawing the
    selection without filtering.
 4. Save the filtered localization table by selecting ``File > Save``.
+
+.. figure:: /images/filter-hist2d.png
+   :width: 540px
+   :class: screenshot only-light
+   :alt: Filter 2D histogram window of sx against sy
+
+   A 2D histogram of ``sx`` against ``sy``, with the 1D histogram of each
+   column on the top and on the right. A rectangle drawn on the 2D histogram
+   filters both columns; a range selected on one of the 1D histograms filters
+   only that column.
+
+.. figure:: /images/filter-hist2d-dark.png
+   :width: 540px
+   :class: screenshot only-dark
+   :alt: Filter 2D histogram window of sx against sy
+
+   A 2D histogram of ``sx`` against ``sy``, with the 1D histogram of each
+   column on the top and on the right. A rectangle drawn on the 2D histogram
+   filters both columns; a range selected on one of the 1D histograms filters
+   only that column.
 
 The look of the histograms is set in ``Plot > Plot settings...``, or with the
 *Plot settings* button in the toolbar of each histogram window: for example
