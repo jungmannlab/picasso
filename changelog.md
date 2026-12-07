@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 01-DEC-2026 CET
+Last change: 07-DEC-2026 CET
 
 ## 1.0.0
 

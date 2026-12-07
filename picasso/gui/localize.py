@@ -12641,10 +12641,7 @@ class Window(QtWidgets.QMainWindow):
             # scrubbing into a new temporal window costs one median
             # (~0.1 s at 512x512, more for larger frames), and the
             # link colors identify the other channels' frames on top
-            QtWidgets.QApplication.setOverrideCursor(
-                QtCore.Qt.CursorShape.WaitCursor
-            )
-            try:
+            with lib_qt.wait_cursor():
                 parameters = localize.IdentificationParameters.from_info(
                     self.parameters
                 )
@@ -12665,8 +12662,6 @@ class Window(QtWidgets.QMainWindow):
                     identifications_frame,
                     parameters.box,
                 )
-            finally:
-                QtWidgets.QApplication.restoreOverrideCursor()
         else:
             self.status_bar.showMessage("")
 
@@ -12911,10 +12906,7 @@ class Window(QtWidgets.QMainWindow):
                 ),
                 dtype=np.float64,
             )
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
-        try:
+        with lib_qt.wait_cursor():
             result = localize._multi_emitter_frame(
                 frame,
                 None,
@@ -12927,8 +12919,6 @@ class Window(QtWidgets.QMainWindow):
                 parameters,
                 spline,
             )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
         for x, y, n in zip(result.x - pad, result.y - pad, result.n_emitters):
             marker = FitMarker(x + 0.5, y + 0.5, 1, overlapping=n > 1)
             self.scene.addItem(marker)
@@ -16887,19 +16877,15 @@ class Window(QtWidgets.QMainWindow):
             The refiner's ``reg_info``, or None if it raised.
         """
         self.status_bar.showMessage("Re-aligning channels from signal ...")
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
         try:
-            _, reg_info = refine(frame_bounds, max_frames, model)
+            with lib_qt.wait_cursor():
+                _, reg_info = refine(frame_bounds, max_frames, model)
         except Exception as e:
-            QtWidgets.QApplication.restoreOverrideCursor()
             self.status_bar.showMessage("")
             QtWidgets.QMessageBox.critical(
                 self, title, f"Re-alignment failed: {e}"
             )
             return None
-        QtWidgets.QApplication.restoreOverrideCursor()
         self.status_bar.showMessage("")
         return reg_info
 

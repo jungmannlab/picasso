@@ -2229,6 +2229,25 @@ def gui_busy() -> bool:
     return _input_blocker is not None and _input_blocker._count > 0
 
 
+@contextlib.contextmanager
+def wait_cursor():
+    """Show the busy cursor while the ``with`` block runs.
+
+    On macOS the cursor is left as it is: Qt draws the busy cursor from
+    an image there, which crashed the application on macOS 27 after the
+    display woke from sleep. macOS shows its own busy cursor when the
+    application does not respond.
+    """
+    if sys.platform == "darwin":
+        yield
+        return
+    QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QtWidgets.QApplication.restoreOverrideCursor()
+
+
 class Task(QtCore.QObject):
     """A function running on a worker thread behind a cancelable progress
     dialog. Created and started by :func:`run_task`, which describes the
