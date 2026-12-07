@@ -307,6 +307,141 @@ def test_a_broken_best_score_setting_reads_as_none(qt_offscreen):
     assert minigame._load_best() == 10
 
 
+def test_moves_pin_patterns_to_the_body():
+    """``moves - i`` of a cell of the line stays the same as it moves
+    and as it grows, so that a pattern drawn by it moves along."""
+    game = _snake()
+    before = {xy: game.moves - i for i, xy in enumerate(game.body)}
+    game.food = (game.body[0][0] + 1, game.body[0][1])
+    game.step()  # eats, grows
+    game.step()
+    after = {xy: game.moves - i for i, xy in enumerate(game.body)}
+    assert game.moves == 2
+    assert all(after[xy] == u for xy, u in before.items() if xy in after)
+    game.start()
+    assert game.moves == 0
+
+
+# ---------------------------------------------------------------------------
+# The look of the game
+# ---------------------------------------------------------------------------
+
+
+def test_the_look_is_saved_and_invalid_values_fall_back(qapp):
+    assert minigame.load_look() == minigame.Look()
+    look = minigame.Look(
+        shape="Double helix",
+        color="#FF0000",
+        dot_color="#00FF00",
+        base_pairs=False,
+        eyes=False,
+    )
+    minigame.save_look(look)
+    assert minigame.load_look() == look
+    keys = minigame.LOOK_KEYS
+    minigame._save_setting(keys["shape"], "Triple helix")
+    minigame._save_setting(keys["dot_color"], "Auto")  # dots have no Auto
+    minigame._save_setting(keys["field_color"], "not a color")
+    minigame._save_setting(keys["eyes"], "yes")
+    loaded = minigame.load_look()
+    default = minigame.Look()
+    assert loaded.shape == default.shape
+    assert loaded.dot_color == default.dot_color
+    assert loaded.field_color == default.field_color
+    assert loaded.eyes is True
+    assert loaded.color == "#FF0000"
+
+
+def _long_line(game):
+    """Steer ``game`` into a winding line of 15 cells, eating on the way."""
+    for direction, steps in [
+        (minigame.RIGHT, 4),
+        (minigame.DOWN, 3),
+        (minigame.LEFT, 4),
+        (minigame.DOWN, 2),
+    ]:
+        game.turn(direction)
+        for _ in range(steps):
+            heading = game._turns[0] if game._turns else game.direction
+            x, y = game.body[0]
+            game.food = (x + heading[0], y + heading[1])
+            game.step()
+    assert game.state == "playing"
+
+
+def test_every_shape_is_drawn(qt_offscreen):
+    window = minigame.GameWindow(best=0, rng=np.random.default_rng(3))
+    window.resize(600, 420)
+    window.show()
+    game = window.game
+    game.start()
+    _long_line(game)
+    board = window.board
+    images = {}
+    for shape in minigame.SHAPES:
+        for base_pairs in (True, False):
+            board.look = minigame.Look(
+                shape=shape, base_pairs=base_pairs, field_color="#FFFFFF"
+            )
+            image = board.grab().toImage()
+            images[shape, base_pairs] = image
+            # the line is on the field
+            head = board._center(
+                board.field_rect(),
+                board.field_rect().width() / game.shape[1],
+                game.body[0],
+            )
+            assert image.pixelColor(head.toPoint()).name() != "#ffffff"
+    assert images["Line", True] != images["Double helix", True]
+    assert images["Line", True] != images["Beads", True]
+    assert images["Double helix", True] != images["Double helix", False]
+    window.close()
+
+
+def test_the_customize_dialog_previews_saves_and_cancels(qt_offscreen):
+    window = minigame.GameWindow(best=0)
+    window.show()
+    window.go_on()
+    assert window.game.state == "playing"
+    window.customize_button.click()
+    dialog = window._customize_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert window.game.state == "paused"
+    assert window.board.message == []  # the field shows the look
+    assert not dialog.base_pairs.isEnabled()  # a line has none
+    dialog.shape.setCurrentText("Double helix")
+    assert window.board.look.shape == "Double helix"  # at once
+    assert dialog.base_pairs.isEnabled()
+    dialog.field_color.set_value("Paper")
+    assert window.board.look.field_color == "#F2EFE6"
+    dialog.reject()
+    qt_offscreen.processEvents()
+    assert window.board.look == minigame.Look()
+    assert window._customize_dialog is None
+    assert "Paused" in window.board.message
+
+    window.customize()
+    dialog = window._customize_dialog
+    dialog.shape.setCurrentText("Beads")
+    dialog.color.set_value("Red")
+    dialog.eyes.setChecked(False)
+    dialog.accept()
+    expected = minigame.Look(shape="Beads", color="#FF0000", eyes=False)
+    assert window.board.look == expected
+    assert minigame.load_look() == expected
+    window.close()
+    window = minigame.GameWindow(best=0)
+    assert window.board.look == expected
+    window.customize()
+    dialog = window._customize_dialog
+    assert dialog.color.value() == "Red"  # a preset by its name
+    assert dialog.second_color.value() == minigame.AUTO_COLOR
+    dialog.set_look(minigame.Look())  # Restore Defaults
+    assert window.board.look == minigame.Look()
+    dialog.reject()
+    window.close()
+
+
 # ---------------------------------------------------------------------------
 # The task the player waits for
 # ---------------------------------------------------------------------------

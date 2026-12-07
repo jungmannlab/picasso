@@ -46,6 +46,13 @@ pauses it, as does switching to another window. The progress of the task and
 its Cancel button move above the game, and the game stays open when the task
 is done, until you close it.
 
+*Customize...* below the field changes how the game looks: the line can be a
+plain line, a DNA double helix (with base pairs colored by their bases, if you
+like) or a string of beads, and you choose its colors, the color of the dots
+and of the field, and whether the head has eyes. The field shows your choice
+at once; *OK* keeps it (in the ``Minigame`` section of the user settings),
+*Cancel* goes back to the previous look.
+
 .. _progress-turtle:
 
 Turtle on progress bars
@@ -283,6 +290,27 @@ Top level
    * - ``Best score``
      - *(unset)*
      - The best score of the minigame so far.
+   * - ``Shape``
+     - ``Line``
+     - How the line looks: ``Line``, ``Double helix`` or ``Beads``. Set with *Customize...* in the game, as are the keys below.
+   * - ``Line color``
+     - ``Auto``
+     - Color of the line, e.g., ``#FF0000``; ``Auto`` is the accent color of the :ref:`theme <appearance>`.
+   * - ``Second color``
+     - ``Auto``
+     - Color of the second strand of the double helix and of every other bead; ``Auto`` is a lighter line color.
+   * - ``Dot color``
+     - ``#FFC460``
+     - Color of the dots.
+   * - ``Field color``
+     - ``#1A1F28``
+     - Color of the field.
+   * - ``Colored base pairs``
+     - ``True``
+     - Whether the base pairs of the double helix are colored by their bases (A, T, G, C).
+   * - ``Eyes``
+     - ``True``
+     - Whether the head of the line has eyes.
 
 ``Appearance``
 ^^^^^^^^^^^^^^
