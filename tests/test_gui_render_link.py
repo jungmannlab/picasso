@@ -157,6 +157,7 @@ def test_pick_shapes_and_sizes_are_mirrored(linked):
     group.set_enabled("picks", True)
     tools = primary.tools_settings_dialog
     tools.pick_shape.setCurrentText("Circle")
+    tools.pick_circle_settings.same_size.setChecked(False)
     tools.pick_diameter.setValue(100.0)
     primary.view.add_pick((1300.0, 1560.0))
     primary.view.add_pick(((2000.0, 2000.0), (2600.0, 2400.0)), shape="Box")
@@ -169,6 +170,11 @@ def test_pick_shapes_and_sizes_are_mirrored(linked):
     tools.pick_circle_settings.apply_to_all.click()
     assert primary.view._pick_sizes == [250.0, None]
     assert secondary.view._pick_sizes == [250.0, None]
+    # with the same size for all, scrolling resizes both live
+    tools.pick_circle_settings.same_size.setChecked(True)
+    tools.pick_diameter.stepBy(1)
+    assert primary.view._pick_sizes == [255.0, None]
+    assert secondary.view._pick_sizes == [255.0, None]
 
 
 def test_polygons_extended_in_place_are_mirrored_as_copies(linked):
@@ -252,7 +258,7 @@ def test_crosshair_follows_the_cursor(linked):
     assert secondary.view._link_crosshair is None
 
 
-def test_slice_position_is_matched_in_nm(qt_offscreen, tmp_path):
+def test_slice_range_is_shared(qt_offscreen, tmp_path):
     primary = gui_render.Window(plugins_loaded=True)
     _load(primary, tmp_path, "a", (128, 128), seed=0, z=True)
     group = render_link.LinkGroup(primary)
@@ -262,14 +268,20 @@ def test_slice_position_is_matched_in_nm(qt_offscreen, tmp_path):
         group.set_enabled("slicer", True)
         slicer = primary.slicer_dialog
         slicer.initialize()
-        slicer.sl.setValue(2)
+        low = slicer.value_min + 0.25 * (slicer.value_max - slicer.value_min)
+        high = slicer.value_min + 0.5 * (slicer.value_max - slicer.value_min)
+        slicer.range_slider.setValues(low, high)
         s_slicer = secondary.slicer_dialog
-        assert s_slicer.slicer_radio_button.isChecked()
-        assert s_slicer.pick_slice.value() == slicer.pick_slice.value()
-        z_min = slicer.slicermin
-        nearest = np.min(np.abs(s_slicer.bins[:-1] - z_min))
-        assert abs(s_slicer.slicermin - z_min) == pytest.approx(nearest)
+        assert s_slicer.slice_check.isChecked()
+        assert s_slicer.column == "z"
+        # the range is matched in nm, clipped to the other data's z
+        expected = min(max(low, s_slicer.value_min), s_slicer.value_max)
+        assert s_slicer.range_min == pytest.approx(expected)
+        assert s_slicer.range_max == pytest.approx(
+            min(max(high, expected), s_slicer.value_max)
+        )
         slicer.close()
+        assert not s_slicer.slice_check.isChecked()
     finally:
         for window in (primary, secondary):
             _close(window)
@@ -302,8 +314,12 @@ def test_first_load_adopts_the_group(linked, tmp_path):
 
 def test_remove_locs_reattaches_the_rebuilt_view(linked, tmp_path):
     group, primary, secondary = linked
+    removed = list(secondary.view.locs)
     secondary.remove_locs()
     assert secondary.link_group is group
+    # the group no longer holds the removed channels
+    seen = group._seen_locs.get(secondary) or []
+    assert not any(locs is old for locs in seen for old in removed)
     _load(secondary, tmp_path, "b2", (128, 128), seed=3)
     primary.view.pan_relative(0.25, 0.0)
     assert _center_scale(secondary.view)[0] == pytest.approx(

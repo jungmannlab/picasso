@@ -5507,6 +5507,36 @@ def _spinna_parse_distances(row) -> list:
     return distances
 
 
+def _spinna_resolve_relative_paths(
+    parameters: pd.DataFrame, csv_dir: str
+) -> None:
+    """Resolve relative input paths of the parameters file in place.
+
+    A relative path in ``structures_filename``, ``exp_data_*`` or
+    ``mask_filename_*`` that does not exist relative to the current
+    working directory is looked up in the folder of the parameters
+    file, so that a batch runs wherever it was started from (e.g., in
+    the GUI).
+    """
+    columns = [
+        c
+        for c in parameters.columns
+        if c == "structures_filename"
+        or c.startswith("exp_data_")
+        or c.startswith("mask_filename_")
+    ]
+    for column in columns:
+        for index, value in parameters[column].items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            if os.path.isabs(value) or os.path.exists(value):
+                continue
+            candidate = os.path.join(csv_dir, value)
+            if os.path.exists(candidate):
+                parameters.at[index, column] = candidate
+
+
 def _spinna_validate_parameters(
     parameters_filename: str,
 ) -> tuple:
@@ -5541,6 +5571,10 @@ def _spinna_validate_parameters(
             dtype=str,
             keep_default_na=False,
         )["rotation_mode"]
+
+    _spinna_resolve_relative_paths(
+        parameters, os.path.dirname(os.path.abspath(parameters_filename))
+    )
 
     path, ext = os.path.splitext(parameters_filename)
     result_dir = path + "__fitting_results"
@@ -6193,11 +6227,18 @@ def _spinna_row_rotation_mode(row) -> str | None:
 
 def _spinna_row_nn_plotted(row) -> int:
     """Read ``nn_plotted`` from a row, defaulting to 4."""
-    if "nn_plotted" in row.index:
-        if not isinstance(row["nn_plotted"], int):
-            _log.warning("Invalid nn_plotted. Using default: 4")
-        else:
-            return int(row["nn_plotted"])
+    if "nn_plotted" not in row.index or pd.isna(row["nn_plotted"]):
+        return 4
+    value = row["nn_plotted"]
+    # a column with an empty cell is read as floats, e.g., 3.0
+    if (
+        isinstance(value, (int, float, np.integer, np.floating))
+        and not isinstance(value, bool)
+        and float(value).is_integer()
+        and value > 0
+    ):
+        return int(value)
+    _log.warning("Invalid nn_plotted. Using default: 4")
     return 4
 
 
@@ -6558,7 +6599,7 @@ def batch_analysis(
 
     - "mask_filename_TARGET" : Name of the .npy file with the mask saved for
         each molecular target. Each target in the structures must have
-        a corresponding column, for example, "mask_EGFR".
+        a corresponding column, for example, "mask_filename_EGFR".
 
     Optional columns are:
 
@@ -6586,6 +6627,10 @@ def batch_analysis(
         distances in nm (e.g. ``"5,10,15,20"``). A single value fixes
         the distance. Required when ``le_fitting=1``; ignored
         otherwise.
+
+    Relative paths of input files are taken relative to the current
+    working directory or, if a file is not found there, relative to the
+    folder of the parameters file.
 
     The result files of each row are named after its
     "save_filename": "<save_filename>_fit_summary.txt" and the NND plots
@@ -6626,7 +6671,13 @@ def batch_analysis(
 
     summary = []
     with lib.tracked_progress(progress, "SPINNA batch analysis") as progress:
-        for index, row in parameters.iterrows():
+        n_rows = len(parameters)
+        for i, (index, row) in enumerate(parameters.iterrows()):
+            lib.start_phase(
+                progress,
+                f"Row {i + 1}/{n_rows}: loading data",
+                0,
+            )
             results = _spinna_process_row(
                 index,
                 row,

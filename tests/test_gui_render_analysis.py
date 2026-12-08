@@ -316,6 +316,30 @@ def test_test_clusterer_clusters_the_pick(name, test_dialog):
     assert x_min < x < x_max and y_min < y < y_max
 
 
+@pytest.mark.parametrize("shape", ["Square", "Circle"])
+def test_test_clusterer_frames_the_whole_pick(shape, test_dialog):
+    """The view is square and shows the whole pick, uncropped, even
+    when the picked localizations span a non-square region."""
+    view = test_dialog.window.view
+    x, y = _pair_center()
+    view._pick_shape = shape
+    if shape == "Square":
+        test_dialog.window.tools_settings_dialog.pick_side_length.setValue(
+            600.0
+        )
+    view._picks = [(x, y)]
+    _set_test_params(test_dialog, "DBSCAN")
+    test_dialog.test_clusterer()
+    tview = test_dialog.view
+    (y_min, x_min), (y_max, x_max) = tview.viewport
+    assert x_max - x_min == pytest.approx(y_max - y_min)
+    assert x_min < x - 300 and x + 300 < x_max
+    assert y_min < y - 300 and y + 300 < y_max
+    pixmap = tview.pixmap()
+    assert pixmap.width() <= tview._size and pixmap.height() <= tview._size
+    assert max(pixmap.width(), pixmap.height()) == tview._size
+
+
 def test_test_clusterer_needs_one_pick(test_dialog, answers):
     answers.record_messages()
     test_dialog.window.view._picks = []
@@ -1157,6 +1181,46 @@ def test_resi_canceled_saves_nothing(
     dialog.close()
 
 
+def _resi_dialogs_alive() -> list:
+    """Delete the widgets scheduled for deletion, run the event loop
+    once (PyQt then lets go of the deleted widgets' connections) and
+    return the RESI dialogs still in memory."""
+    import gc
+
+    deferred = QtCore.QEvent.Type.DeferredDelete.value
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    QtWidgets.QApplication.processEvents()
+    QtCore.QCoreApplication.sendPostedEvents(None, deferred)
+    gc.collect()
+    return [o for o in gc.get_objects() if type(o) is gui_render.RESIDialog]
+
+
+@pytest.mark.parametrize("how", ["close", "escape"])
+def test_closed_resi_dialogs_are_deleted(how, window2):
+    # each opening built a new dialog that closing only hid, so they
+    # piled up until the window closed
+    for _ in range(3):
+        dialog = _resi_dialog(window2)
+        if how == "close":
+            dialog.close()
+        else:
+            dialog.reject()  # Escape
+    del dialog
+    assert _resi_dialogs_alive() == []
+    assert not any(
+        isinstance(d, gui_render.RESIDialog) for d in window2.dialogs
+    )
+
+
+def test_open_resi_dialog_is_deleted_with_remove_locs(window2):
+    _resi_dialog(window2)
+    window2.remove_locs()
+    assert _resi_dialogs_alive() == []
+    assert not any(
+        isinstance(d, gui_render.RESIDialog) for d in window2.dialogs
+    )
+
+
 # ---------------------------------------------------------------------------
 # Exports
 # ---------------------------------------------------------------------------
@@ -1361,7 +1425,7 @@ def test_export_z_slices(separate, qt_offscreen, answers, tmp_path):
     dialog.full_check.setChecked(True)
     answers.save_path(tmp_path / "stack.tif")
     dialog.export_stack()
-    n_slices = dialog.sl.maximum() + 1
+    n_slices = len(dialog.export_ranges())
     saved = _saved(tmp_path)
     if separate:  # every channel, also the hidden one
         assert len(saved) == 2 * n_slices

@@ -30,7 +30,14 @@ Structures tab
 
 .. figure:: /images/spinna_structures_tab.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Structures tab of Picasso SPINNA with the preview of a tetramer structure, the structures summary and the table of molecular targets with their coordinates
+
+   The *Structures* tab with the example EGFR structures.
+
+.. figure:: /images/spinna_structures_tab-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Structures tab of Picasso SPINNA with the preview of a tetramer structure, the structures summary and the table of molecular targets with their coordinates
 
    The *Structures* tab with the example EGFR structures.
@@ -106,7 +113,14 @@ Simulate tab
 
 .. figure:: /images/spinna_simulate_tab_before_load.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Simulate tab of Picasso SPINNA before loading data, with only the Load structures button active
+
+   The *Simulate* tab before loading data.
+
+.. figure:: /images/spinna_simulate_tab_before_load-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Simulate tab of Picasso SPINNA before loading data, with only the Load structures button active
 
    The *Simulate* tab before loading data.
@@ -126,7 +140,10 @@ Load data and parameters
    Upon loading, new widgets will appear in the GUI.
 2. For each detected molecular target species, load the experimental data,
    which must be saved in .hdf5 format that is compatible with localization
-   files in other Picasso modules, see :ref:`files-hdf5`.
+   files in other Picasso modules, see :ref:`files-hdf5`. Hovering over a
+   load button shows the path of the file it loaded; this applies to the
+   structures, experimental data, masks and search space, as well as to the
+   models in the *Compare models* dialog.
 3. Furthermore, input label uncertainty, labeling efficiency and observed
    density in the *Load data* box. Alternatively, load the mask to simulate a
    heterogeneous distribution by clicking on *Masks* in the bottom left corner
@@ -388,7 +405,14 @@ brute force
 
 .. figure:: /images/spinna_simulate_tab_after_fit.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Simulate tab of Picasso SPINNA after fitting, with the fitted proportions of monomers, dimers and tetramers and the simulated and experimental nearest neighbor distance histograms
+
+   The *Simulate* tab after fitting.
+
+.. figure:: /images/spinna_simulate_tab_after_fit-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Simulate tab of Picasso SPINNA after fitting, with the fitted proportions of monomers, dimers and tetramers and the simulated and experimental nearest neighbor distance histograms
 
    The *Simulate* tab after fitting.
@@ -438,7 +462,15 @@ Plotting
 
 .. figure:: /images/spinna_nnd_plot_settings.png
    :width: 260px
-   :class: screenshot
+   :class: screenshot only-light
+   :align: right
+   :alt: Nearest neighbors plots dialog of Picasso SPINNA with the legend, bin size, distance range, labels and colors of the nearest neighbor histograms
+
+   The *Nearest neighbors plots* dialog.
+
+.. figure:: /images/spinna_nnd_plot_settings-dark.png
+   :width: 260px
+   :class: screenshot only-dark
    :align: right
    :alt: Nearest neighbors plots dialog of Picasso SPINNA with the legend, bin size, distance range, labels and colors of the nearest neighbor histograms
 
@@ -498,7 +530,14 @@ Mask generation tab
 
 .. figure:: /images/spinna_mask_generation_tab.png
    :width: 720px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Mask generation tab of Picasso SPINNA with the preview of a 2D density mask, the mask parameters, navigation buttons and mask information
+
+   The *Mask generation* tab with a 2D density mask.
+
+.. figure:: /images/spinna_mask_generation_tab-dark.png
+   :width: 720px
+   :class: screenshot only-dark
    :alt: Mask generation tab of Picasso SPINNA with the preview of a 2D density mask, the mask parameters, navigation buttons and mask information
 
    The *Mask generation* tab with a 2D density mask.
@@ -568,17 +607,38 @@ the heterogeneous density distribution present in the experimental data.
 
 .. _spinna-batch-analysis:
 
-Command window - batch analysis
--------------------------------
+Batch analysis
+--------------
 
-SPINNA can be run directly from the command window to allow fast and
-efficient batch analysis - either to analyze many datasets or to analyze the
-same datasets with many user settings, or both. The entire list thereof is
-summarized in a .csv file. For more information on Picasso direct command
-window usage, see :doc:`cmd`. SPINNA functions can also be run in a Python
-script directly.
+SPINNA can run a batch analysis - either to analyze many datasets or to
+analyze the same datasets with many user settings, or both. The entire list
+thereof is summarized in a .csv file (see :ref:`spinna-batch-columns`). The
+batch analysis can be started from the GUI, from the command window (see
+:doc:`cmd`) or in a Python script. Relative file paths in the .csv file are
+taken relative to the working directory or, if a file is not found there,
+relative to the folder of the .csv file.
 
 .. tab-set::
+
+   .. tab-item:: GUI
+
+      In the *Simulate* tab, click *Batch analysis...* in the *Fitting* box.
+      The dialog lists the columns of the .csv file (see
+      :ref:`spinna-batch-columns`). *Save template...* writes a .csv file
+      with one row from the current settings of the *Simulate* tab: the
+      loaded structures, experimental data and masks, the labeling
+      efficiencies and label uncertainties, the area or volume, the search
+      space and the plot settings. Copy the row to add runs (e.g., other
+      data or label uncertainties), giving each one its own
+      ``save_filename``. Cells that could not be filled are named in the
+      message that appears.
+
+      Click *Run...* and choose the .csv file. Every row is fitted in turn;
+      the progress dialog shows the current row and the analysis can be
+      canceled. The *Bootstrap* check box of the *Fitting* box and *Use
+      multiprocessing* of the optional settings apply to all rows. Once
+      finished, the folder with the results can be opened from the message
+      that appears.
 
    .. tab-item:: Command line
 

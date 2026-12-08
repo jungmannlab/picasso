@@ -15,6 +15,7 @@ import abc
 import copy
 import datetime
 import functools
+import glob
 import logging
 import re
 import json
@@ -80,6 +81,7 @@ __all__ = [
     "load_movie_all",
     "load_tif_concatenated",
     "find_tif_movies",
+    "find_movies",
     "save_raw",
     "AbstractPicassoMovie",
     "ConcatenatedTiffMovie",
@@ -98,6 +100,8 @@ __all__ = [
     "load_picks",
     "save_picks",
     "picks_dict",
+    "recorded_picks",
+    "picks_from_metadata",
     "load_drift",
     "save_drift",
     "load_mask",
@@ -105,6 +109,12 @@ __all__ = [
     # other software
     "import_ts",
     "export_thunderstorm",
+    "import_text",
+    "read_text_table",
+    "guess_text_columns",
+    "import_vutara",
+    "split_vutara_channels",
+    "import_abbelight",
     "import_smap",
     "export_smap",
     "import_pyme",
@@ -121,6 +131,7 @@ __all__ = [
     "NoMetadataFileError",
     "FileFormatError",
     "MissingPixelsizeError",
+    "MissingPrecisionError",
     "PathTooLongError",
 ]
 
@@ -207,6 +218,14 @@ class MissingPixelsizeError(FileFormatError):
     pixels) is loaded or converted without the camera pixel size that
     converts it to nm: the file does not record it and none was passed.
     GUIs catch it to ask the user for the pixel size."""
+
+
+class MissingPrecisionError(FileFormatError):
+    """Raised when localizations are imported from a file of other
+    software that stores no localization precision (e.g., a SMAP or
+    PyME file without one) and no precision was passed: Picasso needs a
+    positive ``lpx`` and ``lpy``. GUIs catch it to ask the user for one
+    value for all localizations."""
 
 
 class PathTooLongError(OSError):
@@ -2345,6 +2364,10 @@ def load_info(path: str) -> list[dict]:
     did before 1.0, e.g., for numpy numbers) are rebuilt from their data
     and no code named in the file is run.
 
+    Pick regions recorded in the metadata (see ``recorded_picks``) are
+    stored in the HDF5 group ``/pick_regions`` of a localization file, which
+    the metadata refers to; they are read from there.
+
     Parameters
     ----------
     path : str
@@ -2368,13 +2391,14 @@ def load_info(path: str) -> list[dict]:
     # metadata embedded in the HDF5 file, so it can be edited by hand.
     try:
         with open(filename, "r") as info_file:
-            return _parse_yaml(info_file, all_documents=True)
+            info = _parse_yaml(info_file, all_documents=True)
+        return _resolve_picks(path, info)
     except FileNotFoundError:
         pass
     # If absent, fall back to metadata embedded in the HDF5 file itself.
     info = _load_info_from_hdf5(path)
     if info is not None:
-        return info
+        return _resolve_picks(path, info)
     # Neither the sidecar file nor embedded metadata was found. Files
     # written before Picasso v0.11 carry no embedded metadata, so their
     # .yaml is the only copy.
@@ -2495,9 +2519,10 @@ _MIXED_PICK_KEYS = {
 
 
 def load_picks(
-    path: str, pixelsize: float | None = None
+    path: str, pixelsize: float | None = None, *, entry: int | None = None
 ) -> tuple[list, str | list[str], float | list[float | None] | None]:
-    """Load pick regions saved by Picasso Render.
+    """Load pick regions saved by Picasso Render, from a picks .yaml file
+    or from the metadata of a localization file.
 
     Positions and sizes are returned in nm. Files written before Picasso
     1.0 store the positions in camera pixels; they are converted with
@@ -2507,13 +2532,25 @@ def load_picks(
     pick, which every function taking picks accepts (see
     ``lib.pick_shapes_and_sizes``).
 
+    Every step of Picasso on picked localizations records its picks in
+    the metadata of the files it produces (see ``picks_from_metadata``),
+    so the picks can be recovered from such a file (.hdf5) even if they
+    were never saved as a picks file.
+
     Parameters
     ----------
     path : str
-        The path to the picks file.
+        The path to the picks file (.yaml), or to a localization file
+        (.hdf5) whose metadata records picks.
     pixelsize : float, optional
-        Camera pixel size in nm, used only for files written before
-        Picasso 1.0. Default is None.
+        Camera pixel size in nm, used only for picks written before
+        Picasso 1.0. For a localization file, the ``Pixelsize`` of its
+        metadata is used if not given. Default is None.
+    entry : int, optional
+        For a localization file: the index of the metadata entry (the
+        step) whose picks are loaded, see ``recorded_picks``. Default is
+        None, i.e., the last step that recorded picks. Not used for a
+        picks file.
 
     Returns
     -------
@@ -2535,11 +2572,13 @@ def load_picks(
     ------
     ValueError
         If the file is not recognized as a picks file, if the pick
-        shape is unknown, or if a shape that needs a size does not
-        carry a positive one.
+        shape is unknown, if a shape that needs a size does not carry a
+        positive one, or if the metadata of a localization file records
+        no picks (at ``entry``).
     MissingPixelsizeError
-        If the file was written before Picasso 1.0 and ``pixelsize`` is
-        None.
+        If the picks were written before Picasso 1.0 and ``pixelsize``
+        is None (and, for a localization file, its metadata has no
+        ``Pixelsize``).
     FileFormatError
         If the file is in a newer major format version, see
         ``check_format_version``.
@@ -2548,13 +2587,30 @@ def load_picks(
     --------
     >>> from picasso import io
     >>> picks, shape, diameter = io.load_picks("movie_locs_picks.yaml")
+
+    The picks used to save picked localizations:
+
+    >>> picks, shape, diameter = io.load_picks("movie_locs_picked.hdf5")
     """
     _check_path_length(path)
-    assert path.endswith(".yaml"), "Picks should be stored in a .yaml file."
+    if not path.endswith(".yaml"):
+        info = load_info(path)
+        return picks_from_metadata(
+            info, entry=entry, pixelsize=pixelsize, path=path
+        )
 
     # load the file
     with open(path, "r") as f:
         regions = _parse_yaml(f)
+    return _picks_from_regions_dict(regions, pixelsize, path)
+
+
+def _picks_from_regions_dict(
+    regions, pixelsize: float | None, path: str, kind: str = "picks file"
+) -> tuple[list, str | list[str], float | list[float | None] | None]:
+    """Picks (nm), shape and size from the contents of a picks file
+    (``regions``, see ``picks_dict``), written in ``path`` (named in
+    errors as ``kind``); see ``load_picks``."""
     if not isinstance(regions, dict):
         raise ValueError("Unrecognized picks file")
 
@@ -2566,9 +2622,7 @@ def load_picks(
     else:
         raise ValueError("Unrecognized picks file")
 
-    check_format_version(
-        regions.get(FORMAT_VERSION_ATTR), path, kind="picks file"
-    )
+    check_format_version(regions.get(FORMAT_VERSION_ATTR), path, kind=kind)
     if FORMAT_VERSION_ATTR not in regions:
         from . import legacy
 
@@ -2587,6 +2641,127 @@ def load_picks(
         picks, size = _picks_from_regions(regions, shape)
     lib.pick_shapes_and_sizes(picks, shape, size)  # e.g., a size of 0
     return picks, shape, size
+
+
+#: Key of the pick regions in the metadata entry of a step on picks,
+#: see ``recorded_picks``.
+PICKS_KEY = "Picks"
+#: HDF5 group of a localization file holding the pick regions of its
+#: metadata, one JSON string dataset per metadata entry (named by the
+#: index of the entry), see ``_split_picks``.
+_PICKS_GROUP = "pick_regions"
+#: What the metadata (``/metadata`` and the .yaml file) holds in place
+#: of pick regions stored in ``_PICKS_GROUP``.
+_PICKS_REFERENCE = "stored in the .hdf5 file (/" + _PICKS_GROUP + "/{name})"
+_PICKS_REFERENCE_RE = re.compile(
+    r"stored in the \.hdf5 file \(/" + _PICKS_GROUP + r"/(\d+)\)"
+)
+
+
+def _is_regions(value) -> bool:
+    """Whether ``value`` is pick regions in the format of a picks file
+    (see ``picks_dict``), as recorded in the metadata."""
+    return isinstance(value, dict) and (
+        "Shape" in value or ("Centers" in value and "Diameter" in value)
+    )
+
+
+def recorded_picks(info: list[dict]) -> list[int]:
+    """Indices of the metadata entries that record pick regions.
+
+    Every step of Picasso on picked localizations (saving picked
+    localizations from Render, ``postprocess.remove_locs_in_picks``,
+    ``postprocess.combine_locs_in_picks``, ...) records its picks under
+    the key ``"Picks"`` (``PICKS_KEY``) of its metadata entry, in the
+    format of a picks file (see ``picks_dict``). Localization files
+    store them in the HDF5 group ``/pick_regions``, so they do not clutter the
+    metadata; ``load_info`` and ``load_locs`` read them back.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata, e.g., from ``load_locs``.
+
+    Returns
+    -------
+    entries : list of int
+        Indices into ``info``, in order.
+
+    Examples
+    --------
+    >>> from picasso import io
+    >>> locs, info = io.load_locs("movie_locs_picked.hdf5")
+    >>> [info[i]["Step"] for i in io.recorded_picks(info)]
+    ['Render : Pick']
+    """
+    return [
+        i
+        for i, entry in enumerate(info)
+        if isinstance(entry, dict) and _is_regions(entry.get(PICKS_KEY))
+    ]
+
+
+def picks_from_metadata(
+    info: list[dict],
+    *,
+    entry: int | None = None,
+    pixelsize: float | None = None,
+    path: str = "The metadata",
+) -> tuple[list, str | list[str], float | list[float | None] | None]:
+    """Pick regions recorded in the metadata of localizations, see
+    ``recorded_picks``.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata, e.g., from ``load_locs``.
+    entry : int, optional
+        Index of the metadata entry (the step) whose picks are returned.
+        Default is None, i.e., the last step that recorded picks.
+    pixelsize : float, optional
+        Camera pixel size in nm, for picks recorded before Picasso 1.0
+        (in camera pixels). Default is None, i.e., the ``Pixelsize`` of
+        the metadata.
+    path : str, optional
+        The file the metadata comes from, named in errors. Default is
+        "The metadata".
+
+    Returns
+    -------
+    picks, shape, size
+        As returned by ``load_picks``.
+
+    Raises
+    ------
+    ValueError
+        If the metadata records no picks (at ``entry``).
+    MissingPixelsizeError
+        If the picks were recorded before Picasso 1.0 and no pixel size
+        is known.
+
+    Examples
+    --------
+    >>> from picasso import io
+    >>> locs, info = io.load_locs("movie_locs_picked.hdf5")
+    >>> picks, shape, diameter = io.picks_from_metadata(info)
+    """
+    entries = recorded_picks(info)
+    if entry is None:
+        if not entries:
+            raise ValueError(f"{path} records no pick regions.")
+        entry = entries[-1]
+    elif entry < 0:
+        entry += len(info)
+    if entry not in entries:
+        raise ValueError(
+            f"Entry {entry} of {path} records no pick regions; entries "
+            f"that do: {entries}."
+        )
+    if pixelsize is None:
+        pixelsize = lib.get_from_metadata(info, "Pixelsize")
+    return _picks_from_regions_dict(
+        info[entry][PICKS_KEY], pixelsize, path, kind="metadata"
+    )
 
 
 def _mixed_picks_from_regions(regions: dict) -> tuple[list, list, list]:
@@ -3293,33 +3468,6 @@ def _save_metadata_in_yaml() -> bool:
     return bool(settings["Save metadata in .yaml"])
 
 
-def _save_picks_in_metadata() -> bool:
-    """Whether to embed the picked regions (pick shape, size and
-    positions) in the metadata when saving picked localizations from
-    Render.
-
-    The regions are stored in the same format as a picks ``.yaml`` file
-    (see ``load_picks``), so the picks used to generate a file can be
-    recovered from it. This can add a lot of data to the metadata (one
-    entry per pick, and polygonal picks store every vertex), so it
-    defaults to False. When the setting is absent, the default is
-    persisted to the user settings file so it becomes visible and
-    editable.
-
-    Returns
-    -------
-    bool
-        True if the picked regions should be saved in the metadata.
-    """
-    settings = load_user_settings()
-    # cannot rely on truthiness: AutoDict auto-creates an empty (falsy)
-    # dict for a missing key, so check membership explicitly.
-    if "Save picks in metadata" not in settings:
-        settings["Save picks in metadata"] = False
-        save_user_settings(settings)
-    return bool(settings["Save picks in metadata"])
-
-
 #: File formats that the color bar (LUT) of a rendered property can be
 #: saved in, see ``colorbar_export_format``. The first one is the
 #: default.
@@ -3427,6 +3575,115 @@ def strip_mm_metadata(info: list[dict]) -> list[dict]:
         )
         for entry in info
     ]
+
+
+def _split_picks(info: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """Metadata with the pick regions (see ``recorded_picks``) replaced
+    by references to the datasets of the HDF5 group ``/pick_regions`` that
+    store them, and the contents of these datasets (JSON strings) by
+    name. The entries of ``info`` are not modified."""
+    written, datasets = [], {}
+    for i, entry in enumerate(info):
+        if isinstance(entry, dict) and _is_regions(entry.get(PICKS_KEY)):
+            try:
+                payload = json.dumps(_plain_yaml_value(entry[PICKS_KEY]))
+            except (TypeError, ValueError):
+                payload = None  # kept in the metadata
+            if payload is not None:
+                name = str(i)
+                datasets[name] = payload
+                entry = {
+                    **entry,
+                    PICKS_KEY: _PICKS_REFERENCE.format(name=name),
+                }
+        written.append(entry)
+    return written, datasets
+
+
+def _embed_metadata(
+    hdf_file: h5py.File, info: list[dict]
+) -> tuple[list[dict], bool]:
+    """Embed metadata in an open HDF5 file: the pick regions in the
+    group ``/pick_regions`` (see ``_split_picks``) and the rest as the
+    JSON string dataset ``/metadata``, see ``_write_metadata_dataset``.
+    The pick regions stay in the metadata if the file already holds a
+    dataset of that name.
+
+    Returns
+    -------
+    written : list of dict
+        The metadata to write in the .yaml file next to the HDF5 file:
+        with references to ``/pick_regions``, or ``info`` itself if the
+        metadata could not be embedded (then nothing is written to
+        ``/pick_regions``).
+    embedded : bool
+        Whether the metadata was embedded.
+    """
+    if _PICKS_GROUP in hdf_file:
+        written, picks = info, {}
+    else:
+        written, picks = _split_picks(info)
+    if not _write_metadata_dataset(hdf_file, written):
+        return info, False
+    if picks:
+        group = hdf_file.create_group(_PICKS_GROUP)
+        for name, payload in picks.items():
+            group.create_dataset(name, data=payload)
+    return written, True
+
+
+def _resolve_picks(path: str, info: list[dict]) -> list[dict]:
+    """Metadata of the HDF5 file ``path`` with the references to the
+    pick regions it stores in ``/pick_regions`` (see ``_split_picks``) replaced
+    by the regions. A reference that cannot be resolved (e.g., the
+    .yaml file was copied without its .hdf5 file) is kept, with a
+    warning."""
+    references = {}
+    for i, entry in enumerate(info):
+        value = entry.get(PICKS_KEY) if isinstance(entry, dict) else None
+        if isinstance(value, str):
+            match = _PICKS_REFERENCE_RE.search(value)
+            if match is not None:
+                references[i] = match.group(1)
+    if not references:
+        return info
+
+    def read(**kwargs) -> dict:
+        with h5py.File(path, "r", **kwargs) as hdf_file:
+            group = hdf_file.get(_PICKS_GROUP)
+            if not isinstance(group, h5py.Group):
+                return {}
+            return {
+                name: group[name][()]
+                for name in set(references.values())
+                if name in group
+            }
+
+    try:
+        try:
+            stored = read()
+        except OSError:
+            # network storage, see _load_info_from_hdf5
+            stored = read(locking=False)
+    except OSError:
+        stored = {}
+    info = list(info)
+    for i, name in references.items():
+        raw = stored.get(name)
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            regions = json.loads(raw) if raw is not None else None
+        except (ValueError, TypeError):
+            regions = None
+        if not _is_regions(regions):
+            warnings.warn(
+                f"The pick regions of step {i} of the metadata of {path} "
+                f"(/{_PICKS_GROUP}/{name}) could not be read."
+            )
+            continue
+        info[i] = {**info[i], PICKS_KEY: regions}
+    return info
 
 
 def _write_metadata_dataset(hdf_file: h5py.File, info: list[dict]) -> bool:
@@ -6760,6 +7017,65 @@ def find_tif_movies(
     return sorted(paths, key=natural_path_key if key is None else key)
 
 
+def _first_files_of_tif_series(directory: str) -> list[str]:
+    """The .tif files in ``directory``, keeping only the first file of
+    each consecutive ``.ome.tif`` or ``NDTiffStack`` series:
+    ``load_movie`` re-attaches the others to it. E.g., of ``file.ome.tif``,
+    ``file_1.ome.tif`` and ``file_2.ome.tif``, only ``file.ome.tif`` is
+    returned."""
+    files = glob.glob(directory + "/*.tif")
+    newlist = [os.path.abspath(file) for file in files]
+    for file in files:
+        path = os.path.abspath(file)
+        folder = os.path.dirname(path)
+        if "NDTiffStack" in path:
+            base, ext = os.path.splitext(path)
+            base = re.escape(base)
+            pattern = re.compile(base + r"_(\d*).tif")
+        else:
+            # split two extensions as in .ome.tif
+            base, ext = os.path.splitext(os.path.splitext(path)[0])
+            base = re.escape(base)
+            # the basename and the number of the file
+            pattern = re.compile(base + r"_(\d*).ome.tif")
+        entries = [_.path for _ in os.scandir(folder) if _.is_file()]
+        matches = [re.match(pattern, _) for _ in entries]
+        datafiles = [_.group(0) for _ in matches if _ is not None]
+        for element in datafiles:
+            if element in newlist:
+                newlist.remove(element)
+    return newlist
+
+
+def find_movies(directory: str) -> list[str]:
+    """Find the movies in a folder (not its sub-folders), one path per
+    movie, as ``picasso localize`` does for a folder.
+
+    Every format Picasso opens is found (see ``MOVIE_EXTENSIONS``). Of a
+    movie split over consecutive ``.ome.tif`` or ``NDTiffStack`` files,
+    only the first file is returned, which opens the whole movie.
+
+    Parameters
+    ----------
+    directory : str
+        Folder to search.
+
+    Returns
+    -------
+    paths : list of str
+        The .tif movies first, then the other formats sorted by name.
+    """
+    tif_files = _first_files_of_tif_series(directory)
+    others = sorted(
+        path
+        for path in glob.glob(os.path.join(directory, "*"))
+        if os.path.splitext(path)[1].lower() in MOVIE_EXTENSIONS
+        # .tif files are collected series by series above
+        and os.path.splitext(path)[1] != ".tif"
+    )
+    return tif_files + others
+
+
 def load_tif_concatenated(
     paths: list[str],
     prompt_info: Callable[[dict], tuple[dict, bool]] | None = None,
@@ -6828,8 +7144,8 @@ def save_datasets(path: str, info: dict, **kwargs) -> None:
         for key, val in kwargs.items():
             rec_locs = val.to_records(index=False)
             locs_file.create_dataset(key, data=rec_locs)
-        embedded = _write_metadata_dataset(locs_file, info)
-    _write_sidecar(path, info, embedded)
+        written, embedded = _embed_metadata(locs_file, info)
+    _write_sidecar(path, written, embedded)
 
 
 def save_locs(
@@ -6877,12 +7193,12 @@ def save_locs(
     with h5py.File(path, "w") as locs_file:
         _write_format_attrs(locs_file)
         locs_file.create_dataset("locs", data=rec_locs)
-        embedded = _write_metadata_dataset(locs_file, info)
+        written, embedded = _embed_metadata(locs_file, info)
         if pyramid is not None:
             from . import spatial_index
 
             spatial_index.save_render_index(locs_file, pyramid)
-    _write_sidecar(path, info, embedded)
+    _write_sidecar(path, written, embedded)
 
 
 def _write_sidecar(path: str, info: list[dict], embedded: bool) -> None:
@@ -7541,8 +7857,8 @@ def save_identifications(
     with h5py.File(path, "w") as ids_file:
         _write_format_attrs(ids_file)
         ids_file.create_dataset("identifications", data=rec_ids)
-        embedded = _write_metadata_dataset(ids_file, info)
-    _write_sidecar(path, info, embedded)
+        written, embedded = _embed_metadata(ids_file, info)
+    _write_sidecar(path, written, embedded)
 
 
 def load_identifications(path: str) -> tuple[pd.DataFrame, list[dict]]:
@@ -7902,6 +8218,31 @@ def _canvas_pixels(values, pixelsize: float) -> int:
     return max(1, int(np.floor(values.max() / float(pixelsize))) + 1)
 
 
+#: Columns of a 2D ThunderSTORM .csv file that ``import_ts`` needs.
+_TS_COLUMNS = (
+    "frame",
+    "x [nm]",
+    "y [nm]",
+    "intensity [photon]",
+    "offset [photon]",
+    "uncertainty_xy [nm]",
+    "sigma [nm]",
+)
+
+#: Columns of a 3D ThunderSTORM .csv file that ``import_ts`` needs.
+_TS_COLUMNS_3D = (
+    "frame",
+    "x [nm]",
+    "y [nm]",
+    "z [nm]",
+    "intensity [photon]",
+    "offset [photon]",
+    "uncertainty_xy [nm]",
+    "sigma1 [nm]",
+    "sigma2 [nm]",
+)
+
+
 def import_ts(path: str, pixelsize: float) -> tuple[pd.DataFrame, list[dict]]:
     """Import localization data from a ThunderSTORM .csv file.
 
@@ -7927,26 +8268,8 @@ def import_ts(path: str, pixelsize: float) -> tuple[pd.DataFrame, list[dict]]:
         Minimal metadata information.
     """
     _check_path_length(path)
-    expected_columns = [
-        "frame",
-        "x [nm]",
-        "y [nm]",
-        "intensity [photon]",
-        "offset [photon]",
-        "uncertainty_xy [nm]",
-        "sigma [nm]",
-    ]
-    expected_columns_z = [
-        "frame",
-        "x [nm]",
-        "y [nm]",
-        "z [nm]",
-        "intensity [photon]",
-        "offset [photon]",
-        "uncertainty_xy [nm]",
-        "sigma1 [nm]",
-        "sigma2 [nm]",
-    ]
+    expected_columns = list(_TS_COLUMNS)
+    expected_columns_z = list(_TS_COLUMNS_3D)
     data = pd.read_csv(path)
     if "z [nm]" in data.columns:
         if not all([col in data.columns for col in expected_columns_z]):
@@ -8035,6 +8358,1530 @@ def import_ts(path: str, pixelsize: float) -> tuple[pd.DataFrame, list[dict]]:
     out_path = base + "_locs.hdf5"
     save_locs(out_path, locs, [img_info])
     return locs, [img_info]
+
+
+# Generic text tables (.csv, .tsv, .txt, ...) of localizations written
+# by any software; ``import_text`` maps the columns of the table onto
+# Picasso's columns, given by the user or guessed from the column names.
+
+#: Picasso columns that ``import_text`` can take from a column of a text
+#: table, in the order shown by Picasso Render's import dialog.
+TEXT_IMPORT_FIELDS = (
+    "frame",
+    "x",
+    "y",
+    "z",
+    "lpx",
+    "lpy",
+    "lpz",
+    "photons",
+    "bg",
+    "sx",
+    "sy",
+    "group",
+)
+
+#: Picasso columns that ``import_text`` requires (``MINIMUM_COLUMNS``),
+#: each from a column of the table or, for ``TEXT_VALUE_FIELDS``, one
+#: value for every localization.
+TEXT_REQUIRED_FIELDS = ("frame", "x", "y", "lpx", "lpy")
+
+#: Required Picasso columns that a table may lack, given one value for
+#: every localization instead (``values`` of ``import_text``).
+TEXT_VALUE_FIELDS = ("frame", "lpx", "lpy")
+
+#: Picasso columns of ``TEXT_IMPORT_FIELDS`` that are lengths, i.e., are
+#: converted to nm from the unit of their column (``TEXT_LENGTH_UNITS``).
+TEXT_LENGTH_FIELDS = ("x", "y", "z", "lpx", "lpy", "lpz", "sx", "sy")
+
+#: Units of the length columns of a text table: nm, um or camera pixels
+#: (converted with the camera pixel size).
+TEXT_LENGTH_UNITS = ("nm", "um", "px")
+
+#: Extensions of the text tables that Picasso Render opens with
+#: ``import_text`` (``.csv`` files of ThunderSTORM and MINFLUX are read
+#: by their own importers).
+TEXT_EXTENSIONS = (".csv", ".tsv", ".txt", ".dat")
+
+#: Delimiters tried when guessing that of a text table, in this order; a
+#: table without any of them is split at whitespace.
+_TEXT_DELIMITERS = (",", "\t", ";", "|")
+
+#: Bytes read from the start of a text table to guess its layout.
+_TEXT_SNIFF_BYTES = 1 << 16
+
+#: Data rows used to guess the layout of a text table.
+_TEXT_SNIFF_ROWS = 50
+
+#: Normalized column names (see ``_text_column_key``) recognized for
+#: each Picasso column. Names that hold both x and y (e.g., a single
+# localization precision) appear for both.
+_TEXT_COLUMN_ALIASES = {
+    "frame": (
+        "frame",
+        "frames",
+        "frameix",
+        "frameindex",
+        "frameid",
+        "framenumber",
+        "frameno",
+        "framenr",
+        "firstframe",
+        "imagenumber",
+        "imageid",
+    ),
+    "x": (
+        "x",
+        "xpos",
+        "xposition",
+        "positionx",
+        "xcoord",
+        "xcoordinate",
+        "x0",
+        "xc",
+    ),
+    "y": (
+        "y",
+        "ypos",
+        "yposition",
+        "positiony",
+        "ycoord",
+        "ycoordinate",
+        "y0",
+        "yc",
+    ),
+    "z": (
+        "z",
+        "zpos",
+        "zposition",
+        "positionz",
+        "zcoord",
+        "zcoordinate",
+        "z0",
+        "zc",
+    ),
+    "lpx": (
+        "lpx",
+        "locprecx",
+        "precisionx",
+        "uncertaintyx",
+        "errorx",
+        "crlbx",
+        "uncertaintyxy",
+        "precisionxy",
+        "uncertainty",
+        "precision",
+        "locprec",
+        "localizationprecision",
+        "lateralprecision",
+        "laterallocalizationaccuracy",
+    ),
+    "lpy": (
+        "lpy",
+        "locprecy",
+        "precisiony",
+        "uncertaintyy",
+        "errory",
+        "crlby",
+        "uncertaintyxy",
+        "precisionxy",
+        "uncertainty",
+        "precision",
+        "locprec",
+        "localizationprecision",
+        "lateralprecision",
+        "laterallocalizationaccuracy",
+    ),
+    "lpz": (
+        "lpz",
+        "locprecz",
+        "precisionz",
+        "uncertaintyz",
+        "errorz",
+        "crlbz",
+        "axialprecision",
+        "axiallocalizationaccuracy",
+    ),
+    "photons": (
+        "photons",
+        "photon",
+        "nphotons",
+        "numberphotons",
+        "numberofphotons",
+        "photoncount",
+        "phot",
+        "intensity",
+    ),
+    "bg": ("bg", "background", "bkg", "backgroundphotons", "offset"),
+    "sx": (
+        "sx",
+        "sigmax",
+        "sigx",
+        "sigma1",
+        "psfx",
+        "psfsigmax",
+        "psfwidthx",
+        "sigma",
+        "psfsigma",
+        "psfwidth",
+    ),
+    "sy": (
+        "sy",
+        "sigmay",
+        "sigy",
+        "sigma2",
+        "psfy",
+        "psfsigmay",
+        "psfwidthy",
+        "sigma",
+        "psfsigma",
+        "psfwidth",
+    ),
+    "group": (
+        "group",
+        "groupid",
+        "cluster",
+        "clusterid",
+        "clusterindex",
+        "track",
+        "trackid",
+        "particle",
+    ),
+}
+
+#: Unit names in column names (e.g., ``"x [nm]"``, ``"X (µm)"``,
+#: ``"xnm"``) and the unit of ``TEXT_LENGTH_UNITS`` they mean. ``"�m"``
+#: is a micro sign that was not UTF-8 encoded.
+_TEXT_UNIT_NAMES = {
+    "nm": "nm",
+    "nanometer": "nm",
+    "nanometers": "nm",
+    "um": "um",
+    "µm": "um",
+    "μm": "um",
+    "�m": "um",
+    "micron": "um",
+    "microns": "um",
+    "micrometer": "um",
+    "micrometers": "um",
+    "px": "px",
+    "pix": "px",
+    "pixel": "px",
+    "pixels": "px",
+    "camerapixels": "px",
+}
+
+#: A unit in brackets or parentheses at the end of a column name.
+_TEXT_BRACKET_UNIT = re.compile(r"[\[\(]\s*([^\]\)]*?)\s*[\]\)]\s*$")
+
+
+def _text_column_key(name: str) -> tuple[str, str | None]:
+    """The normalized name of a column of a text table, matched against
+    ``_TEXT_COLUMN_ALIASES``, and the unit of length its name gives
+    (``TEXT_LENGTH_UNITS``, None if none).
+
+    The unit is read from brackets (``"x [nm]"``, ``"X (µm)"``) or a
+    suffix (``"x_nm"``, ``"xnm"``, the latter only if the rest is a
+    known name); the normalized name is lowercase without the unit and
+    without anything but letters and digits (``"Position X [nm]"`` ->
+    ``"positionx"``).
+    """
+    name = str(name).strip()
+    unit = None
+    bracket = _TEXT_BRACKET_UNIT.search(name)
+    if bracket is not None:
+        token = re.sub(r"[\s.]+", "", bracket.group(1).lower())
+        unit = _TEXT_UNIT_NAMES.get(token)
+        name = name[: bracket.start()]
+    key = re.sub(r"[\W_]+", "", name.lower())
+    if unit is None:
+        known = {
+            alias
+            for aliases in _TEXT_COLUMN_ALIASES.values()
+            for alias in aliases
+        }
+        for suffix, suffix_unit in _TEXT_UNIT_NAMES.items():
+            stem = key[: -len(suffix)]
+            if key.endswith(suffix) and stem in known:
+                return stem, suffix_unit
+    return key, unit
+
+
+def guess_text_columns(
+    names: Sequence[str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Guess which columns of a text table of localizations hold which
+    Picasso columns, and their units, from the column names.
+
+    Recognizes the names used by common localization software and
+    scripts, e.g., ``x``, ``X (nm)``, ``x [nm]``, ``Position X [nm]``,
+    ``xnm``, ``frame``, ``Frame``, ``frame_ix``, ``First Frame``,
+    ``photons``, ``intensity [photon]``, ``uncertainty_xy [nm]``,
+    ``sigma`` or ``bg``. Case, spaces and punctuation are ignored. A
+    column that holds both x and y (e.g., ``uncertainty``, ``sigma``) is
+    used for both, unless separate columns exist. Note that
+    ``sigma``/``sigma_x`` are taken as the PSF width (``sx``), as in
+    ThunderSTORM; files that store the localization precision under such
+    a name need an explicit mapping.
+
+    Parameters
+    ----------
+    names : sequence of str
+        Column names of the table, e.g., ``read_text_table(path).columns``.
+
+    Returns
+    -------
+    columns : dict
+        Picasso column (``TEXT_IMPORT_FIELDS``) -> column name, for the
+        columns recognized. Ready to be passed to ``import_text``.
+    units : dict
+        Picasso length column (``TEXT_LENGTH_FIELDS``) -> unit
+        (``TEXT_LENGTH_UNITS``), for each length column in ``columns``:
+        the unit in the column name (e.g., ``"x [um]"``), nm otherwise.
+    """
+    keys = {}  # normalized name -> (column name, unit), first one wins
+    for name in names:
+        key, unit = _text_column_key(name)
+        keys.setdefault(key, (str(name), unit))
+    columns = {}
+    units = {}
+    for field in TEXT_IMPORT_FIELDS:
+        for alias in _TEXT_COLUMN_ALIASES[field]:
+            if alias in keys:
+                name, unit = keys[alias]
+                columns[field] = name
+                if field in TEXT_LENGTH_FIELDS:
+                    units[field] = unit or "nm"
+                break
+    return columns, units
+
+
+def _text_split(line: str, delimiter: str | None) -> list[str]:
+    """Fields of one line of a text table; ``None`` splits at
+    whitespace."""
+    if delimiter is None:
+        return line.split()
+    return [field.strip().strip("\"'") for field in line.split(delimiter)]
+
+
+def _text_is_number(field: str, decimal: str) -> bool:
+    """Whether ``field`` of a text table is a number (or empty, or
+    ``nan``/``inf``), with ``decimal`` as decimal separator."""
+    field = field.strip()
+    if not field:
+        return True
+    if decimal != ".":
+        field = field.replace(decimal, ".")
+    try:
+        float(field)
+    except ValueError:
+        return False
+    return True
+
+
+def _text_guess_delimiter(lines: list[str], decimal: str) -> str | None:
+    """The delimiter of the data ``lines`` of a text table: the
+    candidate of ``_TEXT_DELIMITERS`` found the same number of times (at
+    least once) in every line, the most frequent one if several are;
+    None (whitespace) if none is. A comma is no candidate when it is
+    the decimal separator."""
+    best = None
+    best_count = 0
+    for candidate in _TEXT_DELIMITERS:
+        if candidate == decimal:
+            continue
+        counts = {line.count(candidate) for line in lines}
+        if len(counts) == 1:
+            count = counts.pop()
+            if count > best_count:
+                best, best_count = candidate, count
+    return best
+
+
+_TEXT_COMMA_DECIMAL = re.compile(r"^[-+]?\d*,\d+(?:[eE][-+]?\d+)?$")
+
+
+def _text_guess_decimal(lines: list[str]) -> str:
+    """``","`` if the data ``lines`` of a text table use a decimal comma
+    (e.g., ``1,5;2,25``, as written by spreadsheets in many locales),
+    else ``"."``: the table must have a delimiter other than a comma
+    (one of ``_TEXT_DELIMITERS`` or whitespace), some of its fields must
+    look like ``1,5`` and none may contain a point."""
+    delimiter = _text_guess_delimiter(lines, ",")
+    if delimiter is None and not all(len(line.split()) > 1 for line in lines):
+        return "."  # comma-separated, or a single column
+    fields = [f for line in lines for f in _text_split(line, delimiter)]
+    if any(_TEXT_COMMA_DECIMAL.match(f) for f in fields) and not any(
+        "." in f for f in fields
+    ):
+        return ","
+    return "."
+
+
+def _text_layout(
+    path: str,
+    *,
+    delimiter: str | None,
+    header: bool | None,
+    skip_rows: int,
+    decimal: str | None,
+    comment: str | None,
+) -> dict:
+    """How to read the text table ``path`` with ``pandas.read_csv``:
+    guesses the encoding (UTF-8, else Latin-1) and, where None, the
+    delimiter, the decimal separator and whether the first row holds
+    the column names (see ``read_text_table``).
+
+    Returns
+    -------
+    layout : dict
+        ``encoding``, ``delimiter`` (None for whitespace), ``decimal``,
+        ``header`` (whether the column names come from the file),
+        ``names`` (column names given to pandas, None to read them from
+        the header row), ``skiprows`` (lines before the header or the
+        first data row) and ``comment``.
+    """
+    if skip_rows < 0:
+        raise ValueError(f"skip_rows must be >= 0, not {skip_rows}.")
+    if delimiter == "":
+        raise ValueError("delimiter must not be empty; None guesses it.")
+    with open(path, "rb") as f:
+        sample = f.read(_TEXT_SNIFF_BYTES)
+    truncated = len(sample) == _TEXT_SNIFF_BYTES
+    encoding = "utf-8-sig"
+    try:
+        text = sample.decode(encoding)
+    except UnicodeDecodeError as error:
+        if truncated and error.start >= len(sample) - 3:
+            # a multibyte character cut off at the end of the sample
+            text = sample[: error.start].decode(encoding)
+        else:
+            encoding = "latin-1"
+            text = sample.decode(encoding)
+    lines = text.splitlines()
+    if truncated and len(lines) > 1:
+        lines = lines[:-1]  # possibly cut off
+    lines = lines[skip_rows:]
+
+    # blank and comment lines before the table
+    lead = 0
+    comment_names = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            lead += 1
+        elif comment and stripped.startswith(comment):
+            comment_names = stripped[len(comment) :].strip()
+            lead += 1
+        else:
+            break
+    data = [
+        line
+        for line in lines[lead:]
+        if line.strip() and not (comment and line.strip().startswith(comment))
+    ][:_TEXT_SNIFF_ROWS]
+    if not data:
+        raise FileFormatError(f"{path} contains no table.")
+
+    rows = data[1:] if len(data) > 1 else data  # without a header row
+    if decimal is None:
+        decimal = _text_guess_decimal(rows)
+    if delimiter is None:
+        delimiter = _text_guess_delimiter(rows, decimal)
+        if delimiter is None and len(data) > 1:
+            # the header row alone may contain the delimiter (e.g., one
+            # data column); otherwise whitespace
+            delimiter = _text_guess_delimiter(data[:1], decimal)
+    elif delimiter.isspace() and delimiter != "\t":
+        delimiter = None  # any run of whitespace
+
+    first = _text_split(data[0], delimiter)
+    numeric_first = all(_text_is_number(f, decimal) for f in first)
+    # names in the last comment line before the table, e.g., written by
+    # numpy.savetxt(header=...)
+    if comment_names is not None:
+        comment_names = _text_split(comment_names, delimiter)
+        if len(comment_names) != len(first):
+            comment_names = None
+    names = None
+    if header is None:
+        header = not numeric_first or comment_names is not None
+    if header and numeric_first and comment_names is not None:
+        names = comment_names
+    elif not header:
+        names = [f"column_{i + 1}" for i in range(len(first))]
+    return {
+        "encoding": encoding,
+        "delimiter": delimiter,
+        "decimal": decimal,
+        "header": bool(header),
+        "names": names,
+        "skiprows": skip_rows + lead,
+        "comment": comment or None,
+    }
+
+
+def _read_text(
+    path: str, layout: dict, nrows: int | None = None
+) -> pd.DataFrame:
+    """Read the text table ``path`` as described by ``layout`` (see
+    ``_text_layout``)."""
+    delimiter = layout["delimiter"]
+    kwargs = {}
+    if delimiter is None:
+        kwargs["sep"] = r"\s+"
+    else:
+        kwargs["sep"] = delimiter
+        kwargs["skipinitialspace"] = True
+    if layout["names"] is not None:
+        kwargs["names"] = layout["names"]
+        kwargs["header"] = None
+    else:
+        kwargs["header"] = 0
+    try:
+        table = pd.read_csv(
+            path,
+            skiprows=layout["skiprows"],
+            comment=layout["comment"],
+            decimal=layout["decimal"],
+            encoding=layout["encoding"],
+            nrows=nrows,
+            index_col=False,
+            **kwargs,
+        )
+    except (pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+        raise FileFormatError(
+            f"Could not read the table in {path}: {error}"
+        ) from error
+    table.columns = [str(name).strip() for name in table.columns]
+    # an empty column of a trailing delimiter
+    unnamed = [
+        name
+        for name in table.columns
+        if name.startswith("Unnamed: ") and table[name].isna().all()
+    ]
+    return table.drop(columns=unnamed)
+
+
+def read_text_table(
+    path: str,
+    *,
+    delimiter: str | None = None,
+    header: bool | None = None,
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    comment: str | None = "#",
+    nrows: int | None = None,
+) -> pd.DataFrame:
+    """Read a text table of localizations (``.csv``, ``.tsv``, ``.txt``,
+    ...) as written by any software, see ``import_text``.
+
+    Parameters
+    ----------
+    path : str
+        The path to the text file.
+    delimiter : str or None, optional
+        The delimiter between the columns, e.g., ``","``, ``"\\t"`` or
+        ``";"``; ``" "`` splits at any run of whitespace. None guesses
+        it from the first rows: a comma, tab, semicolon or ``|`` found
+        equally often in every row, otherwise whitespace. Default is
+        None.
+    header : bool or None, optional
+        Whether the first row of the table holds the column names.
+        Without them, the columns are named ``column_1``, ``column_2``,
+        and so on. None guesses it: the first row holds names if any of
+        its fields is not a number. Names in a comment line right before
+        the table (e.g., ``# x y z``, written by ``numpy.savetxt``) are
+        used if the first row holds numbers. Default is None.
+    skip_rows : int, optional
+        Number of lines at the start of the file to ignore, e.g., a
+        title. Blank lines and comment lines before the table are
+        ignored anyway. Default is 0.
+    decimal : str or None, optional
+        The decimal separator, ``"."`` or ``","``. None guesses it: a
+        comma if numbers look like ``1,5`` and the table has another
+        delimiter. Default is None.
+    comment : str or None, optional
+        Lines starting with this character are ignored. Default is
+        ``"#"``.
+    nrows : int or None, optional
+        Number of rows to read, e.g., for a preview; None reads all.
+        Default is None.
+
+    Returns
+    -------
+    table : pd.DataFrame
+        The table with its column names (stripped of surrounding
+        whitespace).
+
+    Raises
+    ------
+    FileFormatError
+        If the file contains no table or the table cannot be read.
+    """
+    _check_path_length(path)
+    layout = _text_layout(
+        path,
+        delimiter=delimiter,
+        header=header,
+        skip_rows=skip_rows,
+        decimal=decimal,
+        comment=comment,
+    )
+    return _read_text(path, layout, nrows=nrows)
+
+
+def _text_numeric(table: pd.DataFrame, name: str, path: str) -> np.ndarray:
+    """Column ``name`` of a text table as float64 values, or a
+    FileFormatError naming the column if it holds anything but
+    numbers."""
+    values = table[name]
+    if not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(
+        values
+    ):
+        try:
+            values = pd.to_numeric(values)
+        except (ValueError, TypeError) as error:
+            raise FileFormatError(
+                f"Column '{name}' of {path} does not hold numbers ({error})."
+            ) from error
+    return values.to_numpy(dtype=np.float64)
+
+
+def _text_check_values(values: dict) -> dict[str, float]:
+    """``values`` of ``import_text`` as floats, or a ValueError for a
+    Picasso column that takes no value or a value it cannot have: a
+    frame must be a whole number >= 0, a precision positive."""
+    checked = {}
+    for field, value in values.items():
+        if field not in TEXT_VALUE_FIELDS:
+            raise ValueError(
+                f"One value for all localizations can be given for "
+                f"{', '.join(TEXT_VALUE_FIELDS)}, not for {field!r}."
+            )
+        if isinstance(value, bool):
+            raise ValueError(f"The value of {field!r} must be a number.")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"The value of {field!r} must be a number, not {value!r}."
+            ) from error
+        if field == "frame":
+            if not (
+                np.isfinite(value) and value >= 0 and value == round(value)
+            ):
+                raise ValueError(
+                    f"The frame must be a whole number >= 0, not {value:g}."
+                )
+        elif not (np.isfinite(value) and value > 0):
+            raise ValueError(
+                f"The localization precision {field!r} must be positive, "
+                f"not {value:g}."
+            )
+        checked[field] = value
+    return checked
+
+
+def _text_check_mapping(
+    columns: dict[str, str],
+    values: dict[str, float],
+    units: dict[str, str],
+    names: Sequence[str],
+    path: str,
+) -> None:
+    """Raise a ValueError for a column mapping, values or units that
+    ``import_text`` cannot use, a FileFormatError for columns the
+    table does not have or required Picasso columns given neither a
+    column nor a value."""
+    unknown = [field for field in columns if field not in TEXT_IMPORT_FIELDS]
+    if unknown:
+        raise ValueError(
+            f"Unknown Picasso column(s) {', '.join(map(repr, unknown))}; "
+            f"columns can be mapped onto {', '.join(TEXT_IMPORT_FIELDS)}."
+        )
+    for field, unit in units.items():
+        if field not in TEXT_LENGTH_FIELDS:
+            raise ValueError(
+                f"A unit was given for {field!r}, which is not a length; "
+                f"units apply to {', '.join(TEXT_LENGTH_FIELDS)}."
+            )
+        if unit not in TEXT_LENGTH_UNITS:
+            raise ValueError(
+                f"Unknown unit {unit!r} of {field!r}; use one of "
+                f"{', '.join(TEXT_LENGTH_UNITS)}."
+            )
+    missing = [
+        field
+        for field in TEXT_REQUIRED_FIELDS
+        if field not in columns and field not in values
+    ]
+    if missing:
+        can_take_value = [f for f in missing if f in TEXT_VALUE_FIELDS]
+        hint = ""
+        if can_take_value:
+            hint = (
+                f" If the file has no column for {', '.join(can_take_value)}, "
+                "give one value for all localizations instead."
+            )
+        raise FileFormatError(
+            f"No column of {path} was given (or recognized) for "
+            f"{', '.join(missing)}, which Picasso requires.{hint} Columns of "
+            f"the file: {', '.join(map(str, names))}."
+        )
+    absent = [name for name in columns.values() if name not in names]
+    if absent:
+        raise FileFormatError(
+            f"{path} has no column(s) {', '.join(map(repr, absent))}. "
+            f"Columns of the file: {', '.join(map(str, names))}."
+        )
+
+
+def import_text(
+    path: str,
+    *,
+    pixelsize: float,
+    columns: dict[str, str] | None = None,
+    values: dict[str, float] | None = None,
+    units: dict[str, str] | None = None,
+    first_frame: int = 0,
+    delimiter: str | None = None,
+    header: bool | None = None,
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    comment: str | None = "#",
+    keep_other_columns: bool = True,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Import localizations from a text table (``.csv``, ``.tsv``,
+    ``.txt``, ...) written by any software, mapping its columns onto
+    Picasso's.
+
+    Each Picasso column of ``TEXT_IMPORT_FIELDS`` (``frame``, ``x``,
+    ``y``, ``z``, ``lpx``, ``lpy``, ``lpz``, ``photons``, ``bg``,
+    ``sx``, ``sy``, ``group``) can be taken from one column of the
+    table. ``frame``, ``x``, ``y``, ``lpx`` and ``lpy``
+    (``TEXT_REQUIRED_FIELDS``) are required; a table without a column for
+    ``frame``, ``lpx`` or ``lpy`` takes one value for all localizations
+    from ``values`` instead (e.g., the median precision of the data).
+    Without ``columns``, the mapping is detected from the column names,
+    see ``guess_text_columns``. Lengths (``TEXT_LENGTH_FIELDS``) are
+    converted to nm from their unit: nm, um or camera pixels (``px``,
+    multiplied by ``pixelsize``). The other columns are taken as they
+    are, i.e., ``photons`` and ``bg`` should be in photons (``bg`` per
+    camera pixel). Of the optional columns, ``sx`` takes ``sy`` and
+    vice versa if only one is mapped; the others are omitted if not
+    mapped.
+
+    Localization precisions must be positive: rows whose ``lpx``,
+    ``lpy`` or ``lpz`` is 0 or negative (e.g., failed fits) are dropped,
+    as are rows with missing values in a mapped column; both are logged
+    as a warning and counted in the metadata.
+
+    With ``keep_other_columns``, the numeric columns of the table that
+    are not mapped are kept as extra columns, with their names sanitized
+    to valid identifiers (e.g., ``"uncertainty_z [nm]"`` ->
+    ``uncertainty_z_nm``); columns with missing values are left out, so
+    that no localization is lost for an unused column, as are columns
+    named like a Picasso column (e.g., an unmapped ``z``), which would
+    be taken for it. Rows with missing
+    values in a mapped column are dropped (see above).
+    Localizations at negative coordinates are kept, the field of view is
+    extended instead (see ``lib.fit_canvas``). The localizations are
+    sorted by frame.
+
+    Parameters
+    ----------
+    path : str
+        The path to the text file.
+    pixelsize : float
+        Camera pixel size in nm: recorded in the metadata, used to
+        derive the field of view (``Width`` and ``Height``, camera
+        pixels) from the coordinates and to convert columns in camera
+        pixels.
+    columns : dict or None, optional
+        Picasso column -> column name of the table, e.g.,
+        ``{"frame": "Frame", "x": "X (nm)", "y": "Y (nm)"}``. Tables
+        without column names (see ``header``) have the columns
+        ``column_1``, ``column_2``, ... The same column may be given for
+        several Picasso columns, e.g., one precision for ``lpx`` and
+        ``lpy``. None detects the mapping from the column names. Default
+        is None.
+    values : dict or None, optional
+        One value for all localizations of a required Picasso column
+        the table lacks (``TEXT_VALUE_FIELDS``), e.g.,
+        ``{"frame": 0, "lpx": 10.0, "lpy": 10.0}``: ``frame`` a whole
+        number >= 0 (Picasso's frame, ``first_frame`` does not apply),
+        ``lpx``/``lpy`` positive, in their unit (``units``, nm by
+        default). A value replaces a detected column; giving both a
+        column (``columns``) and a value for the same Picasso column is
+        an error. Default is None.
+    units : dict or None, optional
+        Picasso length column -> unit (``"nm"``, ``"um"`` or ``"px"``).
+        Length columns not given here take the unit in their column name
+        (e.g., ``"x [um]"``, ``"X (px)"``, ``"xnm"``), nm otherwise;
+        values are in nm unless given here. Default is None.
+    first_frame : int, optional
+        The number of the first camera frame in the table, i.e., 0 if
+        its frames count from 0 (Picasso, PyME, DECODE), 1 if from 1
+        (ThunderSTORM, SMAP); it is subtracted from ``frame``. Default
+        is 0.
+    delimiter, header, skip_rows, decimal, comment
+        How to read the table, see ``read_text_table``. By default, the
+        delimiter, the decimal separator and whether the first row holds
+        column names are detected.
+    keep_other_columns : bool, optional
+        Whether to keep the numeric columns that are not mapped. Default
+        is True.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The localizations, lengths in nm.
+    info : list of dicts
+        Minimal metadata, including the column mapping (``"Columns"``),
+        the values given for all localizations (``"Values"``), the units
+        of the length columns and values (``"Units"``) and the number of
+        the first frame (``"First frame"``).
+
+    Raises
+    ------
+    FileFormatError
+        If the table cannot be read, has neither a column nor a value for
+        a required Picasso column (none given or detected), lacks a given
+        column, holds anything but numbers in a mapped column, has frames
+        that are not whole numbers or lie before ``first_frame``, groups
+        that are not whole numbers, or no localizations (e.g., no
+        positive precision).
+    ValueError
+        If ``columns``, ``values`` or ``units`` name an unknown Picasso
+        column or unit, ``values`` hold a frame that is no whole number
+        >= 0 or a precision that is not positive, a Picasso column has
+        both a column and a value, or ``pixelsize`` is not positive.
+    """
+    return _import_text(
+        path,
+        step="text2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        first_frame=first_frame,
+        delimiter=delimiter,
+        header=header,
+        skip_rows=skip_rows,
+        decimal=decimal,
+        comment=comment,
+        keep_other_columns=keep_other_columns,
+    )
+
+
+def _import_text(
+    path: str,
+    *,
+    step: str,
+    pixelsize: float,
+    columns: dict[str, str] | None = None,
+    values: dict[str, float] | None = None,
+    units: dict[str, str] | None = None,
+    first_frame: int = 0,
+    delimiter: str | None = None,
+    header: bool | None = None,
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    comment: str | None = "#",
+    keep_other_columns: bool = True,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """``import_text`` recording ``step`` as the metadata step (e.g.,
+    ``"vutara2hdf"`` for ``import_vutara``)."""
+    _check_path_length(path)
+    pixelsize = float(pixelsize)
+    if not np.isfinite(pixelsize) or pixelsize <= 0:
+        raise ValueError(f"pixelsize must be positive, not {pixelsize}.")
+    layout = _text_layout(
+        path,
+        delimiter=delimiter,
+        header=header,
+        skip_rows=skip_rows,
+        decimal=decimal,
+        comment=comment,
+    )
+    table = _read_text(path, layout)
+    names = list(table.columns)
+
+    constants = _text_check_values(dict(values or {}))
+    if columns is None:
+        columns, guessed_units = guess_text_columns(names)
+        # a value replaces a detected column
+        for field in constants:
+            columns.pop(field, None)
+            guessed_units.pop(field, None)
+    else:
+        columns = {field: str(name) for field, name in columns.items()}
+        guessed_units = {}
+        both = [field for field in constants if field in columns]
+        if both:
+            raise ValueError(
+                f"Both a column and a value were given for "
+                f"{', '.join(both)}; give one of them."
+            )
+    units = dict(units or {})
+    units = {
+        field: ("um" if unit in ("µm", "μm") else unit)
+        for field, unit in units.items()
+    }
+    _text_check_mapping(columns, constants, units, names, path)
+    for field, name in columns.items():
+        if field in TEXT_LENGTH_FIELDS and field not in units:
+            units[field] = (
+                guessed_units.get(field) or _text_column_key(name)[1] or "nm"
+            )
+    for field in constants:
+        if field in TEXT_LENGTH_FIELDS:
+            units.setdefault(field, "nm")
+    units = {
+        f: units[f]
+        for f in TEXT_LENGTH_FIELDS
+        if f in columns or f in constants
+    }
+
+    n_rows = len(table)
+    arrays = {
+        field: _text_numeric(table, name, path)
+        for field, name in columns.items()
+    }
+    for field, value in constants.items():
+        arrays[field] = np.full(n_rows, value)
+    # rows with missing values in a mapped column
+    finite = np.ones(n_rows, dtype=bool)
+    for array in arrays.values():
+        finite &= np.isfinite(array)
+    n_missing = int(n_rows - finite.sum())
+    # rows with a precision of 0 or below, which Picasso cannot use
+    positive = finite.copy()
+    for field in ("lpx", "lpy", "lpz"):
+        if field in arrays:
+            with np.errstate(invalid="ignore"):
+                positive &= arrays[field] > 0
+    n_not_positive = int(finite.sum() - positive.sum())
+    keep = positive
+    if n_missing:
+        _log.warning(
+            "%d of %d rows of %s were not imported: they lack values in "
+            "the column(s) used for Picasso's columns.",
+            n_missing,
+            n_rows,
+            path,
+        )
+    if n_not_positive:
+        _log.warning(
+            "%d of %d rows of %s were not imported: their localization "
+            "precision is 0 or negative.",
+            n_not_positive,
+            n_rows,
+            path,
+        )
+    if n_missing or n_not_positive:
+        arrays = {field: array[keep] for field, array in arrays.items()}
+    n = int(keep.sum())
+    if not n:
+        reason = (
+            " (no row has a positive localization precision)"
+            if n_not_positive
+            else ""
+        )
+        raise FileFormatError(f"{path} contains no localizations{reason}.")
+
+    factors = {"nm": 1.0, "um": 1000.0, "px": pixelsize}
+    data = {}
+    if "frame" in constants:  # Picasso's frame
+        data["frame"] = arrays["frame"].astype(np.uint32)
+    else:
+        frames = arrays["frame"] - first_frame
+        if not np.array_equal(frames, np.round(frames)):
+            raise FileFormatError(
+                f"Column '{columns['frame']}' of {path} holds frames that "
+                "are not whole numbers; is it a time rather than the "
+                "frame number?"
+            )
+        if frames.min() < 0:
+            raise FileFormatError(
+                f"Column '{columns['frame']}' of {path} holds frame "
+                f"{int(frames.min() + first_frame)}, before the first frame "
+                f"({first_frame}). Do its frames count from "
+                f"{int(frames.min() + first_frame)}?"
+            )
+        data["frame"] = frames.astype(np.uint32)
+    for field in ("x", "y", "z", "lpx", "lpy", "lpz"):
+        if field in arrays:
+            data[field] = arrays[field] * factors[units[field]]
+    # optional PSF widths: one for both if only one is mapped
+    sigmas = [f for f in ("sx", "sy") if f in arrays]
+    for field in ("sx", "sy") if sigmas else ():
+        source = field if field in arrays else sigmas[0]
+        data[field] = arrays[source] * factors[units[source]]
+    for field in ("photons", "bg"):
+        if field in arrays:
+            data[field] = arrays[field]
+    if "group" in arrays:
+        groups = arrays["group"]
+        if not np.array_equal(groups, np.round(groups)):
+            raise FileFormatError(
+                f"Column '{columns['group']}' of {path} holds groups that "
+                "are not whole numbers."
+            )
+        data["group"] = groups.astype(np.int32)
+    locs = pd.DataFrame(
+        {
+            name: (
+                array
+                if name in ("frame", "group")
+                else array.astype(np.float32)
+            )
+            for name, array in data.items()
+        }
+    )
+
+    skipped = []
+    if keep_other_columns:
+        used = set(columns.values())
+        for name in names:
+            if name in used:
+                continue
+            column = table[name]
+            if not pd.api.types.is_numeric_dtype(column):
+                continue
+            if pd.api.types.is_bool_dtype(column):
+                column = column.astype(np.uint8)
+            column = column.to_numpy()[keep]
+            if column.dtype.kind == "f" and not np.isfinite(column).all():
+                skipped.append(name)
+                continue
+            new_name = _sanitize_column_name(name)
+            # a column named like a Picasso column that was not mapped
+            # onto it (e.g., "z" of 2D data) would be taken for it
+            if new_name in locs.columns or new_name in TEXT_IMPORT_FIELDS:
+                skipped.append(name)
+                continue
+            if column.dtype.kind == "f":
+                column = column.astype(np.float32)
+            locs[new_name] = column
+    locs.sort_values(by="frame", kind="stable", inplace=True)
+    locs.reset_index(drop=True, inplace=True)
+
+    img_info = lib.step_info(step)
+    img_info["File"] = path
+    img_info["Frames"] = int(locs["frame"].max()) + 1
+    img_info["Width"] = _canvas_pixels(locs["x"], pixelsize)
+    img_info["Height"] = _canvas_pixels(locs["y"], pixelsize)
+    img_info["Pixelsize"] = pixelsize
+    img_info["Columns"] = dict(columns)
+    if constants:
+        img_info["Values"] = {
+            field: (int(value) if field == "frame" else value)
+            for field, value in constants.items()
+        }
+    img_info["Units"] = units
+    img_info["First frame"] = int(first_frame)
+    img_info["Delimiter"] = (
+        "whitespace" if layout["delimiter"] is None else layout["delimiter"]
+    )
+    img_info["Decimal separator"] = layout["decimal"]
+    if not layout["header"]:
+        img_info["Header"] = False
+    if skip_rows:
+        img_info["Skipped rows"] = int(skip_rows)
+    if n_missing:
+        img_info["Rows without values"] = n_missing
+    if n_not_positive:
+        img_info["Localizations with precision <= 0"] = n_not_positive
+    if skipped:
+        img_info["Columns not imported"] = skipped
+    info = [img_info]
+    # localizations at negative coordinates are kept
+    lib.fit_canvas([locs], [info])
+    return locs, info
+
+
+def is_thunderstorm_file(path: str) -> bool:
+    """Whether ``path`` is a ThunderSTORM ``.csv`` file that
+    ``import_ts`` reads, i.e., has all of its 2D or 3D columns (e.g.,
+    ``x [nm]``, ``intensity [photon]``, ``uncertainty_xy [nm]``).
+
+    Parameters
+    ----------
+    path : str
+        Path to a file.
+
+    Returns
+    -------
+    bool
+        True for a ThunderSTORM ``.csv`` file with every column
+        ``import_ts`` needs.
+    """
+    if not path.lower().endswith(".csv"):
+        return False
+    try:
+        names = set(pd.read_csv(path, nrows=0).columns)
+    except Exception:  # noqa: BLE001 - not a readable csv
+        return False
+    return set(_TS_COLUMNS) <= names or set(_TS_COLUMNS_3D) <= names
+
+
+def _csv_columns(path: str) -> list[str] | None:
+    """Column names in the first row of the comma-separated file
+    ``path`` (stripped of whitespace and quotes), None if it cannot be
+    read."""
+    try:
+        names = pd.read_csv(path, nrows=0, encoding="utf-8-sig").columns
+    except Exception:  # noqa: BLE001 - not a readable csv
+        return None
+    return [str(name).strip() for name in names]
+
+
+def _vendor_table_options() -> dict:
+    """Keywords of ``_import_text`` for the comma-separated tables with a
+    header row written by microscope software (Vutara SRX, Abbelight
+    NEO)."""
+    return {
+        "delimiter": ",",
+        "header": True,
+        "skip_rows": 0,
+        "decimal": ".",
+        "comment": None,
+        "keep_other_columns": True,
+    }
+
+
+def _vendor_precision(
+    columns: dict, names: list[str], lpx: str, lpy: str, precision, path
+) -> dict:
+    """Map ``lpx``/``lpy`` onto the precision columns ``lpx`` and
+    ``lpy`` of a vendor table (one for both if only one exists), or
+    return them as one value for all localizations (``precision``);
+    MissingPrecisionError without either."""
+    found = [name for name in (lpx, lpy) if name in names]
+    if found:
+        columns["lpx"] = lpx if lpx in names else found[0]
+        columns["lpy"] = lpy if lpy in names else found[0]
+        return {}
+    if precision is None:
+        raise MissingPrecisionError(
+            f"{path} stores no localization precision ({lpx}, {lpy}). "
+            "Give one value for all localizations (nm)."
+        )
+    return {"lpx": precision, "lpy": precision}
+
+
+# Bruker Vutara (SRX software) exports localizations ("particles") as a
+# comma-separated table with one header row. The columns differ between
+# SRX versions and export paths, so they are found by name. Lengths are
+# in nm (without units in the names). ``frame`` restarts at every z-step
+# and cycle; ``image-ID`` is the running camera frame (from 0). Several
+# probes (dyes) share one file, told apart by ``probe`` (``vis-probe`` in
+# newer exports), 0, 1, ... Background and amplitude are in camera
+# counts (ADU), not photons.
+
+#: Columns that identify a Vutara SRX particles ``.csv`` file.
+_VUTARA_COLUMNS = ("image-ID", "x", "y", "photon-count")
+
+#: Columns of a Vutara file that hold the probe (channel) index.
+_VUTARA_PROBE_COLUMNS = ("probe", "vis-probe")
+
+
+def _vutara_is_3d(path: str) -> bool:
+    """Whether the ``z`` column of the Vutara file ``path`` holds any
+    value but 0, i.e., the data is 3D (2D data gets neither ``z`` nor
+    ``lpz``, as SRX writes 0 for both)."""
+    z = pd.read_csv(path, usecols=["z"], encoding="utf-8-sig")["z"]
+    z = pd.to_numeric(z, errors="coerce").to_numpy(dtype=np.float64)
+    return bool(np.any(np.nan_to_num(z) != 0))
+
+
+def is_vutara_file(path: str) -> bool:
+    """Whether ``path`` is a localization (particles) ``.csv`` file
+    exported by Bruker's Vutara SRX software, recognized by its columns
+    ``image-ID``, ``x``, ``y`` and ``photon-count``.
+
+    Parameters
+    ----------
+    path : str
+        Path to a file.
+
+    Returns
+    -------
+    bool
+        True for a Vutara SRX ``.csv`` file.
+    """
+    if not path.lower().endswith(".csv"):
+        return False
+    names = _csv_columns(path)
+    return names is not None and set(_VUTARA_COLUMNS) <= set(names)
+
+
+def import_vutara(
+    path: str, pixelsize: float, *, precision: float | None = None
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Import localizations exported by Bruker's Vutara SRX software (a
+    particles ``.csv`` file). Experimental, see Warnings.
+
+    SRX writes one row per localization with lengths in nm. Its columns
+    differ between SRX versions and are found by name:
+
+    - ``frame``: ``image-ID``, the running camera frame (from 0). SRX's
+      own ``frame`` column restarts at every z-step and cycle; it is not
+      kept, as it would clash with Picasso's ``frame``.
+    - ``x``, ``y``, ``z``: ``x``, ``y``, ``z`` (nm). ``z`` includes the
+      position of the z-step; it is omitted (with ``lpz``) if all values
+      are 0, i.e., for 2D data.
+    - ``lpx``, ``lpy``, ``lpz``: ``precisionx``, ``precisiony``,
+      ``precisionz`` (nm). A file without them needs ``precision``.
+    - ``photons``: ``photon-count``.
+    - Not set: ``bg`` (SRX's ``background11``, ... are in camera counts,
+      not photons) and ``sx``, ``sy`` (SRX's ``psfx``, ``psfy``, ``psfz``
+      are shifts of the calibration PSF, not widths).
+
+    All other numeric columns are kept as extra columns with sanitized
+    names, e.g., ``probe`` (``vis-probe`` of newer exports is renamed
+    ``probe``), ``valid`` and ``fiducial`` (1 for fiducial markers),
+    ``cluster_ID`` (0: not in a cluster), ``particle_ID`` (track, -1: not
+    in one), ``z_step``, ``cycle``, ``photon_count11``, ``background11``
+    and so on. Localizations whose precision is not positive are dropped
+    (logged). Several probes in one file can be split with
+    ``split_vutara_channels``.
+
+    Parameters
+    ----------
+    path : str
+        The path to the Vutara ``.csv`` file.
+    pixelsize : float
+        Camera pixel size in nm, recorded in the metadata; the field of
+        view (``Width`` and ``Height``, camera pixels) is derived from
+        the coordinates with it.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision. Default is None.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The localizations (lengths in nm).
+    info : list of dicts
+        Minimal metadata, including the columns used (``"Columns"``).
+
+    Raises
+    ------
+    FileFormatError
+        If the file cannot be read or lacks ``image-ID``, ``x`` or
+        ``y``.
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
+    ValueError
+        If ``precision`` is not positive.
+
+    Warnings
+    --------
+    Experimental. Bruker does not publish the file format; this importer
+    is based on Bruker's description of the columns and a few public
+    example files, not on files verified by the Picasso developers.
+    Check the imported localizations and report problems at
+    https://github.com/jungmannlab/picasso/issues.
+    """
+    _check_path_length(path)
+    precision = _check_precision(precision)
+    names = _csv_columns(path)
+    if names is None:
+        raise FileFormatError(f"Could not read the table in {path}.")
+    missing = [n for n in ("image-ID", "x", "y") if n not in names]
+    if missing:
+        raise FileFormatError(
+            f"Vutara file {path} lacks the column(s) {', '.join(missing)}."
+        )
+    columns = {"frame": "image-ID", "x": "x", "y": "y"}
+    if "z" in names and _vutara_is_3d(path):
+        columns["z"] = "z"
+    values = _vendor_precision(
+        columns, names, "precisionx", "precisiony", precision, path
+    )
+    if "z" in columns and "precisionz" in names:
+        columns["lpz"] = "precisionz"
+    if "photon-count" in names:
+        columns["photons"] = "photon-count"
+    units = {
+        f: "nm" for f in TEXT_LENGTH_FIELDS if f in columns or f in values
+    }
+    locs, info = _import_text(
+        path,
+        step="vutara2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        **_vendor_table_options(),
+    )
+    if "vis_probe" in locs.columns and "probe" not in locs.columns:
+        locs = locs.rename(columns={"vis_probe": "probe"})
+    return locs, info
+
+
+def split_vutara_channels(
+    path: str, locs: pd.DataFrame, info: list[dict]
+) -> list[tuple[str, pd.DataFrame, list[dict]]]:
+    """Split localizations imported with ``import_vutara`` into one
+    channel per probe (SRX's ``probe`` or ``vis-probe`` column).
+
+    Parameters
+    ----------
+    path : str
+        The path to the Vutara file the localizations were imported
+        from.
+    locs : pd.DataFrame
+        Localizations returned by ``import_vutara``.
+    info : list of dicts
+        Metadata returned by ``import_vutara``.
+
+    Returns
+    -------
+    channels : list of tuples
+        ``(path, locs, info)`` per channel, sorted by probe. With a
+        single probe, the input is returned (without a constant
+        ``probe`` column). Otherwise, each channel's path is
+        ``<base>_probe<k><ext>``, its localizations do not contain the
+        ``probe`` column and its metadata is a copy of ``info`` with the
+        probe added (``"Vutara probe"``).
+    """
+    if "probe" not in locs.columns:
+        return [(path, locs, info)]
+    parts = _split_by_column(locs, "probe")
+    if len(parts) == 1:
+        return [(path, parts[0][1], info)]
+    base, ext = os.path.splitext(path)
+    channels = []
+    for value, channel_locs in parts:
+        channel_info = copy.deepcopy(info)
+        channel_info[-1]["Vutara probe"] = int(value)
+        channels.append(
+            (f"{base}_probe{value}{ext}", channel_locs, channel_info)
+        )
+    return channels
+
+
+# Abbelight's NEO Analysis software exports localizations as a
+# comma-separated table with a quoted header row, lengths in nm (units
+# in the names, as ThunderSTORM's). Each color of a spectral demixing
+# (SAFe 360) is a file of its own (``..._demixed_w1.csv``, ...); there is
+# no channel column, only the photon ratio of the two cameras
+# (``ratio_demixing``). 3D files add ``z [nm]`` (and, for DAISY, ``z_SAF
+# [nm]``, ``z_Astigm [nm]``, ...).
+
+#: Columns that only Abbelight NEO writes; one of them, together with
+#: ``frame``, ``x [nm]`` and ``y [nm]``, identifies a NEO ``.csv`` file
+#: (which otherwise uses ThunderSTORM's column names).
+_ABBELIGHT_COLUMNS = (
+    "amplitude [photon]",
+    "ratio_demixing",
+    "intDemixing [photon]",
+    "ratio_SAF [photon]",
+    "z_SAF [nm]",
+    "z_Astigm [nm]",
+)
+
+
+def is_abbelight_file(path: str) -> bool:
+    """Whether ``path`` is a localization ``.csv`` file exported by
+    Abbelight's NEO Analysis software, recognized by the columns
+    ``frame``, ``x [nm]``, ``y [nm]`` and one that only NEO writes
+    (e.g., ``amplitude [photon]`` or ``ratio_demixing``).
+
+    Parameters
+    ----------
+    path : str
+        Path to a file.
+
+    Returns
+    -------
+    bool
+        True for an Abbelight NEO ``.csv`` file.
+    """
+    if not path.lower().endswith(".csv"):
+        return False
+    names = _csv_columns(path)
+    if names is None or not {"frame", "x [nm]", "y [nm]"} <= set(names):
+        return False
+    return any(name in names for name in _ABBELIGHT_COLUMNS) or any(
+        name.endswith("_AST [nm]") for name in names
+    )
+
+
+def import_abbelight(
+    path: str, pixelsize: float, *, precision: float | None = None
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Import localizations exported by Abbelight's NEO Analysis
+    software (a ``.csv`` coordinate table, e.g., ``CoordTable2D.csv`` or
+    a demixed color ``..._demixed_w1.csv``). Experimental, see Warnings.
+
+    NEO writes lengths in nm, with ThunderSTORM's column names:
+
+    - ``frame``: ``frame``, as it is (NEO counts frames from 0).
+    - ``x``, ``y``, ``z``: ``x [nm]``, ``y [nm]``, ``z [nm]``.
+    - ``lpx``, ``lpy``: ``uncertainty_xy [nm]`` (or ``uncertainty_x
+      [nm]``/``uncertainty_y [nm]``); a file without it needs
+      ``precision``. ``lpz``: ``uncertainty_z [nm]``, if present.
+    - ``photons``: ``intensity [photon]``.
+    - ``bg``: ``offset [photon]``.
+    - ``sx``, ``sy``: ``sigma_x [nm]``/``sigma_y [nm]``, else ``sigma1
+      [nm]``/``sigma2 [nm]``, else ``sigma [nm]`` for both.
+
+    All other numeric columns are kept as extra columns with sanitized
+    names, e.g., ``id``, ``amplitude_photon``, ``bkgstd_photon``,
+    ``ratio_demixing`` (photon ratio of the two cameras of a spectral
+    demixing), ``z_SAF_nm``. Each color of a spectral demixing is a file
+    of its own. Unlike ``import_ts``, the frames and photons are kept as
+    they are. Localizations whose precision is not positive are dropped
+    (logged).
+
+    Parameters
+    ----------
+    path : str
+        The path to the NEO ``.csv`` file.
+    pixelsize : float
+        Camera pixel size in nm, recorded in the metadata; the field of
+        view (``Width`` and ``Height``, camera pixels) is derived from
+        the coordinates with it.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision. Default is None.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The localizations (lengths in nm).
+    info : list of dicts
+        Minimal metadata, including the columns used (``"Columns"``).
+
+    Raises
+    ------
+    FileFormatError
+        If the file cannot be read or lacks ``frame``, ``x [nm]`` or
+        ``y [nm]``.
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
+    ValueError
+        If ``precision`` is not positive.
+
+    Warnings
+    --------
+    Experimental. Abbelight does not publish the file format; this
+    importer is based on a few public example files (2D only; the 3D
+    column names come from third-party code), not on files verified by
+    the Picasso developers. Check the imported localizations and report
+    problems at https://github.com/jungmannlab/picasso/issues.
+    """
+    _check_path_length(path)
+    precision = _check_precision(precision)
+    names = _csv_columns(path)
+    if names is None:
+        raise FileFormatError(f"Could not read the table in {path}.")
+    missing = [n for n in ("frame", "x [nm]", "y [nm]") if n not in names]
+    if missing:
+        raise FileFormatError(
+            f"Abbelight NEO file {path} lacks the column(s) "
+            f"{', '.join(missing)}."
+        )
+    columns = {"frame": "frame", "x": "x [nm]", "y": "y [nm]"}
+    if "z [nm]" in names:
+        columns["z"] = "z [nm]"
+    if "uncertainty_xy [nm]" in names:
+        values = _vendor_precision(
+            columns,
+            names,
+            "uncertainty_xy [nm]",
+            "uncertainty_xy [nm]",
+            precision,
+            path,
+        )
+    else:
+        values = _vendor_precision(
+            columns,
+            names,
+            "uncertainty_x [nm]",
+            "uncertainty_y [nm]",
+            precision,
+            path,
+        )
+    if "z" in columns and "uncertainty_z [nm]" in names:
+        columns["lpz"] = "uncertainty_z [nm]"
+    if "intensity [photon]" in names:
+        columns["photons"] = "intensity [photon]"
+    if "offset [photon]" in names:
+        columns["bg"] = "offset [photon]"
+    for field, candidates in (
+        ("sx", ("sigma_x [nm]", "sigma1 [nm]", "sigma [nm]")),
+        ("sy", ("sigma_y [nm]", "sigma2 [nm]", "sigma [nm]")),
+    ):
+        for name in candidates:
+            if name in names:
+                columns[field] = name
+                break
+    units = {
+        f: "nm" for f in TEXT_LENGTH_FIELDS if f in columns or f in values
+    }
+    return _import_text(
+        path,
+        step="abbelight2hdf",
+        pixelsize=pixelsize,
+        columns=columns,
+        values=values,
+        units=units,
+        **_vendor_table_options(),
+    )
+
+
+def _check_precision(precision) -> float | None:
+    """``precision`` (nm, one value for all localizations of an
+    importer) as a float, or a ValueError if it is not positive; None
+    stays None."""
+    if precision is None:
+        return None
+    if isinstance(precision, bool):
+        raise ValueError("precision must be a number.")
+    try:
+        value = float(precision)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"precision must be a number, not {precision!r}."
+        ) from error
+    if not (np.isfinite(value) and value > 0):
+        raise ValueError(f"precision must be positive, not {value:g}.")
+    return value
+
+
+def _drop_non_positive_precision(
+    locs: pd.DataFrame, path: str
+) -> tuple[pd.DataFrame, int]:
+    """``locs`` without the localizations whose ``lpx``, ``lpy`` or
+    ``lpz`` is not positive (0, negative or missing), which Picasso
+    cannot use, and their number; logged as a warning."""
+    keep = np.ones(len(locs), dtype=bool)
+    for name in ("lpx", "lpy", "lpz"):
+        if name in locs.columns:
+            with np.errstate(invalid="ignore"):
+                keep &= locs[name].to_numpy() > 0
+    n_dropped = int(len(locs) - keep.sum())
+    if n_dropped:
+        _log.warning(
+            "%d of %d localizations of %s were not imported: their "
+            "localization precision is not positive (0, negative or "
+            "missing).",
+            n_dropped,
+            len(locs),
+            path,
+        )
+        locs = locs[keep].reset_index(drop=True)
+    return locs, n_dropped
 
 
 # SMAP (https://github.com/jries/SMAP) stores localizations in a
@@ -8148,11 +9995,13 @@ def _smap_psf_widths(loc: dict, n: int, pixelsize: float):
     return sx, sy
 
 
-def _smap_locprec(loc: dict, n: int):
+def _smap_locprec(loc: dict, n: int, precision: float | None, path: str):
     """Return ``(lpx, lpy)`` localization precision in nm.
 
     SMAP stores a single combined value (``locprecnm``); some files use
-    separate ``locprecxnm``/``locprecynm`` instead.
+    separate ``locprecxnm``/``locprecynm`` instead. A file with neither
+    takes ``precision`` for all localizations, or raises a
+    MissingPrecisionError without it.
     """
     if "locprecnm" in loc:
         lpx = loc["locprecnm"]
@@ -8160,9 +10009,13 @@ def _smap_locprec(loc: dict, n: int):
     elif "locprecxnm" in loc:
         lpx = loc["locprecxnm"]
         lpy = loc.get("locprecynm", loc["locprecxnm"])
+    elif precision is None:
+        raise MissingPrecisionError(
+            f"SMAP file {path} stores no localization precision "
+            "(locprecnm). Give one value for all localizations (nm)."
+        )
     else:
-        lpx = np.zeros(n)
-        lpy = np.zeros(n)
+        lpx = lpy = np.full(n, precision)
     return lpx, lpy
 
 
@@ -8195,13 +10048,19 @@ def _add_smap_extra_columns(loc: dict, n: int, data: dict) -> None:
 
 
 def import_smap(
-    path: str, pixelsize: float
+    path: str, pixelsize: float, *, precision: float | None = None
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Import localization data from a SMAP ``_sml.mat`` file.
 
     Fields that do not map onto predefined Picasso columns (e.g.,
     ``channel``, ``numberInGroup``) are kept as extra columns, with
     their names sanitized to valid identifiers.
+
+    ``lpx`` and ``lpy`` come from ``locprecnm`` (or ``locprecxnm`` and
+    ``locprecynm``). A file without a localization precision needs
+    ``precision``, one value for all localizations. Localizations whose
+    precision is not positive (0, negative or missing) are dropped
+    (logged as a warning), as Picasso cannot use them.
 
     Parameters
     ----------
@@ -8211,6 +10070,11 @@ def import_smap(
         Camera pixel size in nm, recorded in the metadata; the field of
         view (``Width`` and ``Height``, camera pixels) is derived from
         the coordinates with it.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision; recorded in the metadata (``"Precision (nm)"``).
+        Default is None.
 
     Returns
     -------
@@ -8219,8 +10083,18 @@ def import_smap(
         in SMAP).
     info : list of dicts
         Minimal metadata information.
+
+    Raises
+    ------
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
+    ValueError
+        If the file lacks ``xnm``, ``ynm`` or ``frame``, or
+        ``precision`` is not positive.
     """
     _check_path_length(path)
+    precision = _check_precision(precision)
     loc = _read_smap_loc(path)
     missing = [c for c in ("xnm", "ynm", "frame") if c not in loc]
     if missing:
@@ -8256,7 +10130,8 @@ def import_smap(
     bg = loc["bg"] if "bg" in loc else np.zeros(n)
     data["bg"] = np.broadcast_to(bg, (n,)).astype(np.float32)
 
-    lpx, lpy = _smap_locprec(loc, n)
+    has_precision = any(name in loc for name in ("locprecnm", "locprecxnm"))
+    lpx, lpy = _smap_locprec(loc, n, precision, path)
     data["lpx"] = np.asarray(lpx, dtype=np.float32)
     data["lpy"] = np.asarray(lpy, dtype=np.float32)
 
@@ -8266,6 +10141,7 @@ def import_smap(
     _add_smap_extra_columns(loc, n, data)
 
     locs = pd.DataFrame(data)
+    locs, n_dropped = _drop_non_positive_precision(locs, path)
     locs.sort_values(kind="quicksort", by="frame", inplace=True)
 
     img_info = lib.step_info("smap2hdf")
@@ -8274,6 +10150,10 @@ def import_smap(
     img_info["Height"] = _canvas_pixels(y, pixelsize)
     img_info["Width"] = _canvas_pixels(x, pixelsize)
     img_info["Pixelsize"] = float(pixelsize)
+    if not has_precision:
+        img_info["Precision (nm)"] = precision
+    if n_dropped:
+        img_info["Localizations with precision <= 0"] = n_dropped
 
     return locs, [img_info]
 
@@ -8636,11 +10516,14 @@ def _pyme_frames(t: np.ndarray | None, n: int) -> np.ndarray:
     return frames
 
 
-def _pyme_precisions(take: Callable, n: int, is_3d: bool) -> dict:
+def _pyme_precisions(
+    take: Callable, n: int, is_3d: bool, precision: float | None, path: str
+) -> dict:
     """``lpx``, ``lpy`` and, in 3D, ``lpz`` (float32) from the columns
     of a PyME file that ``take`` returns, see ``import_pyme``: one of
-    ``lpx`` and ``lpy`` for both if only one is present, 0 if neither
-    is."""
+    ``lpx`` and ``lpy`` for both if only one is present, ``precision``
+    if neither is (a MissingPrecisionError without it, unless the file
+    holds no localizations)."""
     lpx = take("error_x", "fitError_x0")
     lpy = take("error_y", "fitError_y0")
     if lpx is None:
@@ -8648,7 +10531,13 @@ def _pyme_precisions(take: Callable, n: int, is_3d: bool) -> dict:
     if lpy is None:
         lpy = lpx
     if lpx is None:
-        lpx = lpy = np.zeros(n)
+        if precision is None and n:
+            raise MissingPrecisionError(
+                f"PyME file {path} stores no localization precision "
+                "(error_x, error_y). Give one value for all localizations "
+                "(nm)."
+            )
+        lpx = lpy = np.full(n, precision if precision is not None else 1.0)
     precisions = {"lpx": lpx.astype(np.float32), "lpy": lpy.astype(np.float32)}
     if is_3d:
         lpz = take("error_z", "fitError_z0")
@@ -8737,7 +10626,10 @@ def _pyme_add_extra_columns(
 
 
 def import_pyme(
-    path: str, pixelsize: float | None = None
+    path: str,
+    pixelsize: float | None = None,
+    *,
+    precision: float | None = None,
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Import localization data from a PyME (python-microscopy,
     PYMEVisualize) file.
@@ -8756,7 +10648,9 @@ def import_pyme(
       zero, i.e., for 2D data, for which PYMEVisualize adds ``z = 0``.
     - ``lpx``, ``lpy``: ``error_x``/``fitError_x0``,
       ``error_y``/``fitError_y0`` (nm; one is used for both if only one
-      is present, 0 if neither is).
+      is present, ``precision`` if neither is). Localizations whose
+      precision is not positive (0, negative or missing) are dropped
+      (logged as a warning), as Picasso cannot use them.
     - ``lpz``: ``error_z``, ``fitError_z0`` (nm), 3D data only.
     - ``sx``, ``sy``: ``sigx``/``fitResults_sigmax``,
       ``sigy``/``fitResults_sigmay``, otherwise ``sig``/
@@ -8790,6 +10684,11 @@ def import_pyme(
     pixelsize : float or None, optional
         Camera pixel size in nm, used only if the file does not store
         it (``voxelsize.x``). Default is None.
+    precision : float or None, optional
+        Localization precision in nm (positive) of every localization,
+        used for ``lpx`` and ``lpy`` only if the file stores no
+        precision; recorded in the metadata (``"Precision (nm)"``).
+        Default is None.
 
     Returns
     -------
@@ -8801,11 +10700,16 @@ def import_pyme(
 
     Raises
     ------
+    MissingPrecisionError
+        If the file stores no localization precision and ``precision``
+        is not given.
     ValueError
-        If the file contains no localizations or stores no pixel size
-        and ``pixelsize`` is not given.
+        If the file contains no localizations, stores no pixel size
+        and ``pixelsize`` is not given, or ``precision`` is not
+        positive.
     """
     _check_path_length(path)
+    precision = _check_precision(precision)
     columns, metadata = _pyme_read(path)
     file_pixelsize = _pyme_pixelsize_from_metadata(metadata)
     if file_pixelsize is not None:
@@ -8845,7 +10749,11 @@ def import_pyme(
     is_3d = z is not None and bool(np.any(np.nan_to_num(z) != 0))
     if is_3d:
         data["z"] = z.astype(np.float32)  # nm in both PyME and Picasso
-    data.update(_pyme_precisions(take, n, is_3d))
+    has_precision = any(
+        name in columns
+        for name in ("error_x", "fitError_x0", "error_y", "fitError_y0")
+    )
+    data.update(_pyme_precisions(take, n, is_3d, precision, path))
 
     sx, sy, has_sigma = _pyme_sigmas(take, n, pixelsize)
     per_count = _pyme_photons_per_count(metadata)
@@ -8864,6 +10772,7 @@ def import_pyme(
     _pyme_add_extra_columns(data, columns, used)
 
     locs = pd.DataFrame(data)
+    locs, n_dropped = _drop_non_positive_precision(locs, path)
     locs.sort_values(kind="quicksort", by="frame", inplace=True)
     locs.reset_index(drop=True, inplace=True)
 
@@ -8881,6 +10790,10 @@ def import_pyme(
     img_info["Height"] = max(height, 1)
     img_info["Width"] = max(width, 1)
     img_info["Pixelsize"] = pixelsize
+    if not has_precision and n:
+        img_info["Precision (nm)"] = precision
+    if n_dropped:
+        img_info["Localizations with precision <= 0"] = n_dropped
     img_info["PyME metadata"] = {
         key: value
         for key, value in metadata.items()

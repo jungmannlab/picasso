@@ -81,9 +81,9 @@ __all__ = [
 #: transforms.
 REGISTRATION_MODEL = "channel-registration"
 
-#: How far apart matched beads may start out when registering separate bead
-#: movies of the same field, which overlap to begin with. Mirrors the radius
-#: ``picasso.localize.calibrate_lateral_transform`` has always paired at.
+#: How far apart matched beads may start out, from the seed, when
+#: registering separate bead movies of the same field. The radius
+#: ``picasso.localize.calibrate_lateral_transform`` pairs at as well.
 _BEAD_MATCH_RADIUS_PX = 40.0
 
 
@@ -1216,25 +1216,97 @@ def _validate_channel_setup(
     return split_fov, n_channels
 
 
+def _can_mirror(model: str) -> bool:
+    """Whether a registration fitted with ``model`` can represent a mirror.
+
+    A translation cannot, and :func:`picasso.transforms.estimate` fits a
+    rigid transform as a proper rotation, so a mirrored channel is out of
+    reach of both and seeding them at a mirror orientation is pointless.
+    """
+    return model not in ("translation", "rigid")
+
+
+def overlapping_channel_seeds(
+    model: str,
+    ref_xy: np.ndarray,
+    chan_xy: np.ndarray,
+    frame_shape: tuple[int, int] | None,
+) -> list[tform.Transform]:
+    """Candidate reference->channel seeds for two separate images of one
+    field.
+
+    The identity comes first: the channels of most setups overlap to begin
+    with, and :func:`register_from_point_sets` keeps the earlier seed on a
+    tie, so overlapping channels register as they would from the identity
+    alone. One seed per mirror orientation follows (see
+    :func:`flip_seed_transforms`), its translation lining up the centroids
+    of the two point sets, so that a channel which a second camera or an
+    image splitter mirrors, or which sits far off, is paired as well. A
+    translation or rigid model cannot represent a mirror, so only the
+    unmirrored centroid seed is added for those.
+
+    Parameters
+    ----------
+    model : str
+        The transform model the registration is fitted with, as in
+        :mod:`picasso.transforms`.
+    ref_xy, chan_xy : np.ndarray
+        ``(n, 2)`` ``[x, y]`` detections of the reference and of the channel,
+        pooled over all frames.
+    frame_shape : tuple or None
+        ``(height, width)`` of the frame the mirrors are taken about.
+
+    Returns
+    -------
+    seeds : list of picasso.transforms.Transform
+        To be passed as ``seed`` to :func:`register_from_point_sets`.
+    """
+    flips = flip_seed_transforms(
+        0,
+        None,
+        frame_shape,
+        np.asarray(ref_xy, dtype=np.float64).reshape(-1, 2),
+        np.asarray(chan_xy, dtype=np.float64).reshape(-1, 2),
+    )
+    if not _can_mirror(model):
+        flips = flips[:1]
+    return [tform.identity(model)] + flips
+
+
+def _pooled_xy(by_frame: dict) -> np.ndarray:
+    """All detections of a per-frame mapping in one ``(n, 2)`` array."""
+    if not by_frame:
+        return np.empty((0, 2))
+    return np.vstack(list(by_frame.values()))
+
+
 def _bead_channel_seed(
     model: str,
     regions: list | None,
     reference: int,
     channel: int,
     split_fov: bool,
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    frame_shape: tuple[int, int] | None,
 ) -> tuple:
-    """Seed transform(s) and pairing radius for one bead channel.
+    """Seed transforms and pairing radius for one bead channel.
 
-    Every mirror orientation for split-FOV, since the ROIs fix where the
-    channel sits but not how it is oriented; the identity for separate
-    overlapping bead movies, which is the assumption the single-pair bead
-    calibration has always made - a mirrored or far-displaced channel needs
-    the split-FOV form or a signal registration, which search for the
-    orientation.
+    Every mirror orientation either way. For split-FOV the ROIs fix where the
+    channel sits but not how it is oriented. Separate bead movies of the same
+    field usually overlap, so the identity is tried first and wins a tie; the
+    mirror orientations (see :func:`overlapping_channel_seeds`) recover a
+    channel that a second camera mirrors or that sits far off.
     """
     if split_fov:
         return _split_fov_flip_seeds(regions, reference, channel), None
-    return tform.identity(model), _BEAD_MATCH_RADIUS_PX
+    seeds = overlapping_channel_seeds(
+        model,
+        _pooled_xy(ref_by_frame),
+        _pooled_xy(chan_by_frame),
+        frame_shape,
+    )
+    return seeds, _BEAD_MATCH_RADIUS_PX
 
 
 def _register_bead_channel(
@@ -1308,9 +1380,11 @@ def calibrate_channel_registration_from_beads(
     regions : list, optional
         Split field of view: one ``[[y_min, x_min], [y_max, x_max]]`` rectangle
         per channel, reference first, marking where each channel sits on the
-        single sensor. The beads are detected once and split by region, and
-        every mirror orientation is tried so a folded channel is recovered.
-        Default None (separate bead movies per channel).
+        single sensor. The beads are detected once and split by region.
+        Default None (separate bead movies per channel). Either way, every
+        mirror orientation is tried, so a channel folded by a splitter or
+        mirrored by a second camera is recovered; separate movies start from
+        the identity, which wins a tie, since they usually overlap.
     multi_fov : bool, optional
         Each **frame** of the bead movie images a different field of view. The
         beads are then detected frame by frame and a bead is only ever paired
@@ -1385,6 +1459,12 @@ def calibrate_channel_registration_from_beads(
             "net gradient (or the wavelet threshold) or check the bead image."
         )
 
+    # the frame the mirror orientations of separate movies are taken about
+    frame_shape = (
+        None
+        if split_fov
+        else tuple(int(v) for v in np.shape(movies[reference][0])[-2:])
+    )
     transforms: list = [None] * n_channels
     transforms[reference] = tform.identity(model)
     infos = []
@@ -1393,7 +1473,14 @@ def calibrate_channel_registration_from_beads(
             continue
         chan_by_frame = beads_by_frame(c)
         seed, radius = _bead_channel_seed(
-            model, regions, reference, c, split_fov
+            model,
+            regions,
+            reference,
+            c,
+            split_fov,
+            ref_by_frame,
+            chan_by_frame,
+            frame_shape,
         )
         info = _register_bead_channel(
             ref_by_frame,

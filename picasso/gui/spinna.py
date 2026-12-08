@@ -18,6 +18,8 @@ https://doi.org/10.1038/s41467-025-59500-z
 
 from __future__ import annotations
 
+import html
+import inspect
 import os
 import sys
 import time
@@ -2335,6 +2337,7 @@ class CompareModelsDialog(lib.Dialog):
             model_button = QtWidgets.QPushButton(
                 os.path.splitext(os.path.basename(path))[0]
             )
+            model_button.setToolTip(f"{path}\nClick to remove this model.")
             model_button.released.connect(partial(self.on_model_clicked, path))
             self.models_box.add_widget(
                 model_button, self.models_box.content_layout.rowCount(), 0
@@ -2585,6 +2588,145 @@ class FitLEDialog(lib.Dialog):
             if not savedir:
                 accepted = False
         return distances, label_unc, savedir, accepted
+
+
+def _batch_column_reference() -> list[tuple[str, list[tuple[str, str]]]]:
+    """Columns of a batch analysis parameters file, parsed from the
+    docstring of ``picasso.spinna.batch_analysis`` so that the GUI shows
+    the same reference as ``picasso spinna --columns``.
+
+    Returns
+    -------
+    groups : list of (str, list of (str, str))
+        Title of each group of columns and its ``(column, description)``
+        pairs.
+    """
+    groups: list[tuple[str, list[tuple[str, str]]]] = [("Required", [])]
+    titles = {
+        "For a homogeneous": "Homogeneous distribution (no masks)",
+        "For a heterogeneous": "Heterogeneous distribution (masks)",
+        "Optional columns": "Optional",
+    }
+    doc = inspect.getdoc(spinna.batch_analysis)
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("The result files") or stripped == "Parameters":
+            break
+        title = next(
+            (t for k, t in titles.items() if line.startswith(k)), None
+        )
+        if title is not None:
+            groups.append((title, []))
+        elif line.startswith("- ") and " : " in line:
+            name, description = line[2:].split(" : ", 1)
+            name = name.replace('"', "").strip()
+            groups[-1][1].append((name, description.strip()))
+        elif line.startswith("    ") and groups[-1][1] and stripped:
+            name, description = groups[-1][1][-1]
+            groups[-1][1][-1] = (name, f"{description} {stripped}")
+        elif not stripped and groups[-1][1]:
+            # a blank line ends the description of the last column
+            groups[-1][1].append(("", ""))
+    return [(t, [c for c in cols if c[0]]) for t, cols in groups if cols]
+
+
+class BatchAnalysisDialog(lib.Dialog):
+    """Help with SPINNA batch analysis: the columns of the parameters
+    file, a template from the current settings and running the file.
+
+    ...
+
+    Attributes
+    ----------
+    reference : QtWidgets.QTextBrowser
+        Column reference of the parameters file.
+    run_requested : bool
+        True if the user clicked *Run...*.
+    """
+
+    def __init__(self, sim_tab: SimulationsTab) -> None:
+        super().__init__(sim_tab)
+        self.sim_tab = sim_tab
+        self.run_requested = False
+        self.setWindowTitle("Batch analysis")
+        self.resize(720, 560)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        intro = QtWidgets.QLabel(
+            "Each row of the parameters file (.csv) is one SPINNA run."
+            " Save a template from the current settings, then add or"
+            " edit rows, for example, in a spreadsheet editor. The"
+            " results are saved in a new folder next to the file. Bootstrap"
+            " and multiprocessing are taken from the Simulate tab."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.reference = QtWidgets.QTextBrowser()
+        self.reference.setOpenLinks(False)
+        self.reference.setHtml(self.reference_html(sim_tab.targets))
+        layout.addWidget(self.reference)
+
+        buttons = QtWidgets.QHBoxLayout()
+        layout.addLayout(buttons)
+        template_button = QtWidgets.QPushButton("Save template...")
+        template_button.setIcon(theme.icon("save"))
+        template_button.setToolTip(
+            "Save a parameters file with one row from the current"
+            " settings\nof the Simulate tab (structures, data, masks,"
+            " search space\nand plot settings)."
+        )
+        template_button.released.connect(sim_tab.save_batch_template)
+        buttons.addWidget(template_button)
+        help_button = QtWidgets.QPushButton("Documentation")
+        help_button.setIcon(theme.icon("help"))
+        help_button.released.connect(
+            lambda: QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl(docs_url("spinna.html#spinna-batch-columns"))
+            )
+        )
+        buttons.addWidget(help_button)
+        buttons.addStretch()
+        run_button = QtWidgets.QPushButton("Run...")
+        run_button.setIcon(theme.icon("fit"))
+        run_button.setToolTip("Choose a parameters file (.csv) and run it.")
+        run_button.released.connect(self.on_run)
+        buttons.addWidget(run_button)
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.released.connect(self.reject)
+        buttons.addWidget(close_button)
+
+    @staticmethod
+    def reference_html(targets: list[str]) -> str:
+        """Column reference as HTML; TARGET is explained with the names
+        of the loaded ``targets``."""
+        if targets:
+            examples = ", ".join(f"<code>exp_data_{t}</code>" for t in targets)
+            note = f"For the loaded structures: {examples}."
+        else:
+            note = "For example, <code>exp_data_EGFR</code>."
+        parts = [
+            "<p><code>TARGET</code> stands for the name of each molecular"
+            f" target. {note} Paths can be relative to the folder of the"
+            " .csv file.</p>"
+        ]
+        for title, columns in _batch_column_reference():
+            parts.append(f"<h4>{html.escape(title)}</h4>")
+            parts.append('<table cellspacing="0" cellpadding="3">')
+            for name, description in columns:
+                text = html.escape(description)
+                text = re.sub(r"``(.+?)``", r"<code>\1</code>", text)
+                parts.append(
+                    '<tr><td valign="top" style="white-space:nowrap">'
+                    f"<b>{html.escape(name)}</b></td><td>{text}</td></tr>"
+                )
+            parts.append("</table>")
+        return "".join(parts)
+
+    def on_run(self) -> None:
+        """Close the dialog and run a parameters file."""
+        self.run_requested = True
+        self.accept()
 
 
 class OptionalSettingsDialog(lib.Dialog):
@@ -3165,15 +3307,21 @@ class NNDPlotSettingsDialog(lib.Dialog):
 
 
 def _mark_loaded(
-    buttons: list[QtWidgets.QPushButton], name: str, target: str
+    buttons: list[QtWidgets.QPushButton], name: str, target: str, path: str
 ) -> None:
     """Show on the button called ``name`` among ``buttons`` that the data
-    of ``target`` (molecules or a mask) are loaded."""
+    of ``target`` (molecules or a mask) are loaded from ``path``."""
     for button in buttons:
         if button.objectName() == name:
             theme.set_button_state(button, "ok")
             button.setText(f"{target} loaded")
+            _show_loaded_path(button, path)
             break
+
+
+def _show_loaded_path(button: QtWidgets.QPushButton, path: str) -> None:
+    """Show the loaded file ``path`` in the tooltip of ``button``."""
+    button.setToolTip(f"Loaded: {path}\nClick to load another file.")
 
 
 class SimulationsTab(lib.Dialog):
@@ -3233,6 +3381,9 @@ class SimulationsTab(lib.Dialog):
         Buttons for loading experimental data for each target.
     load_mask_buttons : list of QtWidgets.QPushButton
         Buttons for loading masks for each target.
+    load_search_space_button : QtWidgets.QPushButton
+        Button for loading the search space; its tooltip shows the
+        loaded file.
     load_structures_button : QtWidgets.QPushButton
         Button for loading structures.
     mask_button : QtWidgets.QPushButton
@@ -3559,16 +3710,14 @@ class SimulationsTab(lib.Dialog):
         )
         fitting_layout.addWidget(generate_search_space_button, 0, 0)
 
-        load_search_space_button = QtWidgets.QPushButton(
+        self.load_search_space_button = QtWidgets.QPushButton(
             "Load parameter\nsearch space"
         )
-        load_search_space_button.setIcon(theme.icon("open"))
-        load_search_space_button.setToolTip(
-            "Load a previously generated search space from a .csv file."
-        )
-        load_search_space_button.setFixedHeight(60)
-        load_search_space_button.released.connect(self.load_search_space)
-        fitting_layout.addWidget(load_search_space_button, 0, 1)
+        self.load_search_space_button.setIcon(theme.icon("open"))
+        self._show_search_space_path(None)
+        self.load_search_space_button.setFixedHeight(60)
+        self.load_search_space_button.released.connect(self.load_search_space)
+        fitting_layout.addWidget(self.load_search_space_button, 0, 1)
 
         compare_models_button = QtWidgets.QPushButton("Compare models")
         compare_models_button.setIcon(theme.icon("compare"))
@@ -3616,7 +3765,17 @@ class SimulationsTab(lib.Dialog):
         self.fit_button.setIcon(theme.icon("fit"))
         self.fit_button.setToolTip("Run SPINNA")
         self.fit_button.released.connect(self.fit_n_str)
-        fitting_layout.addWidget(self.fit_button, 2, 0, 1, 3)
+        fitting_layout.addWidget(self.fit_button, 2, 0, 1, 2)
+
+        batch_button = QtWidgets.QPushButton("Batch analysis...")
+        batch_button.setIcon(theme.icon("open"))
+        batch_button.setToolTip(
+            "Run SPINNA on every row of a parameters file (.csv), as"
+            " `picasso spinna -p`.\nShows the columns of the file and"
+            " saves a template from the current settings."
+        )
+        batch_button.released.connect(self.batch_analysis)
+        fitting_layout.addWidget(batch_button, 2, 2)
 
         self.fit_results_display = QtWidgets.QLabel("  ")
         self.fit_results_display.setToolTip(
@@ -3711,6 +3870,8 @@ class SimulationsTab(lib.Dialog):
             self.load_single_sim_n_str_widgets()
             self.settings_dialog.update_neighbors_widgets()
             theme.set_button_state(self.load_structures_button, "ok")
+            _show_loaded_path(self.load_structures_button, path)
+            self._show_search_space_path(None)
             self.fit_results_display.setText("  ")
             self.fit_le_button.setVisible(len(self.targets) == 2)
 
@@ -3778,7 +3939,7 @@ class SimulationsTab(lib.Dialog):
             # the histograms of the previous data are outdated
             self.nnd_hist_data_sim = []
             self.nnd_hist_data_exp = []
-            _mark_loaded(self.load_exp_data_buttons, name, target)
+            _mark_loaded(self.load_exp_data_buttons, name, target, path)
 
             # check if all channels have been loaded, if yes, plot NNDs
             # for experimental data only
@@ -3826,7 +3987,7 @@ class SimulationsTab(lib.Dialog):
             self.masks[target] = mask
             self.mask_infos[target] = info
             self.mask_paths[target] = path
-            _mark_loaded(self.load_mask_buttons, name, target)
+            _mark_loaded(self.load_mask_buttons, name, target, path)
 
             # reset search space
             self.granularity = None
@@ -4076,6 +4237,7 @@ class SimulationsTab(lib.Dialog):
             self.window.pwd = os.path.dirname(save)
         self.n_sim_fit = n_sim_fit
         self.granularity = granularity
+        self._show_search_space_path(None)
         self.n_sim_plot_spin.setValue(n_sim_fit)  # save in  NND plot settings
 
         # extract total number of molecules to simulate per target
@@ -4180,6 +4342,17 @@ class SimulationsTab(lib.Dialog):
             return f"{m}m {s:02d}s"
         return f"{s}s"
 
+    def _show_search_space_path(self, path: str | None) -> None:
+        """Show the file the search space was loaded from (``path``) in
+        the tooltip of the load button, or the default tooltip if the
+        search space was not loaded from a file (``None``)."""
+        if path is None:
+            self.load_search_space_button.setToolTip(
+                "Load a previously generated search space from a .csv file."
+            )
+        else:
+            _show_loaded_path(self.load_search_space_button, path)
+
     @check_structures_loaded
     def load_search_space(self) -> None:
         """Load combinations of numbers of structures for fitting."""
@@ -4220,6 +4393,7 @@ class SimulationsTab(lib.Dialog):
                 }
                 self.n_sim_fit = n_sim_fit
                 self.granularity = "loaded from file"
+                self._show_search_space_path(path)
                 # update the generate n structures button
                 n = len(self.N_structures_fit[self.structures[0].title])
                 estimated_time = self.estimate_fit_time(n)
@@ -4290,6 +4464,165 @@ class SimulationsTab(lib.Dialog):
         self.save_fit_results()
         self.mixer = self.setup_mixer(mode="single_sim")
         self.sim_and_plot_NND()
+
+    def batch_analysis(self) -> None:
+        """Open the batch analysis dialog (column reference, template)
+        and run a parameters file if requested."""
+        dialog = BatchAnalysisDialog(self)
+        dialog.exec()
+        if dialog.run_requested:
+            self.run_batch_analysis()
+
+    def batch_template_row(self) -> dict:
+        """One row of a batch analysis parameters file from the current
+        settings; cells that cannot be filled are empty strings."""
+        targets = self.targets or ["TARGET"]
+        row: dict = {"structures_filename": self.structures_path}
+        for target in targets:
+            row[f"exp_data_{target}"] = self.exp_data_paths.get(target, "")
+        masks = self.mask_den_stack.currentIndex() == 0
+        if masks:
+            for target in targets:
+                row[f"mask_filename_{target}"] = self.mask_paths.get(
+                    target, ""
+                )
+        for i, target in enumerate(targets):
+            if i < len(self.le_spins):
+                row[f"le_{target}"] = self.le_spins[i].value()
+                row[f"label_unc_{target}"] = self.label_unc_spins[i].value()
+            else:
+                row[f"le_{target}"] = ""
+                row[f"label_unc_{target}"] = ""
+        if not masks:
+            row.update(self._batch_template_roi())
+        plot = self.nn_plot_settings_dialog
+        nn_plotted = [spin.value() for spin in plot.nn_counts.values()]
+        row.update(
+            {
+                "granularity": (
+                    self.granularity
+                    if isinstance(self.granularity, int)
+                    else 21
+                ),
+                "sim_repeats": self.n_sim_fit or 10,
+                "save_filename": "run_1",
+                "NND_bin": plot.binsize_exp.value(),
+                "NND_maxdist": plot.max_dist.value(),
+                "nn_plotted": max(nn_plotted) if nn_plotted else 4,
+                "rotation_mode": ["2D", "3D", "None"][
+                    self.settings_dialog.rot_dim_widget.currentIndex()
+                ],
+                "fitting_mode": {
+                    "Coarse to fine": "coarse-to-fine",
+                    "Bayesian": "bayesian",
+                    "Brute force": "brute-force",
+                }[self.settings_dialog.fitting_mode.currentText()],
+                "le_fitting": 0,
+            }
+        )
+        return row
+
+    def _batch_template_roi(self) -> dict:
+        """``area`` (2D) or ``volume`` and ``z_range`` (3D) of the
+        homogeneous distribution, empty if they are not known yet. In
+        2D, an empty area is read from the data by the batch analysis
+        if Render saved it."""
+        is_3d = self.dim_widget.currentIndex() == 1
+        empty = {"volume": "", "z_range": ""} if is_3d else {"area": ""}
+        if not self.targets or not self.densities_spins:
+            return empty
+        target = self.targets[0]
+        density = self.densities_spins[0].value()
+        if density == 0 or target not in self.exp_data:
+            return empty
+        # observed density (um^-2 in 2D, um^-3 in 3D) of the loaded
+        # molecules
+        size = len(self.exp_data[target]) / density
+        if is_3d:
+            if self.depth is None:
+                return empty
+            return {"volume": round(size, 4), "z_range": self.depth}
+        return {"area": round(size, 4)}
+
+    def save_batch_template(self) -> None:
+        """Save a batch analysis parameters file with one row from the
+        current settings."""
+        path, ext = lib.get_save_filename_ext_dialog(
+            self,
+            "Save batch analysis template",
+            os.path.join(self.window.pwd, "spinna_batch.csv"),
+            filter="*.csv",
+        )
+        if not path:
+            return
+        self.window.pwd = os.path.dirname(path)
+        row = self.batch_template_row()
+        # "None" must stay a string, see spinna._spinna_validate_parameters
+        pd.DataFrame([row]).to_csv(path, index=False)
+        empty = [k for k, v in row.items() if v == "" and k != "area"]
+        message = (
+            f"Saved the template to:\n{path}\n\nEach row is one run;"
+            " copy the row to add runs and give each one its own"
+            " save_filename."
+        )
+        if empty:
+            message += "\n\nFill in the empty cells: " + ", ".join(empty) + "."
+        if not self.targets:
+            message += (
+                "\n\nNo structures are loaded: replace TARGET in the"
+                " column names with the names of the molecular targets."
+            )
+        QtWidgets.QMessageBox.information(self, "Batch analysis", message)
+
+    def run_batch_analysis(self) -> None:
+        """Run SPINNA batch analysis on a parameters file (.csv), see
+        ``picasso.spinna.batch_analysis``."""
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Load batch analysis parameters",
+            directory=self.window.pwd,
+            filter="*.csv",
+        )
+        if not path:
+            return
+        self.window.pwd = os.path.dirname(path)
+        parallel = self.settings_dialog.parallel_check.isChecked()
+        bootstrap = self.bootstrap_check.isChecked()
+
+        def compute(progress):
+            return spinna.batch_analysis(
+                path,
+                parallel=parallel,
+                bootstrap=bootstrap,
+                progress=progress,
+            )
+
+        def finished(result):
+            result_dir, summary = result
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("Batch analysis")
+            box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            box.setText(
+                f"Batch analysis of {len(summary)} row(s) finished. The"
+                f" results are saved in:\n{result_dir}"
+            )
+            open_button = box.addButton(
+                "Open folder", QtWidgets.QMessageBox.ButtonRole.ActionRole
+            )
+            box.addButton(QtWidgets.QMessageBox.StandardButton.Ok)
+            box.exec()
+            if box.clickedButton() is open_button:
+                QtGui.QDesktopServices.openUrl(
+                    QtCore.QUrl.fromLocalFile(result_dir)
+                )
+
+        lib_qt.run_task(
+            compute,
+            "SPINNA batch analysis",
+            self,
+            finished,
+            title="Batch analysis",
+        )
 
     def update_prop_str_input_spins(
         self, prop_str: lib.FloatArray1D | lib.FloatArray2D

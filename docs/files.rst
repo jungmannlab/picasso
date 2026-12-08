@@ -69,8 +69,10 @@ similar to a path of an operating system. Picasso saves the following
 
 The localization files also embed their metadata under the path
 ``/metadata`` (see :ref:`files-metadata-settings` below), so that the file is
-self-contained. Files of 100,000 localizations or more also store Render's
-spatial index under ``/render_index`` (see :ref:`spatial-index` below).
+self-contained, and the picks recorded in it under ``/pick_regions`` (see
+:ref:`files-recorded-picks` below). Files of 100,000 localizations or more
+also store Render's spatial index under ``/render_index`` (see
+:ref:`spatial-index` below).
 
 An HDF5 file can be opened with various software packages. In Picasso, we use
 ``pandas`` for this purpose. For example, to open localizations:
@@ -648,6 +650,53 @@ any module) control what is written:
       )
       io.save_locs("movie_locs_processed.hdf5", locs, info)
       io.save_info("movie_locs_processed.yaml", info)   # the YAML alone
+
+.. _files-recorded-picks:
+
+Picks in the metadata
+~~~~~~~~~~~~~~~~~~~~~
+
+Every step on picks that saves localizations (e.g., ``Save picked
+localizations`` in Render, ``Remove localizations in picks``, ``Undrift from
+picked``) records the picks in its metadata entry, under the key ``Picks``, in
+the format of a pick regions file (see :ref:`render-save-pick-regions`). The
+picks used for a file can thus be recovered from it, also from the files
+derived from it later. As there can be thousands of picks, the HDF5 file
+stores them in the group ``/pick_regions``, one JSON string dataset per
+metadata entry, and the metadata (``/metadata`` and the ``.yaml`` file) keeps
+the number, shape and size of the picks and a reference, e.g.:
+
+.. code-block:: yaml
+
+   Number of picks: 1523
+   Pick diameter (nm): 100.0
+   Pick shape: Circle
+   Picks: stored in the .hdf5 file (/pick_regions/3)
+   Step: Remove picked localizations
+
+``picasso.io.load_info`` and ``load_locs`` read the picks back into the
+metadata. Keep the ``.yaml`` file next to its ``.hdf5`` file: on its own, it
+holds only the reference. Picasso 0.11 recorded the picks in the metadata
+itself, if the setting ``Save picks in metadata`` was on; such files are read
+as well.
+
+.. dropdown:: Python
+   :icon: code
+   :class-container: api-example
+
+   ``io.recorded_picks`` lists the metadata entries that record picks and
+   ``io.picks_from_metadata`` returns the picks of one of them (by default,
+   the last), as ``io.load_picks`` does for a pick regions file.
+
+   .. code-block:: python
+
+      from picasso import io
+
+      locs, info = io.load_locs("movie_locs_picked.hdf5")
+      steps = [info[i]["Step"] for i in io.recorded_picks(info)]
+      picks, shape, size = io.picks_from_metadata(info)
+      # or directly from the file
+      picks, shape, size = io.load_picks("movie_locs_picked.hdf5")
 
 
 .. _files-yaml:

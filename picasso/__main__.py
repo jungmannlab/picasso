@@ -65,6 +65,136 @@ def _csv2hdf(path: str, pixelsize: float) -> None:
     print("Complete.")
 
 
+def _text_assignments(pairs: list[str] | None, option: str) -> dict:
+    """``{name: value}`` from ``name=value`` command-line arguments, see
+    ``_text2hdf``."""
+    result = {}
+    for pair in pairs or []:
+        name, sep, value = pair.partition("=")
+        if not sep or not name.strip() or not value.strip():
+            raise SystemExit(
+                f"{option} takes name=value pairs, e.g., x='X (nm)'; "
+                f"got {pair!r}."
+            )
+        result[name.strip()] = value.strip()
+    return result
+
+
+#: Names of delimiters that are awkward to type in a shell.
+_TEXT_DELIMITER_NAMES = {
+    "comma": ",",
+    "tab": "\t",
+    "\\t": "\t",
+    "semicolon": ";",
+    "space": " ",
+    "whitespace": " ",
+    "pipe": "|",
+}
+
+
+def _text2hdf(
+    path: str,
+    pixelsize: float,
+    columns: list[str] | None = None,
+    values: list[str] | None = None,
+    units: list[str] | None = None,
+    first_frame: int = 0,
+    delimiter: str | None = None,
+    header: str = "auto",
+    skip_rows: int = 0,
+    decimal: str | None = None,
+    keep_other_columns: bool = True,
+) -> None:
+    """Convert text tables of localizations (.csv, .tsv, .txt, ...)
+    written by any software to HDF5 format, mapping their columns onto
+    Picasso's, see ``picasso.io.import_text``. Each file is saved as
+    ``<base>_locs.hdf5``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the text files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    columns : list of str or None, optional
+        ``field=column`` pairs, e.g., ``["x=X (nm)", "frame=Frame"]``;
+        None detects the mapping from the column names. Default is None.
+    values : list of str or None, optional
+        ``field=value`` pairs: one value for all localizations of
+        ``frame``, ``lpx`` or ``lpy`` when the files lack the column,
+        e.g., ``["frame=0", "lpx=10", "lpy=10"]``. Default is None.
+    units : list of str or None, optional
+        ``field=unit`` pairs (unit nm, um or px) of length columns and
+        values. Default is None.
+    first_frame : int, optional
+        The number of the first frame in the files (0 or 1). Default
+        is 0.
+    delimiter : str or None, optional
+        Column delimiter (or comma, tab, semicolon, space, pipe); None
+        detects it. Default is None.
+    header : {"auto", "yes", "no"}, optional
+        Whether the first row holds the column names. Default is
+        ``"auto"``.
+    skip_rows : int, optional
+        Lines to ignore at the start of each file. Default is 0.
+    decimal : str or None, optional
+        Decimal separator; None detects it. Default is None.
+    keep_other_columns : bool, optional
+        Whether to keep the numeric columns that are not mapped. Default
+        is True.
+    """
+    from glob import glob
+
+    columns = _text_assignments(columns, "--columns") or None
+    values = _text_assignments(values, "--values") or None
+    units = _text_assignments(units, "--units") or None
+    if delimiter is not None:
+        delimiter = _TEXT_DELIMITER_NAMES.get(delimiter.lower(), delimiter)
+    header = {"auto": None, "yes": True, "no": False}[header]
+    paths = sorted(glob(path))
+    if not paths:
+        print(f"No files match {path}.")
+        return
+    import os.path
+    from .io import import_text, save_locs, FileFormatError
+
+    for path in paths:
+        try:
+            locs, info = import_text(
+                path,
+                pixelsize=pixelsize,
+                columns=columns,
+                values=values,
+                units=units,
+                first_frame=first_frame,
+                delimiter=delimiter,
+                header=header,
+                skip_rows=skip_rows,
+                decimal=decimal,
+                keep_other_columns=keep_other_columns,
+            )
+        except (FileFormatError, ValueError) as error:
+            print(f"Skipped {path}: {error}")
+            continue
+        base, ext = os.path.splitext(path)
+        out_path = base + "_locs.hdf5"
+        save_locs(out_path, locs, info)
+        mapping = ", ".join(
+            f"{field}={name!r}"
+            + (
+                f" [{info[0]['Units'][field]}]"
+                if field in info[0]["Units"]
+                else ""
+            )
+            for field, name in info[0]["Columns"].items()
+        )
+        for field, value in info[0].get("Values", {}).items():
+            unit = info[0]["Units"].get(field)
+            mapping += f", {field}={value:g}" + (f" {unit}" if unit else "")
+        print(f"Converted {path} ({len(locs)} localizations; {mapping})")
+    print("Complete.")
+
+
 def _hdf2csv(path: str) -> None:
     """Convert HDF5 localization files to CSV format (unchanged
     columns)."""
@@ -205,7 +335,9 @@ def _hdf2visp(path: str) -> None:
     print("Complete.")
 
 
-def _smap2hdf(path: str, pixelsize: float) -> None:
+def _smap2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
     """Convert SMAP _sml.mat localization files to HDF5 format.
 
     Parameters
@@ -214,6 +346,9 @@ def _smap2hdf(path: str, pixelsize: float) -> None:
         Path (unix style pattern) to the SMAP _sml.mat files.
     pixelsize : float
         Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
     """
     from glob import glob
     from tqdm import tqdm as _tqdm
@@ -221,10 +356,14 @@ def _smap2hdf(path: str, pixelsize: float) -> None:
     paths = glob(path)
     if paths:
         import os.path
-        from .io import import_smap, save_locs
+        from .io import import_smap, save_locs, MissingPrecisionError
 
         for path in _tqdm(paths, desc="Converting from SMAP"):
-            locs, info = import_smap(path, pixelsize)
+            try:
+                locs, info = import_smap(path, pixelsize, precision=precision)
+            except MissingPrecisionError as error:
+                print(f"Skipped: {error} Use --precision.")
+                continue
             base, ext = os.path.splitext(path)
             save_locs(base + "_locs.hdf5", locs, info)
     print("Complete.")
@@ -253,7 +392,11 @@ def _hdf2smap(path: str) -> None:
     print("Complete.")
 
 
-def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
+def _pyme2hdf(
+    path: str,
+    pixelsize: float | None = None,
+    precision: float | None = None,
+) -> None:
     """Convert PyME (python-microscopy) .h5r/.hdf localization files to
     HDF5 format. A file with several channels (``probe`` values) is
     saved as one file per channel, ``<base>_probe<k>_locs.hdf5``.
@@ -265,6 +408,9 @@ def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
     pixelsize : float or None, optional
         Camera pixel size in nanometers, used for files that do not
         store it. Default is None.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
     """
     from glob import glob
     from tqdm import tqdm as _tqdm
@@ -272,10 +418,19 @@ def _pyme2hdf(path: str, pixelsize: float | None = None) -> None:
     paths = glob(path)
     if paths:
         import os.path
-        from .io import import_pyme, save_locs, split_pyme_channels
+        from .io import (
+            import_pyme,
+            save_locs,
+            split_pyme_channels,
+            MissingPrecisionError,
+        )
 
         for path in _tqdm(paths, desc="Converting from PyME"):
-            locs, info = import_pyme(path, pixelsize)
+            try:
+                locs, info = import_pyme(path, pixelsize, precision=precision)
+            except MissingPrecisionError as error:
+                print(f"Skipped: {error} Use --precision.")
+                continue
             channels = split_pyme_channels(path, locs, info)
             for channel_path, locs, info in channels:
                 base, ext = os.path.splitext(channel_path)
@@ -320,6 +475,83 @@ def _minflux2hdf(
             for channel_path, locs, info in channels:
                 base, ext = os.path.splitext(channel_path)
                 save_locs(base + "_locs.hdf5", locs, info)
+    print("Complete.")
+
+
+def _vutara2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
+    """Convert Bruker Vutara SRX localization .csv files to HDF5 format.
+    A file with several probes is saved as one file per probe,
+    ``<base>_probe<k>_locs.hdf5``, see ``picasso.io.import_vutara``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the Vutara .csv files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
+    """
+    from glob import glob
+    import os.path
+
+    from .io import (
+        import_vutara,
+        save_locs,
+        split_vutara_channels,
+        FileFormatError,
+    )
+
+    paths = sorted(glob(path))
+    for path in paths:
+        try:
+            locs, info = import_vutara(path, pixelsize, precision=precision)
+        except FileFormatError as error:
+            print(f"Skipped: {error}")
+            continue
+        for channel_path, locs, info in split_vutara_channels(
+            path, locs, info
+        ):
+            base, ext = os.path.splitext(channel_path)
+            save_locs(base + "_locs.hdf5", locs, info)
+            print(f"Converted {path} -> {base}_locs.hdf5")
+    print("Complete.")
+
+
+def _abbelight2hdf(
+    path: str, pixelsize: float, precision: float | None = None
+) -> None:
+    """Convert Abbelight NEO localization .csv files to HDF5 format
+    (``<base>_locs.hdf5``), see ``picasso.io.import_abbelight``.
+
+    Parameters
+    ----------
+    path : str
+        Path (unix style pattern) to the NEO .csv files.
+    pixelsize : float
+        Camera pixel size in nanometers.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of files that
+        store none; such files are skipped without it. Default is None.
+    """
+    from glob import glob
+    import os.path
+
+    from .io import import_abbelight, save_locs, FileFormatError
+
+    paths = sorted(glob(path))
+    for path in paths:
+        try:
+            locs, info = import_abbelight(path, pixelsize, precision=precision)
+        except FileFormatError as error:
+            print(f"Skipped: {error}")
+            continue
+        base, ext = os.path.splitext(path)
+        save_locs(base + "_locs.hdf5", locs, info)
+        print(f"Converted {path} -> {base}_locs.hdf5")
     print("Complete.")
 
 
@@ -1664,6 +1896,9 @@ def _load_picks_for(picks_path: str | None, info: list[dict]) -> tuple:
 
     if picks_path is None:
         return None, None, None
+    if not picks_path.endswith(".yaml"):
+        # picks recorded in a localization file: its own pixel size
+        return io.load_picks(picks_path)
     return io.load_picks(picks_path, lib.get_from_metadata(info, "Pixelsize"))
 
 
@@ -1707,7 +1942,8 @@ def _add_pair_statistic_arguments(
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the function is computed (default: the whole field"
             " of view)"
         ),
@@ -2246,66 +2482,17 @@ def _start_server(network: bool = False) -> None:
     sys.exit(stcli.main())
 
 
-def _check_consecutive_tif(filepath: str) -> list[str]:
-    """Return only the first file of each consecutive ome.tif or
-    NDTiffStack series found in ``filepath``.
-
-    ``load_movie`` detects consecutive files automatically, so passing
-    only the first file avoids redundant reconstructions.
-    E.g. folder with file.ome.tif, file_1.ome.tif, file_2.ome.tif
-    returns only file.ome.tif.
-    """
-    import os as _os
-    import os.path as _ospath
-    import re as _re
-    from glob import glob
-
-    files = glob(filepath + "/*.tif")
-    newlist = [_ospath.abspath(file) for file in files]
-    for file in files:
-        path = _ospath.abspath(file)
-        directory = _ospath.dirname(path)
-        if "NDTiffStack" in path:
-            base, ext = _ospath.splitext(path)
-            base = _re.escape(base)
-            pattern = _re.compile(base + r"_(\d*).tif")
-        else:
-            base, ext = _ospath.splitext(
-                _ospath.splitext(path)[0]
-            )  # split two extensions as in .ome.tif
-            base = _re.escape(base)
-            # This matches the basename + an appendix of the file number
-            pattern = _re.compile(base + r"_(\d*).ome.tif")
-        entries = [_.path for _ in _os.scandir(directory) if _.is_file()]
-        matches = [_re.match(pattern, _) for _ in entries]
-        matches = [_ for _ in matches if _ is not None]
-        datafiles = [_.group(0) for _ in matches]
-        if datafiles != []:
-            for element in datafiles:
-                newlist.remove(element)
-    return newlist
-
-
 def _localize_collect_paths(files: str) -> list[str]:
     """Resolve ``files`` to a list of movie file paths to process: the
     movies of every format Picasso opens (``io.MOVIE_EXTENSIONS``) in a
     folder, or the files matching a pattern."""
     from glob import glob
-    from os.path import isdir, join, splitext
-    from .io import MOVIE_EXTENSIONS
+    from os.path import isdir
+    from .io import find_movies
 
     if isdir(files):
         print("Analyzing folder")
-        # the first file of each movie split over several .tif files
-        tif_files = _check_consecutive_tif(files)
-        others = sorted(
-            path
-            for path in glob(join(files, "*"))
-            if splitext(path)[1].lower() in MOVIE_EXTENSIONS
-            # .tif files are collected series by series above
-            and splitext(path)[1] != ".tif"
-        )
-        paths = tif_files + others
+        paths = find_movies(files)
         print("A total of {} files detected".format(len(paths)))
     else:
         paths = glob(files)
@@ -4314,6 +4501,53 @@ def _lateral_calibrate(args: argparse.Namespace) -> None:
     print("  " + ", ".join(lib.describe_lateral_transforms(calibration)))
 
 
+def _lateral_matrix(args: argparse.Namespace) -> None:
+    """Append a lateral (astigmatism / chromatic) correction given as a
+    matrix, e.g. from another program, to a calibration file."""
+    import os
+
+    from . import lib, localize
+    from .io import load_any_calibration, save_any_calibration
+
+    out_path = args.output or args.calibration
+    if not out_path:
+        raise Exception(
+            "Pass --calibration (to append to an existing calibration) or "
+            "--output (to write a standalone lateral calibration)."
+        )
+    # a text file holding the matrix, or the matrix itself
+    matrix = args.matrix
+    if os.path.isfile(matrix):
+        with open(matrix, encoding="utf-8") as f:
+            matrix = f.read()
+    calibration = (
+        load_any_calibration(args.calibration, pixelsize=args.pixelsize)
+        if args.calibration
+        else {}
+    )
+    calibration = localize.lateral_transform_from_matrix(
+        matrix,
+        calibration=calibration,
+        transform_type=args.type,
+        unit=args.unit,
+        pixelsize=args.pixelsize,
+        direction=args.direction,
+        layout=args.layout,
+        first_pixel_center=args.first_pixel_center,
+    )
+    save_any_calibration(out_path, calibration)
+    entry = lib.lateral_transforms(calibration)
+    entry = next(e for e in entry if e.get("Type") == args.type)
+    d = entry["Decomposition"]
+    print(f"{args.type} correction saved to {out_path}")
+    print(
+        f"  rotation {d['rotation_deg']:.4f} deg, scale x {d['scale_x']:.5f}"
+        f" y {d['scale_y']:.5f}, shift x {d['tx_nm']:.1f} nm"
+        f" y {d['ty_nm']:.1f} nm"
+        + (f", mirrored (flip {d['flip_axis']})" if d.get("mirror") else "")
+    )
+
+
 def _render_many(
     locs,
     info,
@@ -5703,6 +5937,92 @@ def _build_parser() -> tuple[
         help="write the diagnostic figure to this path",
     )
 
+    lateral_matrix_parser = subparsers.add_parser(
+        "lateral-matrix",
+        help=(
+            "store a lateral (astigmatism / chromatic) x-y correction given"
+            " as a matrix, e.g. from another program"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "matrix",
+        type=str,
+        help=(
+            "the matrix, or a text file holding it: an affine (2 x 3 or"
+            " 3 x 3) or a projective transform (3 x 3), rows separated by"
+            " ';' or line breaks, e.g. \"1 0 5; 0 1 -3\""
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-t",
+        "--type",
+        choices=["astigmatism", "chromatic"],
+        default="chromatic",
+        help="what the transform corrects",
+    )
+    lateral_matrix_parser.add_argument(
+        "-u",
+        "--unit",
+        choices=["nm", "px"],
+        default="nm",
+        help=("unit of the coordinates the matrix maps; px needs --pixelsize"),
+    )
+    lateral_matrix_parser.add_argument(
+        "-d",
+        "--direction",
+        choices=["target_to_reference", "reference_to_target"],
+        default="target_to_reference",
+        help=(
+            "which way the matrix maps; Picasso maps the target into the"
+            " reference and inverts a reference_to_target matrix"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-l",
+        "--layout",
+        choices=["column", "row"],
+        default="column",
+        help=(
+            "column: [x' y' 1]^T = M [x y 1]^T (Picasso, NumPy, OpenCV);"
+            " row: [x' y' 1] = [x y 1] M (MATLAB affine2d / projective2d)"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "--first-pixel-center",
+        type=float,
+        default=0.0,
+        help=(
+            "coordinate of the first pixel's center, in camera pixels, in"
+            " the program the matrix comes from: 0 (Picasso, NumPy), 1"
+            " (MATLAB), 0.5 (image corner as origin); other than 0 needs"
+            " --pixelsize"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-px",
+        "--pixelsize",
+        type=float,
+        default=None,
+        help="camera pixel size in nm, recorded in the calibration",
+    )
+    lateral_matrix_parser.add_argument(
+        "-c",
+        "--calibration",
+        type=str,
+        default="",
+        help=(
+            "existing calibration (.yaml or .hdf5) to append the correction"
+            " to; omit to write a standalone one with --output"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default="",
+        help="where to write the calibration; defaults to --calibration",
+    )
+
     filter_parser = subparsers.add_parser(
         "filter",
         help=(
@@ -6235,7 +6555,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the distances are computed (default: the whole field"
             " of view)"
         ),
@@ -6387,7 +6708,10 @@ def _build_parser() -> tuple[
         "-p",
         "--picks",
         default=None,
-        help="picks file (.yaml) with one docking site per pick",
+        help=(
+            "picks file (.yaml, or an .hdf5 file whose metadata records"
+            " picks) with one docking site per pick"
+        ),
     )
     dye_parser.add_argument(
         "-t",
@@ -6438,7 +6762,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "picks (.yaml) saved in Render; the regions of interest in"
+            "picks saved in Render (.yaml, or an .hdf5 file whose metadata"
+            " records picks); the regions of interest in"
             " which the neighbors are searched (default: the whole field"
             " of view)"
         ),
@@ -6522,7 +6847,8 @@ def _build_parser() -> tuple[
         "--picks",
         default=None,
         help=(
-            "seed picks (.yaml) saved in Render; the picks similar to"
+            "seed picks saved in Render (.yaml, or an .hdf5 file whose"
+            " metadata records picks); the picks similar to"
             " them are found (circles, squares, rectangles or boxes)"
         ),
     )
@@ -7112,6 +7438,15 @@ def _build_parser() -> tuple[
         required=True,
     )
 
+    smap2hdf_parser.add_argument(
+        "--precision",
+        type=float,
+        help=(
+            "localization precision in nm of every localization, for files"
+            " that store none (such files are skipped without it)"
+        ),
+    )
+
     hdf2smap_parser = subparsers.add_parser(
         "hdf2smap", help="convert hdf5 to SMAP _sml.mat format"
     )
@@ -7130,6 +7465,48 @@ def _build_parser() -> tuple[
         type=float,
         default=None,
     )
+    pyme2hdf_parser.add_argument(
+        "--precision",
+        type=float,
+        help=(
+            "localization precision in nm of every localization, for files"
+            " that store none (such files are skipped without it)"
+        ),
+    )
+
+    for name, software in (
+        ("vutara2hdf", "Bruker Vutara SRX"),
+        ("abbelight2hdf", "Abbelight NEO"),
+    ):
+        vendor_parser = subparsers.add_parser(
+            name,
+            help=(
+                f"convert {software} localization .csv to hdf5 format"
+                " (experimental)"
+            ),
+        )
+        vendor_parser.add_argument(
+            "files",
+            help=(
+                f"one or multiple {software} .csv files specified by a unix"
+                " style pattern"
+            ),
+        )
+        vendor_parser.add_argument(
+            "-p",
+            "--pixelsize",
+            help="camera pixel size in nm",
+            type=float,
+            required=True,
+        )
+        vendor_parser.add_argument(
+            "--precision",
+            type=float,
+            help=(
+                "localization precision in nm of every localization, for"
+                " files that store none (such files are skipped without it)"
+            ),
+        )
 
     hdf2pyme_parser = subparsers.add_parser(
         "hdf2pyme", help="convert hdf5 to PyME .hdf format"
@@ -7159,6 +7536,97 @@ def _build_parser() -> tuple[
             "'data' (default) moves the localizations next to the origin of"
             " the field of view, 'stage' keeps the absolute coordinates"
         ),
+    )
+
+    # generic text tables with a column mapping
+    text2hdf_parser = subparsers.add_parser(
+        "text2hdf",
+        help=(
+            "convert text tables of localizations (.csv, .tsv, .txt, ...)"
+            " of any software to hdf5 format, mapping their columns"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "files",
+        help="one or multiple text files specified by a unix style pattern",
+    )
+    text2hdf_parser.add_argument(
+        "-p",
+        "--pixelsize",
+        help="camera pixel size in nm",
+        type=float,
+        required=True,
+    )
+    text2hdf_parser.add_argument(
+        "--columns",
+        nargs="+",
+        metavar="FIELD=COLUMN",
+        help=(
+            "Picasso column and the column of the file it is taken from,"
+            " e.g., frame=Frame x='X (nm)' y='Y (nm)' lpx=Precision"
+            " lpy=Precision (fields: frame, x, y, z, lpx, lpy, lpz, photons,"
+            " bg, sx, sy, group; files without column names have the columns"
+            " column_1, column_2, ...). Detected from the column names if"
+            " not given. frame, x, y, lpx and lpy are required"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--values",
+        nargs="+",
+        metavar="FIELD=VALUE",
+        help=(
+            "one value for all localizations of frame, lpx or lpy if the"
+            " files have no such column, e.g., frame=0 lpx=10 lpy=10"
+            " (precisions positive, in nm unless --units says otherwise)"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--units",
+        nargs="+",
+        metavar="FIELD=UNIT",
+        help=(
+            "unit (nm, um or px) of length columns and values, e.g., x=um"
+            " y=um; by default the unit in the column name (e.g., 'x [um]'),"
+            " else nm"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--first-frame",
+        type=int,
+        default=0,
+        help=(
+            "number of the first frame in the files: 0 (default) or 1 if"
+            " frames count from 1"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--delimiter",
+        help=(
+            "column delimiter, a character or comma, tab, semicolon, space"
+            " or pipe; detected by default"
+        ),
+    )
+    text2hdf_parser.add_argument(
+        "--header",
+        choices=("auto", "yes", "no"),
+        default="auto",
+        help="whether the first row holds the column names (default: auto)",
+    )
+    text2hdf_parser.add_argument(
+        "--skip-rows",
+        type=int,
+        default=0,
+        help="number of lines to ignore at the start of each file",
+    )
+    text2hdf_parser.add_argument(
+        "--decimal",
+        choices=(".", ","),
+        help="decimal separator; detected by default",
+    )
+    text2hdf_parser.add_argument(
+        "--drop-other-columns",
+        action="store_true",
+        help="do not keep the numeric columns that are not mapped",
     )
 
     # files written before Picasso 1.0 (camera pixels) to nm
@@ -7357,6 +7825,8 @@ def main():  # noqa: C901
             _spline_calibrate(args)
         elif args.command == "lateral-calibrate":
             _lateral_calibrate(args)
+        elif args.command == "lateral-matrix":
+            _lateral_matrix(args)
         elif args.command == "filter":
             if args.files:
                 if not args.conditions:
@@ -7619,15 +8089,33 @@ def main():  # noqa: C901
         elif args.command == "hdf2visp":
             _hdf2visp(args.files)
         elif args.command == "smap2hdf":
-            _smap2hdf(args.files, args.pixelsize)
+            _smap2hdf(args.files, args.pixelsize, args.precision)
         elif args.command == "hdf2smap":
             _hdf2smap(args.files)
         elif args.command == "pyme2hdf":
-            _pyme2hdf(args.files, args.pixelsize)
+            _pyme2hdf(args.files, args.pixelsize, args.precision)
+        elif args.command == "vutara2hdf":
+            _vutara2hdf(args.files, args.pixelsize, args.precision)
+        elif args.command == "abbelight2hdf":
+            _abbelight2hdf(args.files, args.pixelsize, args.precision)
         elif args.command == "hdf2pyme":
             _hdf2pyme(args.files)
         elif args.command == "minflux2hdf":
             _minflux2hdf(args.files, args.average_traces, args.origin)
+        elif args.command == "text2hdf":
+            _text2hdf(
+                args.files,
+                args.pixelsize,
+                columns=args.columns,
+                values=args.values,
+                units=args.units,
+                first_frame=args.first_frame,
+                delimiter=args.delimiter,
+                header=args.header,
+                skip_rows=args.skip_rows,
+                decimal=args.decimal,
+                keep_other_columns=not args.drop_other_columns,
+            )
         elif args.command == "convert-units":
             _convert_units(args.files, args.pixelsize, args.in_place)
     else:

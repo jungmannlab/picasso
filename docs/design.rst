@@ -8,7 +8,15 @@ the folding scheme needed to make it. A saved design can be loaded into
 
 .. figure:: /images/design.png
    :width: 600px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Picasso Design window with the hexagon canvas of a rectangular DNA origami and the color palette on the right
+
+   The hexagon canvas of ``Picasso: Design``; each hexagon is one staple of
+   the flat origami sheet.
+
+.. figure:: /images/design-dark.png
+   :width: 600px
+   :class: screenshot only-dark
    :alt: Picasso Design window with the hexagon canvas of a rectangular DNA origami and the color palette on the right
 
    The hexagon canvas of ``Picasso: Design``; each hexagon is one staple of

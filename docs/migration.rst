@@ -232,6 +232,10 @@ changed:
        ``Quantum Efficiency`` entry in the camera configuration is ignored.
    * - Picasso: Average3 (``picasso average3``)
      - Removed.
+   * - User setting ``Save picks in metadata`` (off by default)
+     - Removed: every step on picks records them in the metadata, and the
+       ``.hdf5`` file stores their positions, see
+       :ref:`files-recorded-picks`.
    * - Picasso Server could be opened from other computers
      - Only from the computer it runs on; start it with
        ``picasso server --network`` to allow other computers, see
@@ -1244,6 +1248,14 @@ Loading and saving
 - ``picasso.io.load_drift`` needs ``pixelsize`` for drift files written
   before 1.0, which hold camera pixels, and raises
   ``picasso.io.MissingPixelsizeError`` without it. It returns nm.
+- ``picasso.io.import_smap`` no longer sets ``lpx = lpy = 0`` for SMAP files
+  without a localization precision (``locprecnm``), which Picasso cannot use:
+  pass one value for all localizations as ``precision=`` (nm); without it, it
+  raises ``picasso.io.MissingPrecisionError`` (a ``FileFormatError``).
+  Localizations whose precision is 0 or below are dropped. The same holds
+  for ``picasso.io.import_pyme``, new in 1.0. On the command line,
+  ``picasso smap2hdf`` and ``pyme2hdf`` take ``--precision`` and skip such
+  files without it.
 - ``picasso.io.load_clusters`` is removed: cluster centers are localization
   files, so use ``picasso.io.load_locs``. The cluster tables written before
   Picasso 0.5 are no longer read.

@@ -288,6 +288,8 @@ class Window(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"Picasso v{__version__}: Simulate")
+        # long messages end with "..." instead of being cut off
+        lib_qt.use_elided_status_bar(self)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Expanding,

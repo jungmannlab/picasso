@@ -140,6 +140,7 @@ __all__ = [
     "calibrate_lateral_transform",
     "fit_lateral_transform",
     "plot_lateral_calibration",
+    "lateral_transform_from_matrix",
     # quality checks and the summary database (Picasso: Server)
     "check_nena",
     "check_kinetics",
@@ -13778,13 +13779,64 @@ def _lateral_refine_bead_positions(
     return refined[np.isfinite(refined).all(axis=1)]
 
 
+def _lateral_coarse_transform(
+    coords_ref: np.ndarray,
+    coords_mov: np.ndarray,
+    box: int,
+    frame_shape: tuple[int, int],
+):
+    """A coarse ``mov -> ref`` affine (``[x, y]``, camera pixels) that
+    lines the two bead sets up, searching every mirror orientation.
+
+    The bead sets are registered by ICP from the identity and from one seed
+    per mirror orientation (``registration.overlapping_channel_seeds``), and
+    the seed that ends with the most pairs wins; the identity wins a tie, so
+    images that overlap are paired as they always were. This is what lets a
+    color channel that a second camera mirrors, or that sits further off
+    than the pairing radius, be calibrated at all. None if no orientation
+    pairs enough beads, e.g. with fewer than three of them; the caller then
+    pairs the raw positions."""
+    from . import registration
+
+    if len(coords_ref) < 3 or len(coords_mov) < 3:
+        return None
+    ref_xy = np.asarray(coords_ref, dtype=np.float64)[:, ::-1]
+    mov_xy = np.asarray(coords_mov, dtype=np.float64)[:, ::-1]
+    seeds = registration.overlapping_channel_seeds(
+        "affine", mov_xy, ref_xy, frame_shape
+    )
+    try:
+        with warnings.catch_warnings():
+            # only the pairing is wanted here; the transform itself is
+            # refitted from the pairs with the model the user chose
+            warnings.simplefilter("ignore")
+            info = registration.register_from_point_sets(
+                {0: mov_xy},
+                {0: ref_xy},
+                "affine",
+                box,
+                seed=seeds,
+                max_pair_distance=_LATERAL_MATCH_MAX_DIST_PX,
+                min_pairs=3,
+            )
+    except ValueError:
+        return None
+    return info["transform"]
+
+
 def _lateral_match_bead_pairs(
     coords_ref: np.ndarray,
     coords_mov: np.ndarray,
     return_indices: bool = False,
+    coarse=None,
 ) -> tuple:
     """Match beads via mutual nearest-neighbor with a distance threshold.
     Returns (pairs_ref, pairs_mov), each (M, 2).
+
+    With ``coarse`` (a ``mov -> ref`` transform in ``[x, y]``, see
+    :func:`_lateral_coarse_transform`), the moving beads are compared after
+    mapping them through it, so a mirrored or far-displaced image is paired
+    too; the pairs returned are the original positions either way.
 
     With ``return_indices``, the indices the pairs have in ``coords_ref``
     and ``coords_mov`` are returned as well, so a caller can tell which
@@ -13796,7 +13848,14 @@ def _lateral_match_bead_pairs(
             idx = np.empty(0, dtype=int)
             return empty, empty, idx, idx
         return empty, empty
-    D = cdist(coords_ref, coords_mov)
+    compared = (
+        coords_mov
+        if coarse is None
+        else coarse.apply(np.asarray(coords_mov, dtype=np.float64)[:, ::-1])[
+            :, ::-1
+        ]
+    )
+    D = cdist(coords_ref, compared)
     nn_r2m = np.argmin(D, axis=1)
     nn_m2r = np.argmin(D, axis=0)
     pairs_r, pairs_m, idx_r, idx_m = [], [], [], []
@@ -13991,6 +14050,9 @@ def _alignment_title(
         f"Scale X={decomp['scale_x']:.5f}  Y={decomp['scale_y']:.5f}  "
         f"Rot={decomp['rotation_deg']:.4f}°  " + trans_str
     )
+    if decomp.get("mirror"):
+        # the rotation above has this flip removed (Transform.decompose)
+        title += f"  |  mirrored (flip {decomp.get('flip_axis')})"
     title = f"{transform_type.capitalize()}  |  " + title
     if ref_path or target_path:
         title += (
@@ -14211,25 +14273,12 @@ def fit_lateral_transform(
     ValueError
         If ``transform_type`` is unknown, if ``calibration`` is a
         multichannel spline calibration (affine corrections are
-        single-channel only), or if fewer bead pairs match than ``model``
-        needs (see ``picasso.transforms.min_points``).
+        single-channel only), if fewer bead pairs match than ``model``
+        needs (see ``picasso.transforms.min_points``), or if the target
+        image is mirrored and ``model`` cannot represent a mirror
+        (``"translation"``, ``"rigid"``).
     """
-    if transform_type not in lib.LATERAL_TRANSFORM_TYPES:
-        raise ValueError(
-            f"Unknown lateral transform type '{transform_type}'; expected "
-            f"one of {lib.LATERAL_TRANSFORM_TYPES}."
-        )
-    if calibration.get("model") in (
-        "spline-3d-multichannel",
-        precision._LINK_XYZ_MODEL,
-    ):
-        raise ValueError(
-            "Lateral corrections apply to single-channel data only, but "
-            f"this is a '{calibration['model']}' calibration, which "
-            "registers its channels itself. Append the transform to a "
-            "single-channel calibration, or save it as a standalone "
-            "lateral calibration."
-        )
+    _check_lateral_target(calibration, transform_type)
     img_ref = _movie_to_image(movie_ref)
     img_target = _movie_to_image(movie_target)
 
@@ -14241,8 +14290,21 @@ def fit_lateral_transform(
     refined_target = _lateral_refine_bead_positions(
         img_target, coarse_target, box
     )
+    coarse = _lateral_coarse_transform(
+        refined_ref, refined_target, box, img_ref.shape
+    )
+    if (
+        coarse is not None
+        and np.linalg.det(coarse.matrix[:2, :2]) < 0
+        and model in ("translation", "rigid")
+    ):
+        raise ValueError(
+            "The target image is mirrored relative to the reference, which "
+            f"a {model} transform cannot represent. Choose an affine (or "
+            "more flexible) model."
+        )
     pairs_ref, pairs_target, idx_ref, idx_target = _lateral_match_bead_pairs(
-        refined_ref, refined_target, return_indices=True
+        refined_ref, refined_target, return_indices=True, coarse=coarse
     )
 
     needed = tform.min_points(model)
@@ -14313,6 +14375,27 @@ def fit_lateral_transform(
         "target_path": target_path,
     }
     return calibration, qc
+
+
+def _check_lateral_target(calibration: dict, transform_type: str) -> None:
+    """Raise ValueError if a ``transform_type`` lateral correction cannot be
+    appended to ``calibration``."""
+    if transform_type not in lib.LATERAL_TRANSFORM_TYPES:
+        raise ValueError(
+            f"Unknown lateral transform type '{transform_type}'; expected "
+            f"one of {lib.LATERAL_TRANSFORM_TYPES}."
+        )
+    if calibration.get("model") in (
+        "spline-3d-multichannel",
+        precision._LINK_XYZ_MODEL,
+    ):
+        raise ValueError(
+            "Lateral corrections apply to single-channel data only, but "
+            f"this is a '{calibration['model']}' calibration, which "
+            "registers its channels itself. Append the transform to a "
+            "single-channel calibration, or save it as a standalone "
+            "lateral calibration."
+        )
 
 
 def plot_lateral_calibration(qc: dict, save_path: str = "") -> None:
@@ -14386,7 +14469,10 @@ def calibrate_lateral_transform(
     The fit is performed in camera pixel coordinates on a per-pixel mean
     of each movie. Bead candidates are found by Gaussian-blur + local-max,
     refined to sub-pixel accuracy by a 2D Gaussian fit, then matched
-    between the two images by mutual nearest neighbor. The transform is
+    between the two images by mutual nearest neighbor. Before matching,
+    every mirror orientation is tried, so a target image that is mirrored
+    (e.g. by a second camera) or displaced by more than the pairing radius
+    is still paired; images that already overlap win a tie. The transform is
     fitted by least squares (see :func:`picasso.transforms.estimate`),
     expressed in nm (the unit of the coordinates it corrects, see
     ``picasso.transforms.Transform.rescaled``) and decomposed into
@@ -14463,4 +14549,235 @@ def calibrate_lateral_transform(
         model=model,
     )
     plot_lateral_calibration(qc, save_path=plot_path)
+    return calibration
+
+
+def _parse_matrix_text(text: str) -> np.ndarray:
+    """The numbers of a matrix typed or pasted as text, as a 2D array.
+
+    Rows are separated by line breaks or semicolons, values by spaces,
+    commas or tabs; brackets are ignored, so MATLAB's ``[a b c; d e f]``
+    and NumPy's ``[[a, b, c], [d, e, f]]`` both read. Without row
+    separators the values are returned as one row."""
+    cleaned = text.replace("[", " ").replace("]", ";").replace(",", " ")
+    rows = []
+    for line in cleaned.replace(";", "\n").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append([float(v) for v in line.split()])
+        except ValueError:
+            raise ValueError(
+                f"Could not read the matrix row '{line.strip()}': only "
+                "numbers are allowed."
+            ) from None
+    if not rows:
+        raise ValueError("The matrix is empty.")
+    if len({len(r) for r in rows}) != 1:
+        raise ValueError("Every row of the matrix needs the same length.")
+    return np.array(rows, dtype=np.float64)
+
+
+def lateral_transform_from_matrix(
+    matrix,
+    *,
+    calibration: dict,
+    transform_type: str = "chromatic",
+    unit: Literal["nm", "px"] = "nm",
+    pixelsize: float | None = None,
+    direction: Literal[
+        "target_to_reference", "reference_to_target"
+    ] = "target_to_reference",
+    layout: Literal["column", "row"] = "column",
+    first_pixel_center: float = 0.0,
+) -> dict:
+    """Append a lateral correction given as a matrix, e.g. from another
+    program, to any calibration dict.
+
+    The counterpart of :func:`calibrate_lateral_transform` for a transform
+    that was not fitted in Picasso. It is converted to Picasso's convention
+    - a ``target -> reference`` map of ``x``/``y`` in nm, the center of the
+    first camera pixel at 0, column vectors - and stored like a fitted one,
+    so the fit applies it in the same way.
+
+    Since v1.0.0.
+
+    Parameters
+    ----------
+    matrix : array-like or str
+        An affine as a 2 x 3 or 3 x 3 matrix, or a projective transform
+        (homography) as a 3 x 3 matrix whose last row is not ``[0, 0, 1]``
+        (transposed for ``layout="row"``). A string is read as rows
+        separated by line breaks or semicolons and values separated by
+        spaces, commas or tabs; brackets are ignored, so text copied from
+        MATLAB, NumPy or a text file can be passed as it is. Six values
+        without row separators are read as two rows of three (three rows
+        of two for ``layout="row"``).
+    calibration : dict
+        Calibration the transform is appended to, as in
+        :func:`calibrate_lateral_transform`; ``{}`` starts a standalone
+        lateral calibration. An existing entry of the same
+        ``transform_type`` is replaced.
+    transform_type : {"astigmatism", "chromatic"}, optional
+        What the transform corrects. Default is "chromatic".
+    unit : {"nm", "px"}, optional
+        The unit of the coordinates the matrix maps: nm, or camera pixels
+        (then ``pixelsize`` is needed). Only the translation depends on
+        it. Default is "nm".
+    pixelsize : float, optional
+        Camera pixel size in nm. Needed for ``unit="px"`` and for a
+        ``first_pixel_center`` other than 0, and recorded in the
+        calibration if given. Default is None.
+    direction : {"target_to_reference", "reference_to_target"}, optional
+        Which way the matrix maps. Picasso maps the target (cylindrical
+        lens image, other color channel) into the reference; a matrix that
+        maps the reference into the target is inverted. Default is
+        "target_to_reference".
+    layout : {"column", "row"}, optional
+        ``"column"``: the matrix multiplies column vectors,
+        ``[x', y', 1]^T = M [x, y, 1]^T``, as in Picasso, NumPy and
+        OpenCV. ``"row"``: it multiplies row vectors,
+        ``[x', y', 1] = [x, y, 1] M``, as MATLAB's ``affine2d`` and
+        ``projective2d`` store ``T``; it is transposed. Default is
+        "column".
+    first_pixel_center : float, optional
+        The coordinate, in camera pixels, of the center of the first
+        pixel in the program the matrix comes from: 0 in Picasso and
+        NumPy, 1 in MATLAB's intrinsic image coordinates, 0.5 where the
+        corner of the image is the origin. Default is 0.0.
+
+    Returns
+    -------
+    calibration : dict
+        The input calibration with the transform (nm) appended to its
+        ``"Lateral transforms"`` list. The entry holds the converted
+        transform (``Transform``), its decomposition (``Decomposition``,
+        see ``picasso.transforms.Transform.decompose``), the matrix as
+        entered and how it was read (``Entered matrix``, ``Entered as``),
+        ``Source: "manual"`` and the format marker. Save it with
+        ``io.save_any_calibration``.
+
+    Raises
+    ------
+    ValueError
+        If ``transform_type``, ``unit``, ``direction`` or ``layout`` is
+        unknown, if ``calibration`` is a multichannel spline calibration,
+        if the matrix cannot be read, has the wrong shape, holds
+        non-finite values or is not invertible, or if ``pixelsize`` is
+        missing where it is needed.
+
+    Warns
+    -----
+    UserWarning
+        If the transform scales areas by more than a factor of 2 (or less
+        than 0.5), which a lateral correction does not; usually a sign of a
+        wrong unit or layout.
+    """
+    _check_lateral_target(calibration, transform_type)
+    if unit not in ("nm", "px"):
+        raise ValueError(f"Unknown unit '{unit}'; expected 'nm' or 'px'.")
+    if direction not in ("target_to_reference", "reference_to_target"):
+        raise ValueError(
+            f"Unknown direction '{direction}'; expected "
+            "'target_to_reference' or 'reference_to_target'."
+        )
+    if layout not in ("column", "row"):
+        raise ValueError(
+            f"Unknown layout '{layout}'; expected 'column' or 'row'."
+        )
+    first_pixel_center = float(first_pixel_center)
+    needs_pixelsize = unit == "px" or first_pixel_center != 0.0
+    if pixelsize is not None:
+        pixelsize = float(pixelsize)
+        if not pixelsize > 0:
+            raise ValueError(
+                f"The camera pixel size must be positive, got {pixelsize} nm."
+            )
+    elif needs_pixelsize:
+        raise ValueError(
+            "A camera pixel size is needed for a matrix in camera pixels or "
+            "a first pixel center other than 0."
+        )
+
+    entered = (
+        _parse_matrix_text(matrix)
+        if isinstance(matrix, str)
+        else np.array(matrix, dtype=np.float64)
+    )
+    if entered.ndim == 1 or (entered.ndim == 2 and entered.shape[0] == 1):
+        flat = entered.ravel()
+        if flat.size == 6:
+            entered = flat.reshape((3, 2) if layout == "row" else (2, 3))
+        elif flat.size == 9:
+            entered = flat.reshape(3, 3)
+    m = entered.T if layout == "row" else entered
+    if m.shape not in ((2, 3), (3, 3)):
+        expected = "3 x 2 or 3 x 3" if layout == "row" else "2 x 3 or 3 x 3"
+        shape = " x ".join(str(n) for n in entered.shape)
+        raise ValueError(
+            f"Expected a {expected} matrix for the {layout} layout, "
+            f"got {shape}."
+        )
+    if not np.all(np.isfinite(m)):
+        raise ValueError("The matrix holds non-finite values.")
+    if m.shape == (2, 3):
+        m = np.vstack([m, [0.0, 0.0, 1.0]])
+    if abs(m[2, 2]) > 1e-12:
+        m = m / m[2, 2]
+    affine = np.allclose(m[2], [0.0, 0.0, 1.0], rtol=0.0, atol=1e-12)
+    singular = (
+        abs(np.linalg.det(m[:2, :2])) < 1e-12
+        if affine
+        else abs(np.linalg.det(m)) < 1e-12
+    )
+    if singular:
+        raise ValueError(
+            "The matrix is not invertible, so it is no coordinate transform."
+        )
+    if affine:
+        m[2] = (0.0, 0.0, 1.0)
+        transform = tform.AffineTransform(matrix=m)
+    else:
+        transform = tform.ProjectiveTransform(matrix=m)
+
+    # Into Picasso's pixel convention: p' = M (p + c) - c, with c the
+    # coordinate the other program gives the first pixel center, in the
+    # unit the matrix maps.
+    if first_pixel_center:
+        c = first_pixel_center * (1.0 if unit == "px" else pixelsize)
+        transform = transform.compose_translations(pre=(c, c), post=(-c, -c))
+    if direction == "reference_to_target":
+        transform = transform.inverse()
+    if unit == "px":
+        transform = transform.rescaled(pixelsize)
+
+    if not tform.is_plausible(transform):
+        det = float(np.linalg.det(transform.jacobian(np.zeros((1, 2)))[0]))
+        warnings.warn(
+            f"This transform scales areas by a factor of {abs(det):.3g}, "
+            "which a lateral correction does not; check the unit and the "
+            "layout of the matrix.",
+            stacklevel=2,
+        )
+    source = (
+        "cylindrical" if transform_type == "astigmatism" else "target channel"
+    )
+    entry = {
+        "Type": transform_type,
+        "Transform": transform.to_dict(),
+        "Direction": f"{source} -> reference (x = col, y = row)",
+        "Source": "manual",
+        "Entered matrix": [[float(v) for v in row] for row in entered],
+        "Entered as": {
+            "unit": unit,
+            "direction": direction,
+            "layout": layout,
+            "first_pixel_center": first_pixel_center,
+        },
+        "Decomposition": transform.decompose(),
+        io.FORMAT_VERSION_ATTR: io.FORMAT_VERSION,
+    }
+    if pixelsize is not None:
+        entry["Pixelsize (nm)"] = pixelsize
+    lib.append_lateral_transform(calibration, entry)
     return calibration

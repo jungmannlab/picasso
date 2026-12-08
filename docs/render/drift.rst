@@ -49,6 +49,22 @@ Please refer to `Ma et al., Science Advances, 2024 <https://doi.org/10.1126/scia
 3. After the algorithm finishes, the estimated drift will be displayed in a
    pop-up window, and the display will show the drift-corrected image.
 
+   .. figure:: /images/drift-aim.png
+      :width: 580px
+      :class: screenshot only-light
+      :alt: Drift Plot window: left, the drift in x and y in nm against the frame number, two curves with small jitter; right, the path of the drift in the x-y plane
+
+      The drift plot after AIM: the drift in x and y against the frame
+      (left) and its path in the x-y plane (right).
+
+   .. figure:: /images/drift-aim-dark.png
+      :width: 580px
+      :class: screenshot only-dark
+      :alt: Drift Plot window: left, the drift in x and y in nm against the frame number, two curves with small jitter; right, the path of the drift in the x-y plane
+
+      The drift plot after AIM: the drift in x and y against the frame
+      (left) and its path in the x-y plane (right).
+
 .. dropdown:: Python
    :icon: code
    :class-container: api-example

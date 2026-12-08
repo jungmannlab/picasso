@@ -11,6 +11,7 @@ Graphical user interface for localizing single molecules.
 
 from __future__ import annotations
 
+import functools
 import glob
 import math
 import os.path
@@ -55,7 +56,7 @@ from .. import transforms as transforms_mod
 from ..fitting import precision, residualfit, splinefit
 from .app import run_gui
 from . import theme
-from . import shortcuts, toolbars
+from . import minigame, shortcuts, toolbars
 from .scalebar_settings import ScaleBarOptions
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -813,6 +814,11 @@ _CONVERGENCE_MINIMUMS = dict.fromkeys(_VECTORFIT_CODES, 1e-12)
 # Steps allotted to each file in the load progress dialog, so the bar can
 # advance smoothly within a file from the loader's per-page reports.
 PROGRESS_RESOLUTION = 1000
+# how often (ms) a batch localization checks whether the current movie
+# is done, see Window._batch_poll
+BATCH_POLL_INTERVAL = 200
+# movies listed by name in the summary of a batch localization
+BATCH_SUMMARY_LINES = 25
 
 # position of a file within a multi-file movie, appended to the loader's
 # phase labels by ``picasso.io``: "(2/3)" or "(2/3, part 1/2)"
@@ -1318,6 +1324,8 @@ class View(QtWidgets.QGraphicsView):
         self.window = window
         self.setAcceptDrops(True)
         self.pan = False
+        # move events without a button pressed, for the pixel value readout
+        self.viewport().setMouseTracking(True)
         self.hscrollbar = self.horizontalScrollBar()
         self.hscrollbar.valueChanged.connect(self.on_scroll)
         self.vscrollbar = self.verticalScrollBar()
@@ -1443,7 +1451,9 @@ class View(QtWidgets.QGraphicsView):
             event.ignore()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Update the rubber band or pan the view."""
+        """Show the value of the pixel under the cursor; update the
+        rubber band or pan the view."""
+        self.window.update_pixel_value(self.mapToScene(event.pos()))
         if (
             self.split_fov_mode
             and self._moving_roi is not None
@@ -1600,6 +1610,11 @@ class View(QtWidgets.QGraphicsView):
         self.window.draw_frame()
         event.accept()
 
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        """Clear the pixel value readout when the cursor leaves."""
+        self.window.update_pixel_value(None)
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Zoom in/out with the mouse wheel, centered on the cursor."""
         scale = 1.008 ** (-event.angleDelta().y())
@@ -1665,6 +1680,19 @@ class Scene(QtWidgets.QGraphicsScene):
         """Loads when dropped into the scene."""
         path, ext = self.path_from_drop(event)
         self.window.open(path)
+
+
+def _format_pixel_value(value: float) -> str:
+    """Format a movie pixel value for the status bar: integers exactly,
+    floats (filtered or summed frames) with six significant digits."""
+    value = np.asarray(value).item()
+    if isinstance(value, (int, np.integer)):
+        return f"{value:,}"
+    if not np.isfinite(value):
+        return str(value)
+    if float(value).is_integer() and abs(value) < 1e15:
+        return f"{int(value):,}"
+    return f"{value:,.6g}"
 
 
 def format_hover_tooltip(row: pd.Series) -> str:
@@ -3038,6 +3066,151 @@ class LifetimeDialog(lib.Dialog):
         style.style_axes(axes)
         style.label(axes, "Microtime (ns)", "Counts")
         self.canvas.draw_idle()
+
+
+class BatchLocalizeDialog(lib.Dialog):
+    """Dialog for choosing the movies of a batch localization (see
+    ``Window.start_batch_localize``), the GUI counterpart of
+    ``picasso localize`` on a folder.
+
+    Each movie is localized with the current settings, so the dialog
+    has no settings of its own.
+    """
+
+    def __init__(self, window: QtWidgets.QWidget) -> None:
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Batch localize")
+        self.resize(700, 420)
+        vbox = QtWidgets.QVBoxLayout(self)
+        label = QtWidgets.QLabel(
+            "Each movie is opened, identified, fitted and saved next to"
+            " it (_locs.hdf5), as Localize (Identify & Fit) does, with the"
+            " current settings of the Parameters dialog, including the"
+            " ROI, the frame range and the drift correction. A movie"
+            " without metadata asks for it when it is opened."
+        )
+        label.setWordWrap(True)
+        vbox.addWidget(label)
+
+        hbox = QtWidgets.QHBoxLayout()
+        vbox.addLayout(hbox)
+        self.file_list = QtWidgets.QListWidget()
+        self.file_list.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.file_list.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)
+        hbox.addWidget(self.file_list)
+
+        buttons_vbox = QtWidgets.QVBoxLayout()
+        hbox.addLayout(buttons_vbox)
+        for label_text, slot in (
+            ("Add movies...", self.add_files),
+            ("Add folder...", self.add_folder),
+            ("Remove", self.remove_selected),
+            ("Clear", self.file_list.clear),
+        ):
+            button = QtWidgets.QPushButton(label_text)
+            button.setAutoDefault(False)
+            button.clicked.connect(slot)
+            buttons_vbox.addWidget(button)
+        buttons_vbox.addStretch(1)
+
+        self.count_label = QtWidgets.QLabel()
+        vbox.addWidget(self.count_label)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setText("Localize all")
+        vbox.addWidget(self.buttons)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.file_list.model().rowsInserted.connect(self._update_count)
+        self.file_list.model().rowsRemoved.connect(self._update_count)
+        self._update_count()
+
+    def _directory(self) -> str | None:
+        pwd = getattr(self.window, "pwd", None)
+        if not pwd:
+            return None
+        return pwd if os.path.isdir(pwd) else os.path.dirname(pwd)
+
+    def add_paths(self, paths: list[str]) -> None:
+        """Append ``paths`` that are not listed yet."""
+        existing = set(self.paths())
+        for path in paths:
+            path = os.path.abspath(path)
+            if path in existing:
+                continue
+            existing.add(path)
+            item = QtWidgets.QListWidgetItem(path)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.file_list.addItem(item)
+
+    def add_files(self) -> None:
+        """Add movies chosen in a file dialog."""
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self,
+            "Add movies",
+            directory=self._directory(),
+            filter=IMAGE_FILTER,
+        )
+        if paths:
+            self.window.pwd = paths[0]
+            self.add_paths(paths)
+
+    def add_folder(self) -> None:
+        """Add the movies of a folder (not its sub-folders), as
+        ``picasso localize`` finds them (see ``io.find_movies``)."""
+        directory = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Add the movies of a folder", directory=self._directory()
+        )
+        if not directory:
+            return
+        paths = io.find_movies(directory)
+        if not paths:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                f"No movies were found in {directory}.",
+            )
+            return
+        self.window.pwd = directory
+        self.add_paths(paths)
+
+    def remove_selected(self) -> None:
+        for item in self.file_list.selectedItems():
+            self.file_list.takeItem(self.file_list.row(item))
+
+    def _update_count(self) -> None:
+        n = self.file_list.count()
+        self.count_label.setText(f"{n} movie(s)")
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setEnabled(n > 0)
+
+    def paths(self) -> list[str]:
+        """The absolute movie paths in their order."""
+        return [
+            self.file_list.item(row).data(QtCore.Qt.ItemDataRole.UserRole)
+            for row in range(self.file_list.count())
+        ]
+
+    @staticmethod
+    def getPaths(parent: QtWidgets.QWidget) -> tuple[list[str], bool]:
+        dialog = BatchLocalizeDialog(parent)
+        result = dialog.exec()
+        return (
+            dialog.paths(),
+            result == QtWidgets.QDialog.DialogCode.Accepted,
+        )
 
 
 class ConcatenateMoviesDialog(lib.Dialog):
@@ -4858,30 +5031,74 @@ class CalibrateAffineDialog(lib.Dialog):
         type_row.addWidget(lib.HelpButton(self.LATERAL_URL))
         vbox.addLayout(type_row)
 
+        source_row = QtWidgets.QHBoxLayout()
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItem("Fit from bead images", "fit")
+        self.source_combo.addItem("Enter matrix", "matrix")
+        self.source_combo.setToolTip(
+            "Fit the transform from two bead images, or enter one that\n"
+            "was obtained elsewhere, e.g. with another program."
+        )
+        source_row.addWidget(QtWidgets.QLabel("Source:"))
+        source_row.addWidget(self.source_combo)
+        source_row.addStretch(1)
+        vbox.addLayout(source_row)
+
+        # the widgets of "Fit from bead images"
+        self.fit_box = QtWidgets.QWidget()
+        fit_vbox = QtWidgets.QVBoxLayout(self.fit_box)
+        fit_vbox.setContentsMargins(0, 0, 0, 0)
         model_row = QtWidgets.QHBoxLayout()
         self.model_combo = _transform_model_combo()
         model_row.addWidget(QtWidgets.QLabel("Transform model:"))
         model_row.addWidget(self.model_combo)
         model_row.addStretch(1)
-        vbox.addLayout(model_row)
-
-        grid = QtWidgets.QGridLayout()
-
-        rows = [
-            (self._browse_reference, self._show_reference),
-            (self._browse_target, self._show_target),
-            (self._browse_calibration, None),
-        ]
+        fit_vbox.addLayout(model_row)
+        fit_grid = QtWidgets.QGridLayout()
         self.reference_edit = QtWidgets.QLineEdit()
         self.target_edit = QtWidgets.QLineEdit()
-        self.calibration_edit = QtWidgets.QLineEdit()
-        edits = [
-            self.reference_edit,
-            self.target_edit,
-            self.calibration_edit,
-        ]
         self.reference_label = QtWidgets.QLabel()
         self.target_label = QtWidgets.QLabel()
+        image_rows = [
+            (
+                self.reference_label,
+                self.reference_edit,
+                self._browse_reference,
+                self._show_reference,
+            ),
+            (
+                self.target_label,
+                self.target_edit,
+                self._browse_target,
+                self._show_target,
+            ),
+        ]
+        for row_idx, (label, edit, browse, show) in enumerate(image_rows):
+            edit.setReadOnly(True)
+            edit.setMinimumWidth(400)
+            browse_button = QtWidgets.QPushButton("Browse")
+            browse_button.clicked.connect(browse)
+            show_button = QtWidgets.QPushButton("Show")
+            show_button.setToolTip(
+                "Load this image in the main window and open the"
+                " parameters dialog to tune the identification"
+                " parameters (box size, min. net gradient) with a"
+                " live preview."
+            )
+            show_button.clicked.connect(show)
+            fit_grid.addWidget(label, row_idx, 0)
+            fit_grid.addWidget(edit, row_idx, 1)
+            fit_grid.addWidget(browse_button, row_idx, 2)
+            fit_grid.addWidget(show_button, row_idx, 3)
+        fit_vbox.addLayout(fit_grid)
+        vbox.addWidget(self.fit_box)
+
+        # the widgets of "Enter matrix"
+        self.matrix_box = self._build_matrix_box()
+        vbox.addWidget(self.matrix_box)
+
+        grid = QtWidgets.QGridLayout()
+        self.calibration_edit = QtWidgets.QLineEdit()
         calibration_label = QtWidgets.QLabel("Calibration:")
         calibration_tooltip = (
             "Where the transform is stored. Select an existing calibration\n"
@@ -4891,37 +5108,22 @@ class CalibrateAffineDialog(lib.Dialog):
         )
         calibration_label.setToolTip(calibration_tooltip)
         self.calibration_edit.setToolTip(calibration_tooltip)
-        labels = [self.reference_label, self.target_label, calibration_label]
-        for row_idx, ((slot, show_slot), edit, label) in enumerate(
-            zip(rows, edits, labels)
-        ):
-            edit.setReadOnly(True)
-            edit.setMinimumWidth(400)
-            button = QtWidgets.QPushButton("Browse")
-            button.clicked.connect(slot)
-            grid.addWidget(label, row_idx, 0)
-            grid.addWidget(edit, row_idx, 1)
-            grid.addWidget(button, row_idx, 2)
-            if show_slot is not None:
-                show_button = QtWidgets.QPushButton("Show")
-                show_button.setToolTip(
-                    "Load this image in the main window and open the"
-                    " parameters dialog to tune the identification"
-                    " parameters (box size, min. net gradient) with a"
-                    " live preview."
-                )
-                show_button.clicked.connect(show_slot)
-                grid.addWidget(show_button, row_idx, 3)
-            else:
-                new_button = QtWidgets.QPushButton("New")
-                new_button.setToolTip(
-                    "Create a new standalone lateral calibration file\n"
-                    "(.yaml), holding only lateral corrections. Use it when\n"
-                    "there is no 3D calibration to append to, e.g. a\n"
-                    "chromatic correction for 2D data."
-                )
-                new_button.clicked.connect(self._new_calibration)
-                grid.addWidget(new_button, row_idx, 3)
+        self.calibration_edit.setReadOnly(True)
+        self.calibration_edit.setMinimumWidth(400)
+        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button.clicked.connect(self._browse_calibration)
+        new_button = QtWidgets.QPushButton("New")
+        new_button.setToolTip(
+            "Create a new standalone lateral calibration file\n"
+            "(.yaml), holding only lateral corrections. Use it when\n"
+            "there is no 3D calibration to append to, e.g. a\n"
+            "chromatic correction for 2D data."
+        )
+        new_button.clicked.connect(self._new_calibration)
+        grid.addWidget(calibration_label, 0, 0)
+        grid.addWidget(self.calibration_edit, 0, 1)
+        grid.addWidget(browse_button, 0, 2)
+        grid.addWidget(new_button, 0, 3)
         self._update_labels()
         vbox.addLayout(grid)
 
@@ -4944,15 +5146,188 @@ class CalibrateAffineDialog(lib.Dialog):
             "Calibrate",
             QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole,
         )
-        self.calibrate_button.setToolTip(
-            "Fit the transform and append it to the calibration file.\n"
-            "The dialog stays open so the bead pairing can be inspected\n"
-            "on both images with 'Show'."
-        )
+        # text and tooltip follow the source, see _update_source
         self.calibrate_button.setDefault(True)
         self.calibrate_button.clicked.connect(self.calibrate_requested.emit)
         vbox.addWidget(self.buttons)
         self.buttons.rejected.connect(self.reject)
+        self.source_combo.currentIndexChanged.connect(self._update_source)
+        self.type_combo.currentIndexChanged.connect(
+            self._update_matrix_preview
+        )
+        self._update_source()
+
+    # (label, data) of the matrix conventions, Picasso's own first
+    MATRIX_UNITS = (("nm", "nm"), ("camera pixels", "px"))
+    MATRIX_DIRECTIONS = (
+        ("target \u2192 reference", "target_to_reference"),
+        ("reference \u2192 target", "reference_to_target"),
+    )
+    MATRIX_LAYOUTS = (
+        ("column vectors: [x' y' 1]\u1d40 = M [x y 1]\u1d40", "column"),
+        ("row vectors: [x' y' 1] = [x y 1] M", "row"),
+    )
+
+    def _build_matrix_box(self) -> QtWidgets.QWidget:
+        """The widgets for entering a transform as a matrix, with a live
+        readout of what it does once converted to Picasso's convention."""
+        box = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.matrix_edit = QtWidgets.QPlainTextEdit("1 0 0\n0 1 0\n0 0 1")
+        self.matrix_edit.setFont(
+            QtGui.QFontDatabase.systemFont(
+                QtGui.QFontDatabase.SystemFont.FixedFont
+            )
+        )
+        line = self.matrix_edit.fontMetrics().lineSpacing()
+        self.matrix_edit.setFixedHeight(5 * line)
+        self.matrix_edit.setToolTip(
+            "An affine (2 x 3 or 3 x 3) or a projective transform (3 x 3).\n"
+            "Rows are separated by line breaks or ';', values by spaces,\n"
+            "commas or tabs; brackets are ignored, so a matrix copied from\n"
+            "MATLAB, Python or a text file can be pasted as it is."
+        )
+        form.addRow("Matrix:", self.matrix_edit)
+
+        def combo(items, tooltip):
+            widget = QtWidgets.QComboBox()
+            for label, data in items:
+                widget.addItem(label, data)
+            widget.setToolTip(tooltip)
+            widget.currentIndexChanged.connect(self._update_matrix_preview)
+            return widget
+
+        self.matrix_unit_combo = combo(
+            self.MATRIX_UNITS,
+            "The unit of the coordinates the matrix maps. Only the\n"
+            "translation depends on it.",
+        )
+        form.addRow("Unit:", self.matrix_unit_combo)
+        self.matrix_direction_combo = combo(
+            self.MATRIX_DIRECTIONS,
+            "Which way the matrix maps. Picasso maps the image to be\n"
+            "corrected (target) into the reference; a matrix that maps\n"
+            "the reference into the target is inverted.",
+        )
+        form.addRow("Direction:", self.matrix_direction_combo)
+        self.matrix_layout_combo = combo(
+            self.MATRIX_LAYOUTS,
+            "Column vectors: the convention of Picasso, NumPy and OpenCV.\n"
+            "Row vectors: the convention of MATLAB's affine2d and\n"
+            "projective2d (property T); the matrix is transposed.",
+        )
+        form.addRow("Layout:", self.matrix_layout_combo)
+        self.first_pixel_spin = QtWidgets.QDoubleSpinBox()
+        self.first_pixel_spin.setRange(-10.0, 10.0)
+        self.first_pixel_spin.setSingleStep(0.5)
+        self.first_pixel_spin.setDecimals(2)
+        self.first_pixel_spin.setSuffix(" px")
+        self.first_pixel_spin.setToolTip(
+            "The coordinate of the center of the first pixel in the\n"
+            "program the matrix comes from: 0 in Picasso and Python,\n"
+            "1 in MATLAB's image coordinates, 0.5 where the corner of the\n"
+            "image is the origin."
+        )
+        self.first_pixel_spin.valueChanged.connect(self._update_matrix_preview)
+        form.addRow("First pixel center:", self.first_pixel_spin)
+        self.matrix_pixelsize_spin = QtWidgets.QDoubleSpinBox()
+        self.matrix_pixelsize_spin.setRange(0.01, 1e6)
+        self.matrix_pixelsize_spin.setDecimals(2)
+        self.matrix_pixelsize_spin.setSuffix(" nm")
+        self.matrix_pixelsize_spin.setValue(_default_pixelsize(self.window))
+        self.matrix_pixelsize_spin.setToolTip(
+            "Camera pixel size, recorded in the calibration. Used to\n"
+            "convert a matrix in camera pixels or a first pixel center\n"
+            "other than 0 to nm."
+        )
+        self.matrix_pixelsize_spin.valueChanged.connect(
+            self._update_matrix_preview
+        )
+        form.addRow("Camera pixel size:", self.matrix_pixelsize_spin)
+        self.matrix_preview = QtWidgets.QLabel()
+        self.matrix_preview.setWordWrap(True)
+        self.matrix_preview.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        form.addRow("In Picasso:", self.matrix_preview)
+        self.matrix_edit.textChanged.connect(self._update_matrix_preview)
+        return box
+
+    @property
+    def source(self) -> str:
+        """``"fit"`` (from bead images) or ``"matrix"`` (entered)."""
+        return self.source_combo.currentData()
+
+    @property
+    def matrix_text(self) -> str:
+        return self.matrix_edit.toPlainText()
+
+    def matrix_kwargs(self) -> dict:
+        """How the entered matrix is to be read, as the keyword arguments
+        of ``localize.lateral_transform_from_matrix``."""
+        return {
+            "unit": self.matrix_unit_combo.currentData(),
+            "direction": self.matrix_direction_combo.currentData(),
+            "layout": self.matrix_layout_combo.currentData(),
+            "first_pixel_center": self.first_pixel_spin.value(),
+            "pixelsize": self.matrix_pixelsize_spin.value(),
+        }
+
+    def _update_source(self) -> None:
+        """Show only the widgets of the selected source."""
+        matrix = self.source == "matrix"
+        self.fit_box.setVisible(not matrix)
+        self.matrix_box.setVisible(matrix)
+        if matrix:
+            self.calibrate_button.setText("Save")
+            self.calibrate_button.setToolTip(
+                "Convert the matrix and append it to the calibration file."
+            )
+            self._update_matrix_preview()
+        else:
+            self.calibrate_button.setText("Calibrate")
+            self.calibrate_button.setToolTip(
+                "Fit the transform and append it to the calibration file.\n"
+                "The dialog stays open so the bead pairing can be inspected\n"
+                "on both images with 'Show'."
+            )
+        self.adjustSize()
+
+    def _update_matrix_preview(self) -> None:
+        """Describe the entered matrix as Picasso will apply it, or say why
+        it cannot be used."""
+        if self.source != "matrix":
+            return
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                calibration = localize.lateral_transform_from_matrix(
+                    self.matrix_text,
+                    calibration={},
+                    transform_type=self.transform_type,
+                    **self.matrix_kwargs(),
+                )
+        except ValueError as e:
+            self.matrix_preview.setText(str(e))
+            self.matrix_preview.setStyleSheet("color: #d62728;")
+            self.calibrate_button.setEnabled(False)
+            return
+        (entry,) = lib.lateral_transforms(calibration)
+        d = entry["Decomposition"]
+        text = (
+            f"{entry['Transform']['model']}, rotation "
+            f"{d['rotation_deg']:.4f}\u00b0, scale x {d['scale_x']:.5f} / "
+            f"y {d['scale_y']:.5f}, shear {d['shear_deg']:.4f}\u00b0, "
+            f"shift x {d['tx_nm']:.1f} / y {d['ty_nm']:.1f} nm"
+        )
+        if d.get("mirror"):
+            text += f", mirrored (flip {d['flip_axis']})"
+        if caught:
+            text += "\n" + str(caught[0].message)
+        self.matrix_preview.setText(text)
+        self.matrix_preview.setStyleSheet("color: #d62728;" if caught else "")
+        self.calibrate_button.setEnabled(True)
 
     @property
     def transform_type(self) -> str:
@@ -6374,8 +6749,8 @@ class ParametersDialog(lib.Dialog):
         load_spline_calib = QtWidgets.QPushButton("Load calibration")
         load_spline_calib.setToolTip(
             "Load a cubic-spline PSF calibration (.hdf5), built via\n"
-            "3D > Calibrate spline PSF. Used by the 'Experimental PSF\n"
-            "(cubic spline)' fit model."
+            "Calibration > Calibrate spline PSF. Used by the\n"
+            "'Experimental PSF (cubic spline)' fit model."
         )
         load_spline_calib.setAutoDefault(False)
         load_spline_calib.clicked.connect(self.load_spline_calib)
@@ -6593,7 +6968,7 @@ class ParametersDialog(lib.Dialog):
         affine_groupbox.setToolTip(
             "Corrections applied to the fitted x/y, typically a\n"
             "chromatic-aberration correction. Build one with\n"
-            "3D > Calibrate lateral transform and load it here.\n\n"
+            "Calibration > Calibrate lateral transform and load it here.\n\n"
             "Works with 2D and 3D fits alike. With astigmatic 3D fitting\n"
             "these are applied after the z fit, on top of any correction\n"
             "the 3D calibration carries - so keeping a correction in its\n"
@@ -7561,7 +7936,8 @@ class ParametersDialog(lib.Dialog):
                 "Load lateral correction",
                 "No affine corrections found in: "
                 + ", ".join(empty)
-                + ".\nBuild one with 3D > Calibrate lateral transform.",
+                + ".\nBuild one with Calibration > Calibrate lateral "
+                "transform.",
             )
         if already:
             QtWidgets.QMessageBox.warning(
@@ -8009,7 +8385,7 @@ class ParametersDialog(lib.Dialog):
         )
         self.q_worker.progressMade.connect(self.quality_progress)
         self.q_worker.finished.connect(self.quality_progress_finished)
-        self.q_worker.start()
+        self.window._start_worker(self.q_worker)
 
     def on_aim_undrift_changed(self, state: int) -> None:
         """Enable/disable AIM segmentation spinbox."""
@@ -8795,6 +9171,213 @@ class LocColumnSelectionDialog(lib.Dialog):
             checkbox.setChecked(is_checked)
 
 
+class TaskStatusWidget(QtWidgets.QWidget):
+    """The running task in the status bar: a progress bar, the time
+    left and, if switched on in the user settings, "Play a minigame"
+    (``picasso.gui.minigame``); hidden while nothing runs.
+
+    The window starts its workers with ``Window._start_worker``, which
+    registers them here. Workers that run back to back, e.g., the
+    identification and the fit that follows it, or the channels of a
+    batch, are one task. The progress handlers report the progress
+    (``set_progress``) and the abort and failure handlers how the task
+    ended (``set_outcome``).
+
+    Parameters
+    ----------
+    window : Window
+        The Localize window, whose status bar shows the widget.
+    """
+
+    def __init__(self, window: Window) -> None:
+        super().__init__(window)
+        self._window = window
+        # the animal (if switched on) walks above a thin bar, to keep
+        # the status bar low
+        self.bar = lib_qt.AnimalProgressBar(animal_height=14, bar_height=6)
+        self.bar.set_animal_shown(False)  # read anew for each task
+        self.bar.setTextVisible(False)
+        self.bar.setFixedWidth(120)
+        self.remaining = QtWidgets.QLabel()
+        # room for the usual text, so the message next to it does not
+        # jump with every update
+        self.remaining.setMinimumWidth(
+            self.remaining.fontMetrics().horizontalAdvance(
+                "100 %, 00m:00s left"
+            )
+        )
+        self.play_button = QtWidgets.QToolButton()
+        self.play_button.setIcon(minigame.play_icon())
+        self.play_button.setText(minigame.play_button_text())
+        self.play_button.setToolTip(minigame.play_button_text())
+        self.play_button.setToolButtonStyle(
+            QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.play_button.setAutoRaise(True)
+        self.play_button.clicked.connect(self.play)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        for widget in (self.bar, self.remaining, self.play_button):
+            layout.addWidget(widget)
+        # as wide as its contents: the rest is the message's
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        self._workers: list[QtCore.QThread] = []
+        self._outcome: str | None = None
+        self._message = ""
+        self.link: minigame.TaskLink | None = None
+        window.abort_action.changed.connect(self._on_abort_changed)
+        window.status_bar.messageChanged.connect(self._on_message)
+        window.status_bar.installEventFilter(self)
+        self.hide()
+
+    #: The message left of the widget keeps at least this many average
+    #: characters; with less room, the Play button shows only its icon.
+    MIN_MESSAGE_CHARS = 45
+
+    def eventFilter(
+        self, watched: QtCore.QObject, event: QtCore.QEvent
+    ) -> bool:
+        """Fit the Play button to the status bar's new width."""
+        if event.type() == QtCore.QEvent.Type.Resize:
+            self._fit_play_button()
+        return False
+
+    def _set_play_text(self, text: str) -> None:
+        self.play_button.setText(text)
+        self.play_button.setToolTip(text)
+        self._fit_play_button()
+
+    def _fit_play_button(self) -> None:
+        """Show the Play button's text only if the message keeps room
+        for ``MIN_MESSAGE_CHARS`` characters; otherwise only its icon,
+        with the text as the tooltip."""
+        window = self._window
+        status_bar = getattr(window, "status_bar", None)
+        if status_bar is None:
+            return
+        button = self.play_button
+        metrics = button.fontMetrics()
+        text_width = metrics.horizontalAdvance(button.text()) + 8
+        compact = (
+            button.toolButtonStyle()
+            == QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        # the permanent widgets as wide as with the text on the button
+        used = self.sizeHint().width() + (text_width if compact else 0)
+        for name in (
+            "pixel_value_label",
+            "batch_label",
+            "status_bar_frame_indicator",
+        ):
+            widget = getattr(window, name, None)
+            if widget is not None and not widget.isHidden():
+                used += widget.sizeHint().width() + 6
+        room = status_bar.width() - used - 24  # margins, size grip
+        wanted = self.MIN_MESSAGE_CHARS * metrics.averageCharWidth()
+        style = (
+            QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+            if room < wanted
+            else QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        if button.toolButtonStyle() != style:
+            button.setToolButtonStyle(style)
+
+    def track(self, worker: QtCore.QThread) -> None:
+        """Show the task of ``worker`` until it and the workers started
+        after it finished. Call before ``worker.start()``. Only a
+        ``QThread`` can be followed; anything else (e.g., a stand-in for
+        a worker) runs without the status bar."""
+        if not isinstance(worker, QtCore.QThread):
+            return
+        # the base class's signal: the workers declare a ``finished``
+        # signal of their own
+        QtCore.QThread.finished.__get__(worker, QtCore.QThread).connect(
+            functools.partial(self._on_worker_finished, worker)
+        )
+        self._workers.append(worker)
+        if self.link is None:
+            self._begin()
+
+    def _begin(self) -> None:
+        window = self._window
+        self._outcome = None
+        self._message = window.status_bar.currentMessage()
+        self.link = minigame.TaskLink(
+            "Localize", window=window, cancel=window.abort_action.trigger
+        )
+        if self._message:
+            self.link.set_label(self._message)
+        self.link.set_cancelable(window.abort_action.isEnabled())
+        self._set_play_text(minigame.play_button_text())
+        # read anew for every task: the user settings may have changed
+        self.play_button.setVisible(minigame.offered())
+        self.bar.set_animal_shown(lib_qt.progress_animal_shown())
+        self._update_bar()
+        self.show()
+        minigame.follow(self.link)
+
+    def set_progress(self, value: int, maximum: int) -> None:
+        """Show the progress of the current step: ``value`` of
+        ``maximum`` items (0 if unknown) done."""
+        if self.link is None:
+            return
+        self.link.set_progress(value, maximum)
+        self._update_bar()
+
+    def set_outcome(self, outcome: str) -> None:
+        """Report how the task ended, "canceled" or "failed"; default
+        "finished"."""
+        self._outcome = outcome
+
+    def _update_bar(self) -> None:
+        link = self.link
+        maximum = max(link.maximum, 0)
+        self.bar.setRange(0, maximum)
+        text = ""
+        if maximum:
+            value = min(link.value, maximum)
+            self.bar.setValue(value)
+            text = f"{100 * value // maximum} %"
+            remaining = link.time_remaining()
+            if remaining:
+                text += f", {remaining} left"
+        self.remaining.setText(text)
+
+    def _on_message(self, message: str) -> None:
+        # an empty message clears the status bar, e.g., on menu hover
+        if self.link is not None and message:
+            self._message = message
+            self.link.set_label(message)
+
+    def _on_abort_changed(self) -> None:
+        if self.link is not None:
+            self.link.set_cancelable(self._window.abort_action.isEnabled())
+
+    def _on_worker_finished(self, worker: QtCore.QThread) -> None:
+        if worker in self._workers:
+            self._workers.remove(worker)
+        if not self._workers:
+            # the finished handlers may start the next worker of the
+            # task from the event loop
+            QtCore.QTimer.singleShot(0, self._end_if_idle)
+
+    def _end_if_idle(self) -> None:
+        if self._workers or self.link is None:
+            return
+        link, self.link = self.link, None
+        self.hide()
+        link.end(self._outcome or "finished", self._message)
+
+    def play(self) -> None:
+        """Open the minigame, showing the running task."""
+        minigame.play(self.link)
+        self._set_play_text(minigame.play_button_text())
+
+
 class Window(QtWidgets.QMainWindow):
     """The main window.
 
@@ -8980,7 +9563,34 @@ class Window(QtWidgets.QMainWindow):
         central_layout.addWidget(self.frame_slider)
         central_layout.addWidget(self.contrast_bar)
         self.setCentralWidget(central_widget)
-        self.status_bar = self.statusBar()
+        # long messages end with "..." instead of being cut off
+        self.status_bar = lib_qt.use_elided_status_bar(self)
+        # the value of the pixel under the cursor, see update_pixel_value;
+        # shown once a movie is open
+        self.pixel_value_label = QtWidgets.QLabel()
+        self.pixel_value_label.setToolTip(
+            "Position (x, y) and value of the movie pixel under the cursor,"
+            "\nindependent of the contrast. With an identification filter"
+            "\n(or a channel sum) on, the displayed value follows the raw one."
+        )
+        self.pixel_value_label.setVisible(False)
+        # wide enough for a typical value, so that the status message
+        # does not jump while the cursor moves
+        self.pixel_value_label.setMinimumWidth(
+            self.pixel_value_label.fontMetrics().horizontalAdvance(
+                "Pixel x 0000, y 0000: 00,000"
+            )
+        )
+        self.status_bar.addPermanentWidget(self.pixel_value_label)
+        # (frame number, raw frame) of the last raw value read, so that
+        # hovering does not read the frame from disk on every move
+        self._pixel_raw_frame = None
+        self.task_status = TaskStatusWidget(self)
+        self.status_bar.addPermanentWidget(self.task_status)
+        # the movie a batch localization is at, see start_batch_localize
+        self.batch_label = QtWidgets.QLabel()
+        self.batch_label.setVisible(False)
+        self.status_bar.addPermanentWidget(self.batch_label)
         self.status_bar_frame_indicator = QtWidgets.QLabel()
         self.status_bar.addPermanentWidget(self.status_bar_frame_indicator)
 
@@ -9049,6 +9659,12 @@ class Window(QtWidgets.QMainWindow):
         # ... and for a "Fit" batch that fits every channel (or split-FOV
         # region) on its own, see ``_fit_independent``.
         self._multi_fit = None
+        # Bookkeeping for "Batch localize", which opens and localizes
+        # several movies in turn; None when not running.
+        self._batch = None
+        self._batch_timer = QtCore.QTimer(self)
+        self._batch_timer.setInterval(BATCH_POLL_INTERVAL)
+        self._batch_timer.timeout.connect(self._batch_poll)
         # Split-FOV region currently being fitted on its own: its label is
         # appended to every file that fit writes (see channel_output_base).
         self._region_suffix = ""
@@ -9599,6 +10215,9 @@ class Window(QtWidgets.QMainWindow):
         localize_action.setShortcut("Ctrl+L")
         localize_action.triggered.connect(self.localize)
         analyze_menu.addAction(localize_action)
+        batch_localize_action = analyze_menu.addAction("Batch localize...")
+        batch_localize_action.triggered.connect(self.batch_localize_dialog)
+        analyze_menu.addAction(batch_localize_action)
         analyze_menu.addSeparator()
         self.abort_action = analyze_menu.addAction("Abort")
         self.abort_action.setShortcut("Ctrl+.")
@@ -9627,9 +10246,10 @@ class Window(QtWidgets.QMainWindow):
             "Calibrate lateral transform (astigmatism / chromatic)..."
         )
         calibrate_affine_action.setToolTip(
-            "Fit a lateral correction from two bead images and append\n"
-            "it to any calibration (Gaussian, spline, or a new\n"
-            "standalone lateral calibration). Several corrections stack\n"
+            "Fit a lateral correction from two bead images, or enter a\n"
+            "matrix from other software, and append it to any\n"
+            "calibration (Gaussian, spline, or a new standalone\n"
+            "lateral calibration). Several corrections stack\n"
             "and are applied one after another."
         )
         calibrate_affine_action.triggered.connect(self.calibrate_affine)
@@ -9788,6 +10408,9 @@ class Window(QtWidgets.QMainWindow):
         the result to the selected calibration file. Called when the
         affine-transform calibration dialog is accepted."""
         dialog = self._affine_dialog
+        if dialog.source == "matrix":
+            self._save_lateral_matrix(dialog)
+            return
         ref_path = dialog.reference_path
         target_path = dialog.target_path
         calib_path = dialog.calibration_path
@@ -9844,7 +10467,49 @@ class Window(QtWidgets.QMainWindow):
         worker.canceled.connect(self.on_affine_calibration_canceled)
         self.affine_calibration_worker = worker
         self.status_bar.showMessage("Calibrating lateral transform ...")
-        worker.start()
+        self._start_worker(worker)
+
+    def _save_lateral_matrix(self, dialog: CalibrateAffineDialog) -> None:
+        """Append the matrix entered in the lateral-transform dialog to the
+        selected calibration file. Instant, so it runs on the GUI thread."""
+        calib_path = dialog.calibration_path
+        if not calib_path:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Calibrate lateral transform",
+                "Select a calibration file, or 'New' to start one.",
+            )
+            return
+        kwargs = dialog.matrix_kwargs()
+        try:
+            # one from before Picasso 1.0 (camera pixels) is converted to
+            # nm with the pixel size entered in the dialog
+            calibration = (
+                io.load_any_calibration(
+                    calib_path, pixelsize=kwargs["pixelsize"]
+                )
+                if os.path.exists(calib_path)
+                else {}
+            )
+            with warnings.catch_warnings():
+                # the dialog's readout already shows the warning
+                warnings.simplefilter("ignore")
+                calibration = localize.lateral_transform_from_matrix(
+                    dialog.matrix_text,
+                    calibration=calibration,
+                    transform_type=dialog.transform_type,
+                    **kwargs,
+                )
+            io.save_any_calibration(calib_path, calibration)
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            QtWidgets.QMessageBox.warning(
+                self, "Calibrate lateral transform", str(e)
+            )
+            return
+        self.status_bar.showMessage(
+            f"{dialog.transform_type.capitalize()} correction appended to "
+            f"{os.path.basename(calib_path)}."
+        )
 
     def _on_affine_prompt_requested(
         self, callback, args_kwargs, holder: dict
@@ -10155,7 +10820,7 @@ class Window(QtWidgets.QMainWindow):
             self.on_channel_registration_failed
         )
         self.status_bar.showMessage("Registering channels...")
-        self.registration_worker.start()
+        self._start_worker(self.registration_worker)
 
     def _registration_regions(self) -> list | None:
         """The drawn ROIs as channel regions, or None for separate movies."""
@@ -10540,7 +11205,7 @@ class Window(QtWidgets.QMainWindow):
         else:
             msg = "Building spline PSF calibration ..."
         self.status_bar.showMessage(msg)
-        self.spline_calibration_worker.start()
+        self._start_worker(self.spline_calibration_worker)
 
     def on_spline_calibration_finished(
         self, path: str, n_beads: int, n_used: int
@@ -10933,6 +11598,7 @@ class Window(QtWidgets.QMainWindow):
         no longer wanted) and it is left to wind down on its own, so a
         new movie can be opened right away. Dropping the progress dialog
         is part of that - ``setValue()`` re-shows a canceled one."""
+        self._batch_set_outcome("aborted", "canceled while opening")
         progress, self._load_progress = self._load_progress, None
         if progress is not None:
             # disconnect first: closing re-emits ``canceled``
@@ -11054,6 +11720,10 @@ class Window(QtWidgets.QMainWindow):
                 self._load_progress.canceled.disconnect()
             except TypeError:  # nothing connected
                 pass
+            # reset() also stops the timer that shows the dialog after its
+            # minimum duration; close() alone does not, so a load that
+            # failed within it showed the dialog afterwards, for good
+            self._load_progress.reset()
             self._load_progress.close()
             self._load_progress = None
         if self._load_thread is not None:
@@ -11072,6 +11742,7 @@ class Window(QtWidgets.QMainWindow):
         self._finish_load()
         if not movies:
             return
+        self._batch_set_outcome("loaded", "opened")
         names = [
             self._channel_name(
                 infos[i], paths[i], i, multi_file=self._load_multi_file
@@ -11090,6 +11761,12 @@ class Window(QtWidgets.QMainWindow):
     def _on_load_failed(self, message: str) -> None:
         """Report a load error and tear down the worker."""
         self._finish_load()
+        if self._batch is not None:
+            # one movie of a batch: listed in its summary, which goes on
+            self._batch_set_outcome(
+                "failed", f"could not be opened: {message}"
+            )
+            return
         QtWidgets.QMessageBox.warning(self, "Could not load file", message)
 
     def _channel_name(
@@ -11942,6 +12619,72 @@ class Window(QtWidgets.QMainWindow):
             if ok:
                 self.set_frame(number - 1)
 
+    def update_pixel_value(
+        self, scene_pos: QtCore.QPointF | None | bool = False
+    ) -> None:
+        """Show the value of the movie pixel under the cursor in the
+        status bar, independent of the contrast.
+
+        Parameters
+        ----------
+        scene_pos : QtCore.QPointF, None or False, optional
+            Cursor position in scene (pixel) coordinates; None when the
+            cursor left the view. False (default) reads the cursor
+            position, for a frame redrawn under a resting cursor.
+        """
+        label = getattr(self, "pixel_value_label", None)
+        if label is None:
+            return
+        frame = getattr(self, "_shown_frame", None)
+        if self.movie is None or frame is None:
+            label.setVisible(False)
+            return
+        label.setVisible(True)
+        if scene_pos is False:
+            viewport = self.view.viewport()
+            pos = viewport.mapFromGlobal(QtGui.QCursor.pos())
+            scene_pos = (
+                self.view.mapToScene(pos)
+                if viewport.rect().contains(pos)
+                else None
+            )
+        height, width = frame.shape[:2]
+        x = y = None
+        if scene_pos is not None:
+            x = int(np.floor(scene_pos.x()))
+            y = int(np.floor(scene_pos.y()))
+        if x is None or not (0 <= x < width and 0 <= y < height):
+            label.setText("Pixel value: -")
+            return
+        shown = frame[y, x]
+        text = f"Pixel x {x}, y {y}: "
+        if self._shown_differs:
+            raw = self._raw_pixel_value(y, x)
+            if raw is not None:
+                text += f"{_format_pixel_value(raw)}, displayed "
+        text += _format_pixel_value(shown)
+        label.setText(text)
+
+    def _raw_pixel_value(self, y: int, x: int) -> float | None:
+        """Value of pixel (``y``, ``x``) of the current frame of the raw
+        movie, or None if it cannot be read."""
+        number = self.curr_frame_number
+        cached = self._pixel_raw_frame
+        if (
+            cached is None
+            or cached[0] != number
+            or cached[1] is not self.movie
+        ):
+            try:
+                raw = np.asarray(self.movie[number])
+            except Exception:
+                return None
+            self._pixel_raw_frame = cached = (number, self.movie, raw)
+        raw = cached[2]
+        if not (0 <= y < raw.shape[0] and 0 <= x < raw.shape[1]):
+            return None
+        return raw[y, x]
+
     def set_frame(self, number: int) -> None:
         """Set the current frame to the specified number."""
         self.curr_frame_number = number
@@ -12147,10 +12890,7 @@ class Window(QtWidgets.QMainWindow):
             # scrubbing into a new temporal window costs one median
             # (~0.1 s at 512x512, more for larger frames), and the
             # link colors identify the other channels' frames on top
-            QtWidgets.QApplication.setOverrideCursor(
-                QtCore.Qt.CursorShape.WaitCursor
-            )
-            try:
+            with lib_qt.wait_cursor():
                 parameters = localize.IdentificationParameters.from_info(
                     self.parameters
                 )
@@ -12171,8 +12911,6 @@ class Window(QtWidgets.QMainWindow):
                     identifications_frame,
                     parameters.box,
                 )
-            finally:
-                QtWidgets.QApplication.restoreOverrideCursor()
         else:
             self.status_bar.showMessage("")
 
@@ -12182,7 +12920,11 @@ class Window(QtWidgets.QMainWindow):
         if self.movie is not None:
             # show what the identification sees, so that the contrast and
             # the preview boxes agree with the min. net gradient being set
-            frame = self.identification_movie()[self.curr_frame_number]
+            shown_movie = self.identification_movie()
+            frame = shown_movie[self.curr_frame_number]
+            # before the contrast, for the pixel value readout
+            self._shown_frame = np.asarray(frame)
+            self._shown_differs = shown_movie is not self.movie
             frame = self.contrast_dialog.to_uint8(frame)
             height, width = frame.shape
             rgb = None
@@ -12243,6 +12985,8 @@ class Window(QtWidgets.QMainWindow):
                     )
                     marker.setToolTip(format_hover_tooltip(loc))
                     self.scene.addItem(marker)
+            # a new frame under a cursor that did not move
+            self.update_pixel_value()
 
     def set_affine_pairing(self, qc: dict) -> None:
         """Keep the bead pairing of an affine calibration so it can be drawn
@@ -12411,10 +13155,7 @@ class Window(QtWidgets.QMainWindow):
                 ),
                 dtype=np.float64,
             )
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
-        try:
+        with lib_qt.wait_cursor():
             result = localize._multi_emitter_frame(
                 frame,
                 None,
@@ -12427,8 +13168,6 @@ class Window(QtWidgets.QMainWindow):
                 parameters,
                 spline,
             )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
         for x, y, n in zip(result.x - pad, result.y - pad, result.n_emitters):
             marker = FitMarker(x + 0.5, y + 0.5, 1, overlapping=n > 1)
             self.scene.addItem(marker)
@@ -14240,6 +14979,12 @@ class Window(QtWidgets.QMainWindow):
         self.ready_for_fit = False
         self.draw_frame()
 
+    def _start_worker(self, worker: QtCore.QThread) -> None:
+        """Start a long-running worker, whose task the status bar shows
+        until it is done (see ``TaskStatusWidget``)."""
+        self.task_status.track(worker)
+        worker.start()
+
     def abort(self) -> None:
         """Abort the running worker thread."""
         if self._active_worker is not None:
@@ -14247,6 +14992,7 @@ class Window(QtWidgets.QMainWindow):
 
     def on_worker_aborted(self) -> None:
         """Handle the abortion of any worker thread."""
+        self.task_status.set_outcome("canceled")
         self._active_worker = None
         self.abort_action.setEnabled(False)
         # restore the GPU checkbox state for the selected model
@@ -14255,6 +15001,7 @@ class Window(QtWidgets.QMainWindow):
             # one channel aborted: the rest of the batch goes with it
             self._abort_independent_fit()
             return
+        self._batch_set_outcome("aborted", "aborted")
         self.status_bar.showMessage("Aborted.")
 
     def on_fit_failed(self, message: str) -> None:
@@ -14266,9 +15013,14 @@ class Window(QtWidgets.QMainWindow):
         message : str
             The error, from the worker.
         """
+        # before on_worker_aborted, which would record an abort
+        in_batch = self._batch is not None
+        self._batch_set_outcome("failed", f"fit failed: {message}")
         self.on_worker_aborted()
+        self.task_status.set_outcome("failed")
         self.status_bar.showMessage("Fit failed.")
-        QtWidgets.QMessageBox.warning(self, "Fit failed", message)
+        if not in_batch:  # a batch lists it in its summary and goes on
+            QtWidgets.QMessageBox.warning(self, "Fit failed", message)
 
     def identify(
         self,
@@ -14336,7 +15088,7 @@ class Window(QtWidgets.QMainWindow):
             self.identification_worker.aborted.connect(self.on_worker_aborted)
             self._active_worker = self.identification_worker
             self.abort_action.setEnabled(True)
-            self.identification_worker.start()
+            self._start_worker(self.identification_worker)
 
     def on_identify_progress(
         self,
@@ -14353,6 +15105,7 @@ class Window(QtWidgets.QMainWindow):
             f" (Box Size: {box}; {threshold}) ..."
         )
         self.status_bar.showMessage(message)
+        self.task_status.set_progress(n_done, n_frames)
 
     def _linked_count_split_fov(self, cal: dict, box: int) -> tuple | None:
         """``(n_kept, n_channels, "regions")`` for a split-FOV calibration,
@@ -14511,6 +15264,7 @@ class Window(QtWidgets.QMainWindow):
             self.ready_for_fit = False
             # drawn first: a frame with nothing to fit clears the status bar
             self.draw_frame()
+            self._batch_set_outcome("skipped", "no spots identified")
             self.status_bar.showMessage(
                 f"No spots identified (Box Size: {parameters['Box Size']}; "
                 f"{_format_threshold(parameters)}). Lower the "
@@ -14620,7 +15374,7 @@ class Window(QtWidgets.QMainWindow):
         self.identification_worker = worker
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _on_multi_identify_finished(
         self,
@@ -14904,7 +15658,7 @@ class Window(QtWidgets.QMainWindow):
         self.identification_worker = worker
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _on_sum_bootstrap_finished(
         self,
@@ -15046,7 +15800,7 @@ class Window(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Identifying on the sum of {len(summed.movies)} channels..."
         )
-        worker.start()
+        self._start_worker(worker)
 
     def _on_sum_identify_finished(
         self,
@@ -15305,7 +16059,7 @@ class Window(QtWidgets.QMainWindow):
                     "Fit",
                     "Load a spline PSF calibration first (Experimental "
                     "PSF (spline) > Load calibration), or build one via "
-                    "3D > Calibrate spline PSF.",
+                    "Calibration > Calibrate spline PSF.",
                 )
                 return
             spline_calibration = dialog.spline_calibration
@@ -15446,7 +16200,7 @@ class Window(QtWidgets.QMainWindow):
                 "Spline PSF fit",
                 "Load a spline PSF calibration first (Experimental "
                 "PSF (spline) > Load calibration), or build one via "
-                "3D > Calibrate spline PSF.",
+                "Calibration > Calibrate spline PSF.",
             )
             return None
         if spline_calibration.get("model") == "spline-3d-multichannel":
@@ -15557,7 +16311,7 @@ class Window(QtWidgets.QMainWindow):
         worker.failed.connect(self.on_fit_failed)
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _ready_for_fit_anywhere(self) -> bool:
         """Whether there is anything to fit.
@@ -15950,7 +16704,7 @@ class Window(QtWidgets.QMainWindow):
         self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_split_fov_gauss_fit(
         self,
@@ -16049,7 +16803,7 @@ class Window(QtWidgets.QMainWindow):
         self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_multichannel_spline_fit(
         self,
@@ -16160,7 +16914,7 @@ class Window(QtWidgets.QMainWindow):
         self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_split_fov_spline_fit(
         self,
@@ -16248,7 +17002,7 @@ class Window(QtWidgets.QMainWindow):
         self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _reregister_split_fov_inputs(
         self, calibration: dict, title: str
@@ -16372,19 +17126,15 @@ class Window(QtWidgets.QMainWindow):
             The refiner's ``reg_info``, or None if it raised.
         """
         self.status_bar.showMessage("Re-aligning channels from signal ...")
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
         try:
-            _, reg_info = refine(frame_bounds, max_frames, model)
+            with lib_qt.wait_cursor():
+                _, reg_info = refine(frame_bounds, max_frames, model)
         except Exception as e:
-            QtWidgets.QApplication.restoreOverrideCursor()
             self.status_bar.showMessage("")
             QtWidgets.QMessageBox.critical(
                 self, title, f"Re-alignment failed: {e}"
             )
             return None
-        QtWidgets.QApplication.restoreOverrideCursor()
         self.status_bar.showMessage("")
         return reg_info
 
@@ -16552,7 +17302,7 @@ class Window(QtWidgets.QMainWindow):
         self.fit_z_worker.aborted.connect(self.on_worker_aborted)
         self._active_worker = self.fit_z_worker
         self.abort_action.setEnabled(True)
-        self.fit_z_worker.start()
+        self._start_worker(self.fit_z_worker)
 
     def _report_skipped_lateral(self, worker) -> None:
         """Say which lateral corrections the finished fit skipped, since
@@ -16649,6 +17399,7 @@ class Window(QtWidgets.QMainWindow):
         if isinstance(worker, MultiEmitterFitWorker):
             message = self._fit_status_prefix + message
         self.status_bar.showMessage(message + " ...")
+        self.task_status.set_progress(curr, total)
 
     def on_fit_finished(
         self,
@@ -16812,6 +17563,7 @@ class Window(QtWidgets.QMainWindow):
         """Update the status bar with the fitting progress."""
         message = f"Fitting z coordinate {curr:,} / {total:,} ..."
         self.status_bar.showMessage(message)
+        self.task_status.set_progress(curr, total)
 
     def on_fit_z_finished(
         self,
@@ -16874,6 +17626,10 @@ class Window(QtWidgets.QMainWindow):
         fiducial_check = self.parameters_dialog.fiducial_check.isChecked()
         if aim_check or fiducial_check:
             self.drift_correction(aim_check, aim_segmentation, fiducial_check)
+        if self._multi_fit is None:
+            self._batch_set_outcome(
+                "saved", f"{len(self.locs):,} localizations"
+            )
         # this channel is done with, drift correction included: on to the
         # next one (see _fit_independent)
         if self._multi_fit is not None:
@@ -17230,6 +17986,149 @@ class Window(QtWidgets.QMainWindow):
             self.fit(calibrate_z=calibrate_z)
         else:
             self.identify(fit_afterwards=True, calibrate_z=calibrate_z)
+
+    def batch_localize_dialog(self) -> None:
+        """Choose movies and localize them one after another, see
+        ``start_batch_localize``."""
+        if self._batch is not None or self._batch_busy():
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                "Wait for the running task to finish (or abort it) before"
+                " starting a batch.",
+            )
+            return
+        paths, ok = BatchLocalizeDialog.getPaths(self)
+        if ok and paths:
+            self.start_batch_localize(paths)
+
+    def start_batch_localize(self, paths: list[str]) -> None:
+        """Open and localize ``paths`` one after another, as Localize
+        (Identify & Fit) does for one movie, with the current settings.
+
+        The batch drives the window's own steps: each movie is opened
+        (``open``), then localized (``localize``), which saves the
+        localizations (and applies the drift correction, if selected).
+        When nothing runs any more (no load, no worker, no open dialog),
+        the movie is done and the next one is opened (see
+        ``_batch_poll``). A movie that cannot be opened, has no spots or
+        whose fit fails is skipped; aborting or canceling stops the
+        batch, as does a fit that is refused before it starts (e.g., a
+        missing calibration), since the other movies would be refused
+        alike.
+
+        Parameters
+        ----------
+        paths : list of str
+            Movies to localize, in order.
+        """
+        self._batch = {
+            "paths": list(paths),
+            "index": -1,
+            "phase": None,
+            "outcome": None,
+            "results": [],
+        }
+        self.batch_label.setVisible(True)
+        self._batch_next()
+        self._batch_timer.start()
+
+    def _batch_busy(self) -> bool:
+        """Whether the window is still working on something: a load, a
+        worker, a multichannel step or a dialog waiting for an answer."""
+        return (
+            self._load_thread is not None
+            or self._active_worker is not None
+            or self._multi_fit is not None
+            or self._multi_identify is not None
+            or QtWidgets.QApplication.activeModalWidget() is not None
+        )
+
+    def _batch_set_outcome(self, kind: str, text: str) -> None:
+        """Record how the current movie of a batch ended, if a batch
+        runs and nothing was recorded yet.
+
+        Parameters
+        ----------
+        kind : {"loaded", "saved", "skipped", "failed", "aborted"}
+            The outcome.
+        text : str
+            What happened, for the summary.
+        """
+        if self._batch is not None and self._batch["outcome"] is None:
+            self._batch["outcome"] = (kind, text)
+
+    def _batch_next(self) -> None:
+        """Open the next movie of the batch, or end it."""
+        batch = self._batch
+        batch["index"] += 1
+        if batch["index"] >= len(batch["paths"]):
+            self._batch_finish()
+            return
+        path = batch["paths"][batch["index"]]
+        batch["phase"] = "load"
+        batch["outcome"] = None
+        self.batch_label.setText(
+            f"Batch {batch['index'] + 1}/{len(batch['paths'])}:"
+            f" {os.path.basename(path)}"
+        )
+        self.pwd = path
+        self.open(path)
+
+    def _batch_poll(self) -> None:
+        """Take the batch a step further once the window is idle: start
+        localizing an opened movie, or record the movie's outcome and go
+        on to the next one."""
+        batch = self._batch
+        if batch is None:
+            self._batch_timer.stop()
+            return
+        if self._batch_busy():
+            return
+        outcome = batch["outcome"]
+        if batch["phase"] == "load":
+            if outcome is not None and outcome[0] == "loaded":
+                batch["phase"] = "localize"
+                batch["outcome"] = None
+                self.localize()
+                return
+            if outcome is None:  # e.g., a metadata prompt was canceled
+                outcome = ("skipped", "not opened")
+        elif outcome is None:
+            # refused before anything ran; its own message said why
+            message = self.status_bar.currentMessage()
+            outcome = ("stopped", message or "not localized")
+        path = batch["paths"][batch["index"]]
+        batch["results"].append((path, *outcome))
+        if outcome[0] in ("aborted", "stopped"):
+            self._batch_finish()
+        else:
+            self._batch_next()
+
+    def _batch_finish(self) -> None:
+        """End the batch and summarize what happened to each movie."""
+        batch, self._batch = self._batch, None
+        self._batch_timer.stop()
+        self.batch_label.setVisible(False)
+        results = batch["results"]
+        n_movies = len(batch["paths"])
+        n_saved = sum(kind == "saved" for _, kind, _ in results)
+        lines = [
+            f"{os.path.basename(path)}: {text}" for path, kind, text in results
+        ]
+        if len(lines) > BATCH_SUMMARY_LINES:
+            n_more = len(lines) - BATCH_SUMMARY_LINES
+            lines = lines[:BATCH_SUMMARY_LINES] + [f"... and {n_more} more"]
+        text = f"Localized {n_saved} of {n_movies} movie(s).\n\n" + "\n".join(
+            lines
+        )
+        n_left = n_movies - len(results)
+        if n_left:
+            text += f"\n\nStopped: {n_left} movie(s) were not opened."
+        self.status_bar.showMessage(
+            f"Batch localize: localized {n_saved} of {n_movies} movie(s)."
+        )
+        QtWidgets.QMessageBox.information(self, "Batch localize", text)
 
     def identifications_outdated(self) -> bool:
         """Check whether the identification settings (box size, min. net

@@ -1313,7 +1313,7 @@ class TestSMAPFiles:
         with h5py.File(path, "a") as f:
             f["loc"].create_group("nested")
             f["loc"].create_dataset("comment", data=np.array([b"text"]))
-        locs, _ = io.import_smap(path, pixelsize=PIXELSIZE)
+        locs, _ = io.import_smap(path, pixelsize=PIXELSIZE, precision=5)
         assert len(locs) == 3
         assert "nested" not in locs.columns
         assert "comment" not in locs.columns
@@ -1335,7 +1335,7 @@ class TestSMAPFiles:
     def test_localizations_at_the_root(self, tmp_path):
         loc = _smap_loc(label=np.array(["a", "b", "c"]))
         path = self._write_mat(tmp_path / "a_sml.mat", {"loc": loc})
-        locs, info = io.import_smap(path, pixelsize=PIXELSIZE)
+        locs, info = io.import_smap(path, pixelsize=PIXELSIZE, precision=5)
         np.testing.assert_allclose(locs["x"], loc["xnm"])
         assert "label" not in locs.columns
         assert info[0]["Frames"] == 3
@@ -1365,12 +1365,35 @@ class TestSMAPFiles:
         np.testing.assert_allclose(locs["lpy"], loc["locprecynm"])
         np.testing.assert_allclose(locs["x"], loc["xnm"])
 
-    def test_without_precisions_they_are_zero(self, tmp_path):
+    def test_without_precisions_one_value_is_needed(self, tmp_path):
         path = self._write_mat(tmp_path / "a_sml.mat", {"loc": _smap_loc()})
-        locs, _ = io.import_smap(path, pixelsize=PIXELSIZE)
-        np.testing.assert_array_equal(locs["lpx"], 0)
-        np.testing.assert_array_equal(locs["lpy"], 0)
+        with pytest.raises(io.MissingPrecisionError, match="locprecnm"):
+            io.import_smap(path, pixelsize=PIXELSIZE)
+        locs, info = io.import_smap(path, pixelsize=PIXELSIZE, precision=12)
+        np.testing.assert_array_equal(locs["lpx"], 12)
+        np.testing.assert_array_equal(locs["lpy"], 12)
         np.testing.assert_array_equal(locs["sx"], PIXELSIZE)
+        assert info[0]["Precision (nm)"] == 12
+
+    @pytest.mark.parametrize("precision", [0, -1, np.nan, True, "a"])
+    def test_precision_must_be_positive(self, precision, tmp_path):
+        path = self._write_mat(tmp_path / "a_sml.mat", {"loc": _smap_loc()})
+        with pytest.raises(ValueError, match="precision must be"):
+            io.import_smap(path, pixelsize=PIXELSIZE, precision=precision)
+
+    def test_stored_precisions_win_and_non_positive_are_dropped(
+        self, tmp_path, caplog
+    ):
+        loc = _smap_loc(locprecnm=np.array([5.0, 0.0, -1.0]))
+        path = self._write_mat(tmp_path / "a_sml.mat", {"loc": loc})
+        with caplog.at_level(logging.WARNING, logger="picasso.io"):
+            locs, info = io.import_smap(
+                path, pixelsize=PIXELSIZE, precision=12
+            )
+        np.testing.assert_array_equal(locs["lpx"], [5])
+        assert "2 of 3 localizations" in caplog.text
+        assert info[0]["Localizations with precision <= 0"] == 2
+        assert "Precision (nm)" not in info[0]
 
     def test_export_without_background_or_canvas(self, tmp_path):
         from scipy.io import loadmat
@@ -1435,7 +1458,7 @@ class TestPyMEImport:
         records = _pyme_records(x=[100.0, 200.0], y=[300.0, 400.0])
         with tables.open_file(path, "w") as h5file:
             h5file.create_table("/", "Localizations", obj=records)
-        locs, info = io.import_pyme(path, pixelsize=PIXELSIZE)
+        locs, info = io.import_pyme(path, pixelsize=PIXELSIZE, precision=5)
         np.testing.assert_array_equal(locs["frame"], [0, 0])
         assert info[0]["Frames"] == 1
         assert info[0]["PyME metadata"] == {}
@@ -1446,8 +1469,39 @@ class TestPyMEImport:
             x=[100.0, 200.0], y=[300.0, 400.0], t=[-2.0, 3.0], frame=[7, 8]
         )  # "frame" is an extra column, not kept: the frames come from t
         _write_pyme_file(path, "Localizations", records)
-        locs, _ = io.import_pyme(str(path), pixelsize=PIXELSIZE)
+        locs, _ = io.import_pyme(str(path), pixelsize=PIXELSIZE, precision=5)
         np.testing.assert_array_equal(locs["frame"], [0, 5])
+
+    def test_without_precisions_one_value_is_needed(self, tmp_path):
+        path = tmp_path / "a.hdf"
+        _write_pyme_file(
+            path, "Localizations", _pyme_records(x=[1.0, 2.0], y=[3.0, 4.0])
+        )
+        with pytest.raises(io.MissingPrecisionError, match="error_x"):
+            io.import_pyme(str(path), pixelsize=PIXELSIZE)
+        locs, info = io.import_pyme(
+            str(path), pixelsize=PIXELSIZE, precision=7.5
+        )
+        np.testing.assert_array_equal(locs["lpx"], 7.5)
+        np.testing.assert_array_equal(locs["lpy"], 7.5)
+        assert info[0]["Precision (nm)"] == 7.5
+        with pytest.raises(ValueError, match="positive"):
+            io.import_pyme(str(path), pixelsize=PIXELSIZE, precision=0)
+
+    def test_non_positive_precisions_are_dropped(self, tmp_path, caplog):
+        path = tmp_path / "a.hdf"
+        records = _pyme_records(
+            x=[1.0, 2.0, 3.0],
+            y=[3.0, 4.0, 5.0],
+            error_x=[5.0, 0.0, np.nan],
+            error_y=[5.0, 5.0, 5.0],
+        )
+        _write_pyme_file(path, "Localizations", records)
+        with caplog.at_level(logging.WARNING, logger="picasso.io"):
+            locs, info = io.import_pyme(str(path), pixelsize=PIXELSIZE)
+        np.testing.assert_array_equal(locs["x"], [1.0])
+        assert "2 of 3 localizations" in caplog.text
+        assert info[0]["Localizations with precision <= 0"] == 2
 
 
 class TestPyMEChannels:

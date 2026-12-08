@@ -1043,6 +1043,9 @@ _OVERLAYS_NOT_RECORDED = {
     ("View", "on_pick_shape_changed"),
     # part of opening a file, which forgets the steps
     ("Window", "_apply_saved_rotation"),
+    # each step of scrolling through a pick size; finish_live_resize
+    # records them as one step
+    ("View", "resize_picks_live"),
 }
 
 

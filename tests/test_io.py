@@ -480,40 +480,6 @@ class TestSaveUserSettingsWhileLocked:
         assert not os.path.exists(str(_settings_file) + ".tmp")
 
 
-class TestSavePicksInMetadataSetting:
-    @pytest.fixture(autouse=True)
-    def _settings_file(self, tmp_path, monkeypatch):
-        # Never touch the developer's ~/.picasso/settings.yaml.
-        path = tmp_path / "settings.yaml"
-        monkeypatch.setattr(io, "_user_settings_filename", lambda: str(path))
-        return path
-
-    def test_defaults_to_false_and_is_persisted(self, _settings_file):
-        # Nothing is defined yet: the default must not crash and must be
-        # written out, so the setting is visible and editable.
-        assert io._save_picks_in_metadata() is False
-        assert (
-            yaml.safe_load(_settings_file.read_text())[
-                "Save picks in metadata"
-            ]
-            is False
-        )
-
-    def test_respects_the_setting(self, _settings_file):
-        io.save_user_settings({"Save picks in metadata": True})
-        assert io._save_picks_in_metadata() is True
-        io.save_user_settings({"Save picks in metadata": False})
-        assert io._save_picks_in_metadata() is False
-
-    def test_other_settings_are_kept(self, _settings_file):
-        # Persisting the default must not wipe unrelated settings.
-        io.save_user_settings({"Colors": {"Render": "hot"}})
-        io._save_picks_in_metadata()
-        settings = io.load_user_settings()
-        assert settings["Colors"]["Render"] == "hot"
-        assert settings["Save picks in metadata"] is False
-
-
 class TestColorbarFormatSetting:
     @pytest.fixture(autouse=True)
     def _settings_file(self, tmp_path, monkeypatch):
@@ -953,10 +919,12 @@ class TestLoadPicks:
         with pytest.raises(ValueError, match="missing the pick size"):
             io.load_picks(str(path))
 
-    def test_non_yaml_extension_asserts(self, tmp_path):
+    def test_non_yaml_file_is_read_as_localization_file(self, tmp_path):
+        # other files are read as localization files whose metadata
+        # records picks (see test_picks_in_metadata.py)
         path = tmp_path / "picks.txt"
         path.write_text("x")
-        with pytest.raises(AssertionError):
+        with pytest.raises(io.NoMetadataFileError):
             io.load_picks(str(path))
 
 
@@ -1454,7 +1422,7 @@ class TestPyMERoundtrip:
         path = tmp_path / "offset.hdf"
         _write_pyme_file(path, "Localizations", records, {"voxelsize.x": 0.1})
 
-        locs, info = io.import_pyme(str(path))
+        locs, info = io.import_pyme(str(path), precision=10)
         assert len(lib.ensure_sanity(locs, info)) == n
         # two camera pixels of 100 nm, in nm
         assert lib.get_from_metadata(info, lib.CANVAS_OFFSET_KEYS[0]) == 200

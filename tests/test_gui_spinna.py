@@ -1681,6 +1681,181 @@ def test_mask_preview_saves_the_current_view(mask_tab, dialogs, out):
 
 
 # ---------------------------------------------------------------------------
+# Batch analysis
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_tasks(timeout: float = 60.0) -> None:
+    import time
+
+    from picasso import lib_qt
+
+    app = QtWidgets.QApplication.instance()
+    start = time.monotonic()
+    while lib_qt._running_tasks:
+        app.processEvents()
+        time.sleep(0.005)
+        if time.monotonic() - start > timeout:
+            raise TimeoutError("task did not end")
+    app.processEvents()
+
+
+def batch_parameters(folder) -> str:
+    """A parameters file with paths relative to its own folder."""
+    save_structures(folder / "structures.yaml", monomer_dimer())
+    save_molecules(folder / "A.hdf5")
+    path = folder / "params.csv"
+    pd.DataFrame(
+        [
+            {
+                "structures_filename": "structures.yaml",
+                "exp_data_A": "A.hdf5",
+                "le_A": 100,
+                "label_unc_A": 5,
+                "granularity": 3,
+                "sim_repeats": 1,
+                "save_filename": "run",
+                "NND_bin": 4,
+                "NND_maxdist": 200,
+                "fitting_mode": "brute-force",
+            }
+        ]
+    ).to_csv(path, index=False)
+    return str(path)
+
+
+def test_batch_analysis_runs_the_parameters_file(
+    sim_tab, dialogs, out, monkeypatch
+):
+    shown = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "exec",
+        lambda self: shown.append(self.text()) or 0,
+    )
+    calls = []
+    batch_analysis = spinna.batch_analysis
+
+    def spy(path, **kwargs):
+        calls.append(kwargs)
+        return batch_analysis(path, **kwargs)
+
+    monkeypatch.setattr(spinna, "batch_analysis", spy)
+    sim_tab.run_batch_analysis()  # canceled
+    assert not calls
+
+    sim_tab.settings_dialog.parallel_check.setChecked(False)
+    sim_tab.bootstrap_check.setChecked(False)
+    dialogs.open.append(batch_parameters(out))
+    sim_tab.run_batch_analysis()
+    _wait_for_tasks()
+
+    assert calls[0]["parallel"] is False
+    assert calls[0]["bootstrap"] is False
+    results = out / "params__fitting_results"
+    assert (results / "summary_results.csv").exists()
+    assert (results / "run_fit_summary.txt").exists()
+    assert str(results) in shown[0]
+    assert sim_tab.window.pwd == str(out)
+
+
+def test_batch_column_reference_lists_every_column():
+    columns = [
+        name
+        for _, group in gui_spinna._batch_column_reference()
+        for name, description in group
+        if description
+    ]
+    for name in (
+        "structures_filename",
+        "exp_data_TARGET",
+        "le_TARGET",
+        "label_unc_TARGET",
+        "granularity",
+        "sim_repeats",
+        "save_filename",
+        "NND_bin",
+        "NND_maxdist",
+        "area or volume",
+        "z_range",
+        "mask_filename_TARGET",
+        "rotation_mode",
+        "nn_plotted",
+        "fitting_mode",
+        "le_fitting",
+        "distances",
+    ):
+        assert name in columns
+
+
+def test_batch_dialog_names_the_loaded_targets(loaded):
+    dialog = gui_spinna.BatchAnalysisDialog(loaded)
+    text = dialog.reference.toPlainText()
+    assert "exp_data_A" in text
+    assert "mask_filename_TARGET" in text
+
+
+def test_batch_dialog_runs_a_file_only_on_request(loaded, monkeypatch):
+    runs = []
+    monkeypatch.setattr(loaded, "run_batch_analysis", lambda: runs.append(1))
+    answer(monkeypatch, gui_spinna.BatchAnalysisDialog, Rejected)
+    loaded.batch_analysis()
+    assert runs == []
+
+    answer(
+        monkeypatch,
+        gui_spinna.BatchAnalysisDialog,
+        Accepted,
+        setup=lambda dialog: dialog.on_run(),
+    )
+    loaded.batch_analysis()
+    assert runs == [1]
+
+
+def test_batch_template_runs_as_saved(loaded, dialogs, out):
+    """A template from the loaded structures and data is a complete
+    parameters file."""
+    loaded.save_batch_template()  # canceled
+    assert not (out / "spinna_batch.csv").exists()
+
+    path = out / "spinna_batch.csv"
+    dialogs.save.append(str(path))
+    loaded.save_batch_template()
+
+    (row,) = pd.read_csv(path, keep_default_na=False).to_dict("records")
+    assert row["structures_filename"] == str(out / "md.yaml")
+    assert row["exp_data_A"] == str(out / "A.hdf5")
+    assert row["area"] == pytest.approx((FOV / 1e3) ** 2, rel=1e-3)
+    assert row["fitting_mode"] == "brute-force"
+    assert "Fill in" not in dialogs.texts("information")[-1]
+
+    params = pd.read_csv(path)
+    params["granularity"] = 3
+    params["sim_repeats"] = 1
+    params.to_csv(path, index=False)
+    result_dir, summary = spinna.batch_analysis(str(path), parallel=False)
+    assert len(summary) == 1
+    assert summary["Area (um^2)"].iloc[0] == pytest.approx(row["area"])
+
+
+def test_batch_template_without_data_names_the_empty_cells(
+    sim_tab, dialogs, out
+):
+    sim_tab.settings_dialog.rot_dim_widget.setCurrentIndex(2)
+    dialogs.save.append(str(out / "t.csv"))
+    sim_tab.save_batch_template()
+
+    (row,) = pd.read_csv(out / "t.csv", keep_default_na=False).to_dict(
+        "records"
+    )
+    assert "exp_data_TARGET" in row
+    assert row["rotation_mode"] == "None"
+    message = dialogs.texts("information")[-1]
+    assert "exp_data_TARGET" in message
+    assert "replace TARGET" in message
+
+
+# ---------------------------------------------------------------------------
 # Window
 # ---------------------------------------------------------------------------
 

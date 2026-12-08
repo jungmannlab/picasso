@@ -13,7 +13,64 @@ Open
 Shortcut: :kbd:`Ctrl+O`
 
 Open a localization file in render. Picasso ``.hdf5`` files are loaded
-directly (a file written before Picasso 1.0 holds camera pixels and is converted to nm when it is opened, see :ref:`files-legacy`); ThunderSTORM ``.csv``, SMAP ``_sml.mat`` and PyME ``.h5r`` and ``.hdf`` files are imported. In both cases you may be asked for the camera pixel size in nm if the file does not record it. Localization files can also be imported by dragging and dropping them onto the render window. A PyME file with several channels (``probe`` column) opens as one channel per probe, named ``<file>_probe<k>``. See :ref:`render-export-pyme` for how the columns are converted. MINFLUX localizations processed with `pyMINFLUX <https://github.com/bsse-scf/pyMINFLUX>`_ (``.pmx`` and its ``.csv`` export) are imported, too, as are other MINFLUX tables saved as ``.csv`` (columns ``tid``, ``t`` or ``tim``, ``x``, ``y`` and, optionally, ``z``). Render asks whether to load every MINFLUX localization or one per trace (photon-weighted mean), opens one channel per fluorophore, and moves the localizations next to the origin (the shift is stored in the metadata). See :func:`picasso.io.import_minflux` for how the columns are converted.
+directly (a file written before Picasso 1.0 holds camera pixels and is converted to nm when it is opened, see :ref:`files-legacy`); ThunderSTORM ``.csv``, SMAP ``_sml.mat`` and PyME ``.h5r`` and ``.hdf`` files are imported, as are text tables of any other software (see :ref:`below <render-open-text>`). In both cases you may be asked for the camera pixel size in nm if the file does not record it. A SMAP or PyME file without localization precisions asks for one value for all localizations (nm), as Picasso needs a positive precision; localizations whose precision is 0 or below are not imported. Localization files can also be imported by dragging and dropping them onto the render window. A PyME file with several channels (``probe`` column) opens as one channel per probe, named ``<file>_probe<k>``. See :ref:`render-export-pyme` for how the columns are converted. MINFLUX localizations processed with `pyMINFLUX <https://github.com/bsse-scf/pyMINFLUX>`_ (``.pmx`` and its ``.csv`` export) are imported, too, as are other MINFLUX tables saved as ``.csv`` (columns ``tid``, ``t`` or ``tim``, ``x``, ``y`` and, optionally, ``z``). Render asks whether to load every MINFLUX localization or one per trace (photon-weighted mean), opens one channel per fluorophore, and moves the localizations next to the origin (the shift is stored in the metadata). See :func:`picasso.io.import_minflux` for how the columns are converted.
+
+Files exported by Bruker's Vutara SRX software (particles ``.csv``) and
+Abbelight's NEO Analysis (coordinate tables ``.csv``) are recognized by their
+columns and imported, too. A Vutara file with several probes opens as one
+channel per probe, named ``<file>_probe<k>``; each color of a NEO spectral
+demixing is a file of its own. See :func:`picasso.io.import_vutara` and
+:func:`picasso.io.import_abbelight` for how the columns are converted.
+
+.. note::
+
+   The Vutara and Abbelight NEO imports are **experimental**. Neither company
+   publishes its file format, and the imports are based on a few public
+   example files. Check the imported localizations, and please report
+   problems on `GitHub <https://github.com/jungmannlab/picasso/issues>`__.
+
+.. _render-open-text:
+
+Text tables of any other software (``.csv``, ``.tsv``, ``.txt`` or ``.dat``)
+open in an import dialog. It shows the first rows of the file and, for each Picasso
+column (frame, x, y, z, the precisions, photons, background, PSF sigmas and
+group), the column of the file it is taken from, detected from the column
+names. Frame, x, y and the precisions x and y are required; if the file has no
+column for the frame or the precisions, choose *One value* and enter one value
+for all localizations (precisions must be positive). Choose the unit of each length (nm, µm or
+camera pixels; lengths are converted to nm) and whether the frames in the file
+count from 0 or 1. The range of x and y in the first rows helps to spot a
+wrong unit. Delimiter, decimal separator (e.g., ``1,5`` written by
+spreadsheets) and column names are detected, too (*Auto*), and can be changed. Other
+numeric columns are kept. Render remembers the last mapping, and opening
+several files with the same columns asks only once. Rows whose precision is 0
+or negative are not imported. ThunderSTORM files with all their columns open
+without the dialog. See :func:`picasso.io.import_text` for the details.
+
+.. dropdown:: Python
+   :icon: code
+   :class-container: api-example
+
+   ``io.import_text`` detects the columns from their names unless
+   ``columns`` maps them; ``values`` gives one value for all localizations of
+   ``frame``, ``lpx`` or ``lpy`` when the file has no such column; ``units``
+   gives the unit of lengths (``"nm"``, ``"um"`` or ``"px"``, by default the
+   unit in the column name, e.g., ``"x [um]"``, else nm).
+   ``io.guess_text_columns`` shows the detected mapping and
+   ``io.read_text_table`` reads the table as it is.
+
+   .. code-block:: python
+
+      print(io.guess_text_columns(io.read_text_table("table.csv").columns))
+      locs, info = io.import_text(
+          "table.csv",
+          pixelsize=160,
+          columns={"frame": "Frame", "x": "X", "y": "Y", "photons": "Photons"},
+          values={"lpx": 15, "lpy": 15},  # no precision columns in the file
+          units={"x": "um", "y": "um"},  # precisions: nm
+          first_frame=1,  # frames in the file count from 1
+      )
+      io.save_locs("table_locs.hdf5", locs, info)
 
 .. _render-open-rotated:
 
@@ -75,14 +132,16 @@ localizations along the rectangle dimensions easily. With picks of other
 shapes among them (see :ref:`render-pick-sizes`), the columns are left out,
 since they are undefined for those picks.
 
-The picked regions themselves (shape, size and positions, in the same format
-as a pick regions ``.yaml`` file, see :ref:`render-save-pick-regions`) can
-additionally be stored in the metadata of the saved file, under the key
-``Picks``. This is switched off by default, since it can add a substantial
-amount of data to the metadata. To switch it on, set
-the key ``Save picks in metadata`` to ``True`` in the
-:ref:`user settings file <user-settings-file>` (``~/.picasso/settings.yaml``,
-also editable via ``File > Picasso settings`` in any module).
+The picks themselves (shape, size and positions) are recorded in the metadata
+of the saved file, so they can be recovered even if they were never saved with
+``File > Save pick regions``: load them with ``File > Load pick regions``
+(choose the ``.hdf5`` file) or right-click the ``Picks`` row in
+``File > Show metadata...`` and select ``Load these picks``. The same holds
+for every other step on picks that saves localizations, e.g.,
+``Remove localizations in picks`` or ``Undrift from picked``. Since there can
+be thousands of picks, the ``.yaml`` metadata file shows only their number,
+shape and size and refers to the ``.hdf5`` file, which stores the positions
+(see :ref:`files-recorded-picks`).
 
 .. dropdown:: Python
    :icon: code
@@ -275,6 +334,9 @@ Load pick regions
 
 Resets the current picked regions and loads regions from a .yaml file that
 contains pick regions. The ``.yaml`` file can also be dropped in the Render window.
+Picks can also be loaded from a localization file (``.hdf5``) saved from picks,
+whose metadata records them (see :ref:`render-save-picked-localizations`); if
+several steps recorded picks, Render asks which ones to load.
 Every pick keeps the shape and size stored in the file. If the file holds
 picks of one shape, the pick shape in ``Tools > Tools settings`` switches to
 it, and so does the size if all picks share one, so that new picks match the
@@ -292,6 +354,8 @@ loaded ones.
    .. code-block:: python
 
       picks, shape, size = io.load_picks("movie_locs_picks.yaml")
+      # the picks recorded in a localization file saved from picks
+      picks, shape, size = io.load_picks("movie_locs_picked.hdf5")
 
 
 .. _render-undo:
@@ -574,12 +638,15 @@ convention). ``lpx`` and ``lpy`` are combined into SMAP's single
    :class-container: api-example
 
    On import, the coordinates stay in nm; ``pixelsize`` is the camera pixel
-   size recorded in the metadata.
+   size recorded in the metadata. ``precision`` (nm) is used for all
+   localizations only if the file stores no precision; such a file raises
+   ``io.MissingPrecisionError`` without it.
 
    .. code-block:: python
 
       io.export_smap("movie_locs_sml.mat", locs, info)
       locs, info = io.import_smap("smap_sml.mat", pixelsize=130)
+      locs, info = io.import_smap("no_precision_sml.mat", 130, precision=10)
 
 
 .. _render-export-pyme:
@@ -654,8 +721,9 @@ it.
       io.export_pyme_multi("channels.hdf", [locs1, locs2], [info1, info2])
 
       # pixelsize (camera pixel size, for the metadata) is used only if the
-      # file does not store it; the coordinates stay in nm
-      locs, info = io.import_pyme("pyme.hdf", pixelsize=130)
+      # file does not store it; the coordinates stay in nm; precision (nm)
+      # only if the file stores no localization precision
+      locs, info = io.import_pyme("pyme.hdf", pixelsize=130, precision=10)
       # one (path, locs, info) per probe value
       channels = io.split_pyme_channels("pyme.hdf", locs, info)
 

@@ -115,6 +115,36 @@ def test_thunderstorm_round_trip(locs, locs_path, monkeypatch):
     assert info[0]["File"] == _out(locs_path, ".csv")
 
 
+def test_smap2hdf_without_precision_needs_one(tmp_path, monkeypatch, capsys):
+    from scipy.io import savemat
+
+    path = tmp_path / "a_sml.mat"
+    loc = {"xnm": [100.0, 200.0], "ynm": [300.0, 400.0], "frame": [1.0, 2.0]}
+    savemat(str(path), {"loc": {k: np.array(v) for k, v in loc.items()}})
+    out = tmp_path / "a_sml_locs.hdf5"
+    _picasso(monkeypatch, "smap2hdf", path, "-p", 160)
+    assert "Skipped" in capsys.readouterr().out and not out.exists()
+    _picasso(monkeypatch, "smap2hdf", path, "-p", 160, "--precision", 8)
+    imported, info = io.load_locs(str(out))
+    assert np.allclose(imported["lpx"], 8) and np.allclose(imported["lpy"], 8)
+    assert info[0]["Precision (nm)"] == 8
+
+
+def test_pyme2hdf_without_precision_needs_one(tmp_path, monkeypatch, capsys):
+    from tests.test_io import _write_pyme_file
+
+    records = np.zeros(2, dtype=[("x", "<f4"), ("y", "<f4"), ("t", "<f4")])
+    records["x"], records["y"], records["t"] = [1, 2], [3, 4], [0, 1]
+    path = tmp_path / "a.hdf"
+    _write_pyme_file(path, "Localizations", records, {"voxelsize.x": 0.1})
+    out = tmp_path / "a_locs.hdf5"
+    _picasso(monkeypatch, "pyme2hdf", path)
+    assert "Skipped" in capsys.readouterr().out and not out.exists()
+    _picasso(monkeypatch, "pyme2hdf", path, "--precision", 6)
+    imported, _ = io.load_locs(str(out))
+    assert np.allclose(imported["lpx"], 6)
+
+
 def test_smap_round_trip(locs, locs_path, monkeypatch):
     _picasso(monkeypatch, "hdf2smap", locs_path)
     _picasso(monkeypatch, "smap2hdf", _out(locs_path, "_sml.mat"), "-p", 160)
@@ -1067,6 +1097,47 @@ def test_lateral_calibrate_needs_an_output(tmp_path, monkeypatch):
         _picasso(monkeypatch, "lateral-calibrate", movie, movie, "-px", 130)
 
 
+def test_lateral_matrix(tmp_path, monkeypatch):
+    """A matrix from another program (MATLAB row layout, 1-based pixels,
+    camera pixels) is converted and appended to an existing calibration."""
+    from picasso import lib
+
+    calibration = str(tmp_path / "lateral.yaml")
+    _picasso(monkeypatch, "lateral-matrix", "1 0 4; 0 1 0", "-o", calibration)
+    matrix_file = tmp_path / "matrix.txt"
+    matrix_file.write_text("1 0 0\n0 1 0\n0.5 -0.25 1\n")
+    _picasso(
+        monkeypatch,
+        "lateral-matrix",
+        str(matrix_file),
+        "-t",
+        "astigmatism",
+        "-u",
+        "px",
+        "-l",
+        "row",
+        "--first-pixel-center",
+        1,
+        "-px",
+        100,
+        "-c",
+        calibration,
+    )
+    chromatic, astigmatism = lib.lateral_transforms(
+        io.load_any_calibration(calibration)
+    )
+    assert chromatic["Type"] == "chromatic"
+    assert chromatic["Transform"]["matrix"][0][2] == pytest.approx(4.0)
+    assert astigmatism["Type"] == "astigmatism"
+    shift = transforms.from_dict(astigmatism["Transform"]).apply([[0, 0]])[0]
+    assert shift == pytest.approx([50.0, -25.0])
+
+
+def test_lateral_matrix_needs_an_output(monkeypatch):
+    with pytest.raises(Exception, match="Pass --calibration"):
+        _picasso(monkeypatch, "lateral-matrix", "1 0 0; 0 1 0")
+
+
 # ---------------------------------------------------------------------------
 # picasso plugins
 # ---------------------------------------------------------------------------
@@ -1378,6 +1449,36 @@ def test_spinna_batch(spinna_row, tmp_path, monkeypatch):
         "run_NND_A_A.png",
     ):
         assert os.path.exists(os.path.join(results, name))
+
+
+def test_spinna_batch_finds_relative_paths_next_to_the_csv(
+    spinna_row, tmp_path, monkeypatch
+):
+    """Input paths relative to the parameters file are found from any
+    working directory."""
+    spinna_row["structures_filename"] = "structures.yaml"
+    spinna_row["exp_data_A"] = "A.hdf5"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    results = _spinna(monkeypatch, tmp_path, spinna_row)
+    (row,) = pd.read_csv(os.path.join(results, "summary_results.csv")).to_dict(
+        "records"
+    )
+    assert row["File location of experimental data"] == str(
+        [str(tmp_path / "A.hdf5")]
+    )
+
+
+def test_spinna_batch_reads_nn_plotted_from_a_column_with_gaps():
+    """A column with an empty cell is read as floats."""
+    from picasso.spinna import _spinna_row_nn_plotted
+
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": 3.0})) == 3
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": np.int64(2)})) == 2
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": np.nan})) == 4
+    assert _spinna_row_nn_plotted(pd.Series({"nn_plotted": 2.5})) == 4
+    assert _spinna_row_nn_plotted(pd.Series({"a": 1})) == 4
 
 
 def test_spinna_batch_keeps_earlier_results(spinna_row, tmp_path, monkeypatch):

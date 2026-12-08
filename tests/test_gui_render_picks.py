@@ -414,6 +414,63 @@ class TestLoaderSplitsPyMEChannels:
         assert window.view.infos[1][0]["Pixelsize"] == PIXELSIZE
 
 
+class TestLoaderAsksForMissingPrecision:
+    """A SMAP (or PyME) file without localization precisions is loaded
+    again with the value the user enters once the load is done;
+    canceling skips it without an error."""
+
+    def _load(self, qt_offscreen, tmp_path, monkeypatch, precision_ok):
+        import time
+
+        from PyQt6 import QtWidgets
+        from scipy.io import savemat
+
+        path = str(tmp_path / "a_sml.mat")
+        loc = {
+            "xnm": np.array([100.0, 200.0]),
+            "ynm": np.array([300.0, 400.0]),
+            "frame": np.array([1.0, 2.0]),
+        }
+        savemat(path, {"loc": loc})
+        asked = []
+
+        def get_double(parent, title, *args, **kwargs):
+            asked.append(title)
+            if title == "Localization precision":
+                return 12.0, precision_ok
+            return PIXELSIZE, True  # camera pixel size
+
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getDouble", get_double)
+        window = gui_render.Window(plugins_loaded=True)
+        window.view.add_multiple([path])
+        start = time.monotonic()
+        while window.view._load_thread is not None or window.view._load_queue:
+            qt_offscreen.processEvents()
+            time.sleep(0.005)
+            assert time.monotonic() - start < 30
+        qt_offscreen.processEvents()
+        return window, asked
+
+    def test_loaded_with_the_entered_precision(
+        self, qt_offscreen, tmp_path, monkeypatch
+    ):
+        window, asked = self._load(
+            qt_offscreen, tmp_path, monkeypatch, precision_ok=True
+        )
+        assert asked == ["Camera pixel size", "Localization precision"]
+        assert len(window.view.locs) == 1
+        np.testing.assert_array_equal(window.view.locs[0]["lpx"], 12.0)
+        assert window.view.infos[0][0]["Precision (nm)"] == 12.0
+
+    def test_canceled(self, qt_offscreen, tmp_path, monkeypatch):
+        window, asked = self._load(
+            qt_offscreen, tmp_path, monkeypatch, precision_ok=False
+        )
+        assert asked == ["Camera pixel size", "Localization precision"]
+        assert window.view.locs == []
+        assert window.view._load_precision_needed == []
+
+
 class TestLoaderSplitsMinfluxChannels:
     """A pyMINFLUX file holds several fluorophores (``fluo`` column);
     the loader emits each as its own channel, after asking once whether

@@ -39,7 +39,7 @@ import traceback
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import io
+from .. import io, lib_qt
 from . import theme
 from . import shortcuts, toolbars
 
@@ -364,27 +364,23 @@ class PluginStoreDialog(QtWidgets.QDialog):
     def _refresh(self) -> None:
         """(Re)download the manifest and rebuild the table."""
         self.state = load_state()
-        QtWidgets.QApplication.setOverrideCursor(
-            QtGui.QCursor(QtCore.Qt.CursorShape.WaitCursor)
-        )
-        try:
-            self.manifest = fetch_manifest()
-            self.online = True
-            self.status_label.setText(
-                f"Plugins available from {REPO}. Downloads are checked "
-                "against the hash published in the registry, but a plugin "
-                "still runs with full access to your computer once enabled — "
-                "use 'View source' and only enable plugins you trust."
-            )
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.manifest = []
-            self.online = False
-            self.status_label.setText(
-                "Could not reach the online plugin registry "
-                f"({exc}). Check your connection and press Refresh."
-            )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        with lib_qt.wait_cursor():
+            try:
+                self.manifest = fetch_manifest()
+                self.online = True
+                self.status_label.setText(
+                    f"Plugins available from {REPO}. Downloads are checked "
+                    "against the hash published in the registry, but a plugin "
+                    "still runs with full access to your computer once enabled — "
+                    "use 'View source' and only enable plugins you trust."
+                )
+            except Exception as exc:  # noqa: BLE001 - surfaced to the user
+                self.manifest = []
+                self.online = False
+                self.status_label.setText(
+                    "Could not reach the online plugin registry "
+                    f"({exc}). Check your connection and press Refresh."
+                )
         self._populate()
 
     def _visible_entries(self) -> list[dict]:

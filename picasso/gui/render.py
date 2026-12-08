@@ -47,6 +47,7 @@ from sklearn.cluster import KMeans
 from .. import (
     aim,
     clusterer,
+    expression,
     g5m,
     imageprocess,
     io,
@@ -79,7 +80,11 @@ from .convert_units import ConvertUnitsDialog
 from .grid_settings import GridGroupBox
 from .scalebar_settings import ScaleBarGroupBox
 from .overlay_style import OverlayStyleWidget
-from .rotation import RotationWindow, source_key
+from .rotation import (
+    COLORMAP_UNUSED,
+    RotationWindow,
+    set_colormap_unused,
+)
 from .app import run_gui
 from . import theme
 from . import shortcuts, toolbars
@@ -118,6 +123,9 @@ FOV_KEY = "FOV (X, Y, Width, Height; nm)"
 LEGACY_FOV_KEY = "FOV (X, Y, Width, Height)"
 ZOOM_KEY = "Zoom (nm per screen pixel)"
 LEGACY_ZOOM_KEY = "Zoom"
+#: Files to load pick regions from: picks files and localization files,
+#: whose metadata records the picks used to save them
+PICKS_FILE_FILTER = "Pick regions (*.yaml *.hdf5)"
 INITIAL_REL_MAXIMUM = 0.5
 ZOOM = 9 / 7
 WHEEL_ZOOM = 1.2  # zoom factor per mouse wheel notch
@@ -145,6 +153,7 @@ DATASET_COLUMNS = [
     ),
     ("", "Close each dataset."),
 ]
+DATASET_COLUMN_FILE = 0
 DATASET_COLUMN_CONTRAST = 4
 # width (pixels) of the per-channel gradient preview in the Files dialog
 CHANNEL_PREVIEW_WIDTH = 48
@@ -158,6 +167,9 @@ CHANNEL_COLORS_KEY = "Channel colors"
 # key (in the Render section of the user settings) of whether newly
 # loaded channels get the colorblind-safe colors instead
 COLORBLIND_SAFE_KEY = "Colorblind-safe colors"
+# key (in the Render section of the user settings) of the render method
+# used last, restored in the next session
+RENDER_METHOD_KEY = "Render method"
 # colormap of z in the scatter plots of picks (Select picks), on black;
 # perceptually uniform and readable with color blindness, and unlike
 # viridis, its low end stays visible on black
@@ -186,6 +198,9 @@ POLYGON_POINTER_SIZE = 16  # must be even
 # shortest drag (display pixels, in x and y) that still yields a box
 # pick, so that a stray click does not create one of zero area
 MIN_BOX_PICK_DRAG = 3
+# pause (ms) after which the pick sizes set by scrolling through the
+# size spin box become one step to undo, see View.resize_picks_live
+LIVE_RESIZE_UNDO_DELAY = 700
 # shortest rectangular pick (display pixels, start to end point), so
 # that a stray click does not create one of zero length
 MIN_RECTANGLE_PICK_LENGTH = 5
@@ -1409,8 +1424,10 @@ class DatasetDialog(lib.Dialog):
         header.setSectionResizeMode(
             QtWidgets.QHeaderView.ResizeMode.ResizeToContents
         )
+        # the file names take the spare width and are elided (see
+        # lib_qt.ElidedCheckBox) when the dialog is narrower than them
         header.setSectionResizeMode(
-            DATASET_COLUMN_CONTRAST, QtWidgets.QHeaderView.ResizeMode.Stretch
+            DATASET_COLUMN_FILE, QtWidgets.QHeaderView.ResizeMode.Stretch
         )
         header.setDefaultAlignment(
             QtCore.Qt.AlignmentFlag.AlignLeft
@@ -1538,7 +1555,7 @@ class DatasetDialog(lib.Dialog):
             path, ext = os.path.splitext(path)
 
         # Create 3 buttons for checking, naming and closing the channel
-        c = QtWidgets.QCheckBox(path)
+        c = lib_qt.ElidedCheckBox(path)
         c.setToolTip(
             "Left click to tick/untick to show/hide the dataset\n"
             "(only works if multiple datasets are loaded).\n"
@@ -1912,22 +1929,32 @@ class DatasetDialog(lib.Dialog):
             widget.setEnabled(manual)
 
     def _fit_scroll_width(self) -> None:
-        """Ensure the dialog is wide enough that the channel table fits
-        horizontally without a scrollbar. Only ever grows the minimum
-        width; never shrinks the dialog."""
+        """Set the minimum width of the channel table so that it fits
+        horizontally without a scrollbar, with the file names shrunk to
+        their minimum (they are elided, see ``lib_qt.ElidedCheckBox``).
+        Long file names therefore do not widen the dialog, and closing
+        or renaming a channel lets it shrink again."""
         table = self.table
         header = table.horizontalHeader()
         needed = table.verticalHeader().sizeHint().width()
         for column in range(table.columnCount()):
-            needed += max(
-                table.sizeHintForColumn(column),
-                header.sectionSizeHint(column),
-            )
+            if column == DATASET_COLUMN_FILE:
+                content = max(
+                    (
+                        table.cellWidget(row, column).minimumSizeHint().width()
+                        for row in range(table.rowCount())
+                        if table.cellWidget(row, column) is not None
+                    ),
+                    default=0,
+                )
+            else:
+                content = table.sizeHintForColumn(column)
+            needed += max(content, header.sectionSizeHint(column))
         needed += 2 * table.frameWidth()
         needed += table.style().pixelMetric(
             QtWidgets.QStyle.PixelMetric.PM_ScrollBarExtent
         )
-        table.setMinimumWidth(max(table.minimumWidth(), needed))
+        table.setMinimumWidth(needed)
 
     def update_colors(self) -> None:
         """Change colors in self.colordisp_all and updates the scene in
@@ -1980,6 +2007,7 @@ class DatasetDialog(lib.Dialog):
         del self.contrast_widgets[i]
         del self.closebuttons[i]
         del self._channel_luts[i]
+        self._fit_scroll_width()
 
     def _update_after_channel_deleted(self, i: int) -> None:
         """Update the state that depends on the remaining channels
@@ -4345,10 +4373,15 @@ class LinkDialog(lib.Dialog):
         considered as belonging to the same group of linked locs.
     """
 
+    SELECT_CENTRAL_DOCS_URL = docs_url(
+        "render/menu-postprocess.html#render-select-central-frames"
+    )
+
     def __init__(
         self,
         window: QtWidgets.QMainWindow,
         max_dark_time: int = 3,
+        help_url: str | None = None,
     ) -> None:
         super().__init__(window)
         self.window = window
@@ -4378,6 +4411,8 @@ class LinkDialog(lib.Dialog):
         vbox.addLayout(grid)
         hbox = QtWidgets.QHBoxLayout()
         vbox.addLayout(hbox)
+        if help_url is not None:
+            hbox.addWidget(lib.HelpButton(help_url))
         # OK and Cancel buttons
         self.buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok
@@ -4385,7 +4420,7 @@ class LinkDialog(lib.Dialog):
             QtCore.Qt.Orientation.Horizontal,
             self,
         )
-        vbox.addWidget(self.buttons)
+        hbox.addWidget(self.buttons)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
 
@@ -4393,11 +4428,14 @@ class LinkDialog(lib.Dialog):
     def getParams(
         parent: QtWidgets.QMainWindow | None = None,
         max_dark_time: int = 3,
+        help_url: str | None = None,
     ) -> tuple[dict, bool]:
         """Create the dialog and return the requested values for
         linking. ``max_dark_time`` sets the value suggested in the
-        dialog."""
-        dialog = LinkDialog(parent, max_dark_time=max_dark_time)
+        dialog; ``help_url`` adds a help button opening that page."""
+        dialog = LinkDialog(
+            parent, max_dark_time=max_dark_time, help_url=help_url
+        )
         result = dialog.exec()
         return (
             dialog.max_distance.value(),
@@ -5086,6 +5124,8 @@ class TestClustererDialog(lib.Dialog):
     pick : list
         Coordinates of the last pick (region of interest) that was
         displayed.
+    pick_shape : str
+        Shape of the pick.
     pick_size : float
         Width (if rectangular) or diameter (if circular) of the pick.
     test_dbscan_params : QWidget
@@ -5109,6 +5149,7 @@ class TestClustererDialog(lib.Dialog):
         self.setWindowIcon(icon)
         self.pick = None
         self.pick_size = None
+        self.pick_shape = None
         self.window = window
         self.view = TestClustererView(self)
         self.view.setToolTip(
@@ -5459,9 +5500,15 @@ class TestClustererDialog(lib.Dialog):
         rendering."""
         pick = self.window.view._picks[0]
         pick_size = self.window.view._pick_sizes[0]
-        if pick != self.pick or pick_size != self.pick_size:
+        pick_shape = self.window.view._pick_shapes[0]
+        if (
+            pick != self.pick
+            or pick_size != self.pick_size
+            or pick_shape != self.pick_shape
+        ):
             self.pick = pick
             self.pick_size = pick_size
+            self.pick_shape = pick_shape
             return True
         else:
             return False
@@ -5934,6 +5981,7 @@ class TestClustererView(QtWidgets.QLabel):
         self._size = 500
         self.setMinimumSize(self._size, self._size)
         self.setMaximumSize(self._size, self._size)
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
     def to_down(self) -> None:
         """Shift viewport downwards."""
@@ -6069,10 +6117,12 @@ class TestClustererView(QtWidgets.QLabel):
             contrast=contrast,
             raw_image_cache=self._raw_image,
         )[0]
+        # fit (not expand) so that no part of the viewport is cropped,
+        # e.g., when the image is a pixel off square after rounding
         qimage = qimage.scaled(
             self._size,
             self._size,
-            QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
         )
         self.setPixmap(QtGui.QPixmap.fromImage(qimage))
 
@@ -6123,18 +6173,26 @@ class TestClustererView(QtWidgets.QLabel):
         return (self._size / min(height, width)) / 1.05
 
     def get_full_fov(self) -> list[tuple[float, float]] | None:
-        """Get viewport that contains all localizations as defined
-        by the pick, with a margin of 5% of their extent."""
-        if not len(self.locs):
+        """Get a square viewport framing the whole pick, with a margin
+        of 5% of its extent.
+
+        The viewport is square because the widget is: a non-square
+        viewport would be cropped when the image is scaled to fill it.
+        """
+        if not len(self.view._picks):
             return
-        # all picked locs
-        locs = self.view.picked_locs(self.dialog.channel)[0]
-        x_min, x_max = locs["x"].min(), locs["x"].max()
-        y_min, y_max = locs["y"].min(), locs["y"].max()
-        margin = TEST_CLUSTERER_MARGIN * max(x_max - x_min, y_max - y_min)
+        x_min, x_max, y_min, y_max = lib.pick_bounds(
+            self.view._picks[0],
+            self.view._pick_shapes[0],
+            self.view._pick_sizes[0],
+        )
+        half = (0.5 + TEST_CLUSTERER_MARGIN) * max(
+            x_max - x_min, y_max - y_min
+        )
+        x_c, y_c = (x_min + x_max) / 2, (y_min + y_max) / 2
         return (
-            [y_min - margin, x_min - margin],
-            [y_max + margin, x_max + margin],
+            [y_c - half, x_c - half],
+            [y_c + half, x_c + half],
         )
 
 
@@ -8820,7 +8878,103 @@ class MaskSettingsDialog(lib.Dialog):
         return pixmap
 
 
-class PickToolCircleSettings(QtWidgets.QWidget):
+class _PickToolSizeSettings(QtWidgets.QWidget):
+    """Size of the picks of one shape (circle, rectangle or square).
+
+    The spin box sets the size of new picks. ``Apply to all`` gives
+    the picks already drawn this size once; with ``same_size`` checked
+    (the default), every change of the size resizes all of them live.
+
+    ...
+
+    Attributes
+    ----------
+    apply_to_all : QPushButton
+        Gives all picks of ``shape`` the current size.
+    same_size : QCheckBox
+        If checked, all picks of ``shape`` follow the size spin box.
+    shape : str
+        Shape of the picks, e.g., "Circle".
+    size : QDoubleSpinBox
+        Size of new picks of ``shape`` (nm).
+    """
+
+    def __init__(
+        self,
+        window: QtWidgets.QMainWindow,
+        tools_settings_dialog: ToolsSettingsDialog,
+        shape: str,
+        size_name: str,
+        picks_name: str,
+    ) -> None:
+        super().__init__()
+        self.window = window
+        self.shape = shape
+        self.grid = QtWidgets.QGridLayout(self)
+        label = QtWidgets.QLabel(f"{size_name.capitalize()} (nm):")
+        label.setToolTip(
+            f"{size_name.capitalize()} of new {picks_name}. Every pick keeps\n"
+            f"the {size_name} it was drawn with, unless\n"
+            "'Same size for all picks' is checked."
+        )
+        self.grid.addWidget(label, 0, 0)
+        self.size = QtWidgets.QDoubleSpinBox()
+        self.size.setRange(0.1, 99999999.0)
+        self.size.setValue(100.0)
+        self.size.setSingleStep(5.0)
+        self.size.setDecimals(1)
+        self.size.setKeyboardTracking(False)
+        self.size.valueChanged.connect(
+            tools_settings_dialog.on_pick_dimension_changed
+        )
+        self.size.valueChanged.connect(self._on_size_changed)
+        self.grid.addWidget(self.size, 0, 1)
+        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
+        self.apply_to_all.setToolTip(
+            f"Give all {picks_name} this {size_name}."
+        )
+        self.apply_to_all.clicked.connect(
+            lambda: window.view.resize_picks(shape)
+        )
+        self.grid.addWidget(self.apply_to_all, 0, 2)
+        self.same_size = QtWidgets.QCheckBox("Same size for all picks")
+        self.same_size.setToolTip(
+            f"Keep all {picks_name} at the {size_name} above: checking\n"
+            f"resizes the {picks_name} drawn so far, and changing the\n"
+            f"{size_name} resizes all of them."
+        )
+        self.same_size.setChecked(True)
+        self.apply_to_all.setEnabled(False)
+        self.same_size.toggled.connect(self._on_same_size_toggled)
+        self.grid.addWidget(self.same_size, 1, 0, 1, 3)
+        self.grid.setRowStretch(2, 1)
+
+    def _picks_differ(self) -> bool:
+        """Whether a pick of ``shape`` has a size other than the
+        current one. False while linked picks are mirrored from another
+        window, which brings the sizes along."""
+        group = self.window.link_group
+        if group is not None and group.applying and "picks" in group.enabled:
+            return False
+        view = self.window.view
+        size = self.size.value()
+        return any(
+            shape == self.shape and size_ != size
+            for shape, size_ in zip(view._pick_shapes, view._pick_sizes)
+        )
+
+    def _on_same_size_toggled(self, checked: bool) -> None:
+        self.apply_to_all.setEnabled(not checked)
+        if checked and self._picks_differ():
+            self.window.view.resize_picks(self.shape)
+
+    def _on_size_changed(self, *args) -> None:
+        # live, so that scrolling through the sizes shows each of them
+        if self.same_size.isChecked() and self._picks_differ():
+            self.window.view.resize_picks_live(self.shape)
+
+
+class PickToolCircleSettings(_PickToolSizeSettings):
     """Choose parameters for circular picks."""
 
     def __init__(
@@ -8828,35 +8982,17 @@ class PickToolCircleSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.grid = QtWidgets.QGridLayout(self)
-        self.window = window
-        diameter_label = QtWidgets.QLabel("Diameter (nm):")
-        diameter_label.setToolTip(
-            "Diameter of new circular picks. Every pick keeps the\n"
-            "diameter it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Circle",
+            "diameter",
+            "circular picks",
         )
-        self.grid.addWidget(diameter_label, 0, 0)
-        self.pick_diameter = QtWidgets.QDoubleSpinBox()
-        self.pick_diameter.setRange(0.1, 99999999)
-        self.pick_diameter.setValue(100.0)
-        self.pick_diameter.setSingleStep(5.0)
-        self.pick_diameter.setDecimals(1)
-        self.pick_diameter.setKeyboardTracking(False)
-        self.pick_diameter.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_diameter, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all circular picks this diameter.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Circle")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_diameter = self.size
 
 
-class PickToolRectangleSettings(QtWidgets.QWidget):
+class PickToolRectangleSettings(_PickToolSizeSettings):
     """Choose parameters for rectangular picks."""
 
     def __init__(
@@ -8864,35 +9000,17 @@ class PickToolRectangleSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.window = window
-        self.grid = QtWidgets.QGridLayout(self)
-        width_label = QtWidgets.QLabel("Width (nm):")
-        width_label.setToolTip(
-            "Width of new rectangular picks. Every pick keeps the\n"
-            "width it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Rectangle",
+            "width",
+            "rectangular picks",
         )
-        self.grid.addWidget(width_label, 0, 0)
-        self.pick_width = QtWidgets.QDoubleSpinBox()
-        self.pick_width.setRange(0.1, 99999999.0)
-        self.pick_width.setValue(100.0)
-        self.pick_width.setSingleStep(5.0)
-        self.pick_width.setDecimals(1)
-        self.pick_width.setKeyboardTracking(False)
-        self.pick_width.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_width, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all rectangular picks this width.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Rectangle")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_width = self.size
 
 
-class PickToolSquareSettings(QtWidgets.QWidget):
+class PickToolSquareSettings(_PickToolSizeSettings):
     """Choose parameters for square picks."""
 
     def __init__(
@@ -8900,32 +9018,14 @@ class PickToolSquareSettings(QtWidgets.QWidget):
         window: QtWidgets.QMainWindow,
         tools_settings_dialog: ToolsSettingsDialog,
     ) -> None:
-        super().__init__()
-        self.window = window
-        self.grid = QtWidgets.QGridLayout(self)
-        side_label = QtWidgets.QLabel("Side length (nm):")
-        side_label.setToolTip(
-            "Side length of new square picks. Every pick keeps the\n"
-            "side length it was drawn with."
+        super().__init__(
+            window,
+            tools_settings_dialog,
+            "Square",
+            "side length",
+            "square picks",
         )
-        self.grid.addWidget(side_label, 0, 0)
-        self.pick_side_length = QtWidgets.QDoubleSpinBox()
-        self.pick_side_length.setRange(0.1, 99999999.0)
-        self.pick_side_length.setValue(100.0)
-        self.pick_side_length.setSingleStep(5.0)
-        self.pick_side_length.setDecimals(1)
-        self.pick_side_length.setKeyboardTracking(False)
-        self.pick_side_length.valueChanged.connect(
-            tools_settings_dialog.on_pick_dimension_changed
-        )
-        self.grid.addWidget(self.pick_side_length, 0, 1)
-        self.apply_to_all = QtWidgets.QPushButton("Apply to all")
-        self.apply_to_all.setToolTip("Give all square picks this side length.")
-        self.apply_to_all.clicked.connect(
-            lambda: window.view.resize_picks("Square")
-        )
-        self.grid.addWidget(self.apply_to_all, 0, 2)
-        self.grid.setRowStretch(1, 1)
+        self.pick_side_length = self.size
 
 
 class PickToolBrushSettings(QtWidgets.QWidget):
@@ -9077,6 +9177,9 @@ class ToolsSettingsDialog(lib.Dialog):
         Appearance of the Move tool's shift label.
     pick_annotation : QCheckBox
         Tick to display picks' indeces.
+    pick_same_diameter, pick_same_side_length, pick_same_width : QCheckBox
+        Checked to keep all circular, square or rectangular picks at
+        the size set for them.
     pick_diameter : QDoubleSpinBox
         Contains the diameter of new circular picks (nm).
     pick_shape : QComboBox
@@ -9139,11 +9242,13 @@ class ToolsSettingsDialog(lib.Dialog):
         self.pick_circle_settings = PickToolCircleSettings(window, self)
         pick_stack.addWidget(self.pick_circle_settings)
         self.pick_diameter = self.pick_circle_settings.pick_diameter
+        self.pick_same_diameter = self.pick_circle_settings.same_size
 
         # Rectangle
         self.pick_rectangle_settings = PickToolRectangleSettings(window, self)
         pick_stack.addWidget(self.pick_rectangle_settings)
         self.pick_width = self.pick_rectangle_settings.pick_width
+        self.pick_same_width = self.pick_rectangle_settings.same_size
 
         # Polygon
         self.pick_polygon_settings = QtWidgets.QWidget()
@@ -9153,6 +9258,7 @@ class ToolsSettingsDialog(lib.Dialog):
         self.pick_square_settings = PickToolSquareSettings(window, self)
         pick_stack.addWidget(self.pick_square_settings)
         self.pick_side_length = self.pick_square_settings.pick_side_length
+        self.pick_same_side_length = self.pick_square_settings.same_size
 
         # Box - drawn by dragging, so each pick carries its own size
         self.pick_box_settings = QtWidgets.QWidget()
@@ -9491,9 +9597,8 @@ class ToolsSettingsDialog(lib.Dialog):
     def on_pick_dimension_changed(self, *args) -> None:
         """Update the cursor to the new size of new picks.
 
-        Like the brush width, this does not touch the picks already
-        drawn, each of which keeps its size; see ``View.resize_picks``
-        for applying the size to all of them."""
+        The picks already drawn follow the size only with "Same size
+        for all picks" checked, see ``_PickToolSizeSettings``."""
         self.window.view.update_cursor()
 
     def update_scene_with_cache(self, *args) -> None:
@@ -11253,14 +11358,14 @@ class DisplaySettingsDialog(lib.Dialog):
             ),
         )
         contrast_grid.addWidget(self.contrast_slider, 2, 0, 1, 2)
-        c_label = QtWidgets.QLabel("Colormap:")
-        c_label.setToolTip("Colormap used for rendering single-channel data.")
-        contrast_grid.addWidget(c_label, 3, 0)
+        self.colormap_label = QtWidgets.QLabel("Colormap:")
+        contrast_grid.addWidget(self.colormap_label, 3, 0)
         self.colormap = QtWidgets.QComboBox()
         self.colormap.addItems(plt.colormaps())
         self.colormap.addItem("Custom")
         contrast_grid.addWidget(self.colormap, 3, 1)
         self.colormap.currentIndexChanged.connect(self.on_cmap_changed)
+        set_colormap_unused(self.colormap_label, self.colormap, None)
 
         # Blur
         blur_groupbox = lib.CollapsibleGroupBox("Render method")
@@ -11695,6 +11800,26 @@ class DisplaySettingsDialog(lib.Dialog):
                 "the histogram is shown. Zoom in or raise the limit."
             )
 
+    def render_method_setting(self) -> str:
+        """Return the selected render method as stored in the user
+        settings: its name in ``render.render`` (``"none"`` for no
+        blur)."""
+        method = self.blur_methods[self.blur_buttongroup.checkedButton()]
+        return "none" if method is None else method
+
+    def load_render_method_setting(self, value: str | None) -> None:
+        """Select the render method stored in the user settings (see
+        ``render_method_setting``); an unknown or missing value keeps
+        the current one."""
+        if not isinstance(value, str):
+            return
+        value = value.strip().lower()
+        method = None if value == "none" else value
+        for button, name in self.blur_methods.items():
+            if name == method:
+                button.setChecked(True)
+                return
+
     def _toggle_blur_widgets(self, *args) -> None:
         """Show only the settings the selected blur method uses: the
         minimum blur for the Gaussian methods, the leaf capacity for
@@ -11770,7 +11895,7 @@ class DisplaySettingsDialog(lib.Dialog):
         """Move the contrast sliders of the dialog and of the main
         window onto the spin box values."""
         self.contrast_slider.sync()
-        # built after this dialog, see ``Window._build_contrast_bar``
+        # built after this dialog, see ``Window.initUI``
         window_slider = getattr(self.window, "contrast_slider", None)
         if window_slider is not None:
             window_slider.sync()
@@ -12317,294 +12442,530 @@ class ImageOverlayDialog(lib.Dialog):
 
 
 class SlicerDialog(lib.Dialog):
-    """Customize slicing 3D data in z axis.
+    """Show only the localizations within a range of a property (z by
+    default), see ``View > Slice``.
 
-    ...
+    The range is a continuous ``[range_min, range_max)``, set by a
+    two-handle slider whose span can be dragged as a whole, by the
+    minimum and maximum spin boxes, or by the width and the step
+    buttons, which move the range by its width. ``Apply`` removes the
+    localizations outside the range (see ``View.apply_slice``).
+    ``Export Slices`` saves consecutive ranges of the current width,
+    from the lowest value of the property on.
 
     Attributes
     ----------
-    bins : np.array
-        Contains bins used in plotting the histogram.
+    apply_button : QPushButton
+        Click to remove the localizations outside the range.
     canvas : FigureCanvas
-        Contains the histogram of number of locs in slices.
-    colors : list
-        Contains rgb channels for each localization channel.
+        Contains the histogram of the selected property.
+    column : str or None
+        The property (localization column) the data are sliced by, None
+        before the dialog is first opened.
     export_button : QPushButton
         Click to export slices into .tif files.
     full_check : QCheckBox
         Tick to save the whole FOV, untick to save only the current
         viewport.
-    patches : list
-        Contains plt.artists used in creating histograms.
-    pick_slice : QDoubleSpinBox
-        Contains slice thickness (nm).
+    max_box, min_box : QDoubleSpinBox
+        Upper and lower end of the shown range.
+    next_button, previous_button : QToolButton
+        Move the range up/down by its width.
+    property_box : QComboBox
+        Selects the property to slice by.
+    range_max, range_min : float
+        Upper (exclusive, unless it is the largest value of the property)
+        and lower (inclusive) end of the shown range; infinite until the
+        dialog is first opened.
+    range_slider : lib_qt.RangeSlider
+        Two-handle slider spanning the values of the property.
     separate_check : QCheckBox
-        Tick to save channels separately when exporting slice.
-    sl : QSlider
-        Points to the slice to be displayed.
-    slicer_cache : dict
-        Contains QPixmaps that have been drawn for each slice.
-    slicermax : float
-        Upper z bound of the displayed slice (nm).
-    slicermin : float
-        Lower z bound of the displayed slice (nm).
-    slicerposition : int or None
-        Current position of self.sl, None before the histogram is
-        calculated.
-    slicer_radio_button : QCheckBox
-        Tick to slice locs.
+        Tick to save channels separately when exporting slices.
+    slice_check : QCheckBox
+        Tick to render only the localizations in the range.
+    value_max, value_min : float
+        Largest and smallest value of the property across the channels.
+    width_box : QDoubleSpinBox
+        Width of the range, also the step of the step buttons and the
+        thickness of the exported slices.
     window : QMainWindow
         Instance of the main window.
-    zcoord : list
-        z coordinates of each channel of localization (nm). Added when
-        loading each channel (see View.add).
     """
+
+    # the default property, if the data have it, else the first of these
+    PREFERRED_COLUMNS = ("z", "frame", "photons")
+
+    # emitted with the new range whenever it is set, e.g., for linked
+    # windows (``range_changed`` is not emitted while exporting)
+    range_changed = QtCore.pyqtSignal(float, float)
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
         self.window = window
-        self.setWindowTitle("3D Slicer")
+        self.setWindowTitle("Slicer")
         self.setModal(False)
         self.setMinimumSize(550, 690)  # to display the histogram
         vbox = QtWidgets.QVBoxLayout(self)
         slicer_groupbox = QtWidgets.QGroupBox("Slicer Settings")
-
         vbox.addWidget(slicer_groupbox)
-        slicer_grid = QtWidgets.QGridLayout(slicer_groupbox)
-        thickness_label = QtWidgets.QLabel("Slice thickness (nm):")
-        thickness_label.setToolTip(
-            "Select the thickness of each z slice in nm."
-        )
-        slicer_grid.addWidget(thickness_label, 0, 0)
-        self.pick_slice = QtWidgets.QDoubleSpinBox()
-        self.pick_slice.setRange(0.01, 99999)
-        self.pick_slice.setValue(50)
-        self.pick_slice.setSingleStep(1)
-        self.pick_slice.setDecimals(2)
-        self.pick_slice.setKeyboardTracking(False)
-        self.pick_slice.valueChanged.connect(self.on_pick_slice_changed)
-        slicer_grid.addWidget(self.pick_slice, 0, 1)
+        grid = QtWidgets.QGridLayout(slicer_groupbox)
 
-        self.sl = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.sl.setToolTip("Select the z slice to be displayed.")
-        self.sl.setMinimum(0)
-        self.sl.setMaximum(50)
-        self.sl.setValue(25)
-        self.sl.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
-        self.sl.setTickInterval(1)
-        self.sl.valueChanged.connect(self.on_slice_position_changed)
-        slicer_grid.addWidget(self.sl, 1, 0, 1, 2)
+        property_label = QtWidgets.QLabel("Property:")
+        property_label.setToolTip(
+            "The localization property to slice the data by."
+        )
+        grid.addWidget(property_label, 0, 0)
+        self.property_box = QtWidgets.QComboBox()
+        self.property_box.setToolTip(
+            "The localization property to slice the data by; z by default."
+        )
+        self.property_box.currentTextChanged.connect(self.on_property_changed)
+        grid.addWidget(self.property_box, 0, 1, 1, 3)
+
+        def spin_box(tooltip: str) -> QtWidgets.QDoubleSpinBox:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(-1e12, 1e12)
+            box.setDecimals(2)
+            box.setKeyboardTracking(False)
+            box.setToolTip(tooltip)
+            return box
+
+        grid.addWidget(QtWidgets.QLabel("Min:"), 1, 0)
+        self.min_box = spin_box("Lower end of the shown range (inclusive).")
+        self.min_box.valueChanged.connect(self.on_min_changed)
+        grid.addWidget(self.min_box, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Max:"), 1, 2)
+        self.max_box = spin_box("Upper end of the shown range (exclusive).")
+        self.max_box.valueChanged.connect(self.on_max_changed)
+        grid.addWidget(self.max_box, 1, 3)
+
+        width_label = QtWidgets.QLabel("Width:")
+        width_label.setToolTip(
+            "Width of the shown range; the arrows move the range by its\n"
+            "width and the exported slices have this thickness."
+        )
+        grid.addWidget(width_label, 2, 0)
+        self.width_box = spin_box(width_label.toolTip())
+        self.width_box.setMinimum(0)
+        self.width_box.valueChanged.connect(self.on_width_changed)
+        grid.addWidget(self.width_box, 2, 1)
+        step_box = QtWidgets.QHBoxLayout()
+        self.previous_button = QtWidgets.QToolButton()
+        self.previous_button.setArrowType(QtCore.Qt.ArrowType.LeftArrow)
+        self.previous_button.setToolTip("Move the range down by its width.")
+        self.previous_button.clicked.connect(partial(self.step, -1))
+        step_box.addWidget(self.previous_button)
+        self.next_button = QtWidgets.QToolButton()
+        self.next_button.setArrowType(QtCore.Qt.ArrowType.RightArrow)
+        self.next_button.setToolTip("Move the range up by its width.")
+        self.next_button.clicked.connect(partial(self.step, 1))
+        step_box.addWidget(self.next_button)
+        step_box.addStretch(1)
+        grid.addLayout(step_box, 2, 2, 1, 2)
+
+        self.range_slider = lib_qt.RangeSlider()
+        self.range_slider.setSpanDragEnabled(True)
+        self.range_slider.setToolTip(
+            "Drag the handles to set the range, or the bar between them\n"
+            "to move the range."
+        )
+        self.range_slider.valuesChanged.connect(self.on_slider_changed)
+        grid.addWidget(self.range_slider, 3, 0, 1, 4)
 
         self.figure = Figure(figsize=(3, 3), constrained_layout=True)
         self.ax = self.figure.subplots()
         self.canvas = FigureCanvas(self.figure)
-        slicer_grid.addWidget(self.canvas, 2, 0, 1, 2)
+        grid.addWidget(self.canvas, 4, 0, 1, 4)
 
-        self.slicer_radio_button = QtWidgets.QCheckBox("Slice Dataset")
-        self.slicer_radio_button.setToolTip(
-            "Render the selected z slice in the main window?"
+        self.slice_check = QtWidgets.QCheckBox("Slice Dataset")
+        self.slice_check.setToolTip(
+            "Render only the localizations in the selected range in the\n"
+            "main window?"
         )
-        self.slicer_radio_button.stateChanged.connect(self.toggle_slicer)
-        slicer_grid.addWidget(self.slicer_radio_button, 3, 0)
+        self.slice_check.stateChanged.connect(self.toggle_slicer)
+        grid.addWidget(self.slice_check, 5, 0, 1, 2)
+        self.apply_button = QtWidgets.QPushButton("Apply")
+        self.apply_button.setToolTip(
+            "Remove the localizations outside the range from all channels\n"
+            "(File > Undo takes it back). The range is recorded in the\n"
+            "metadata as a filter step."
+        )
+        self.apply_button.setAutoDefault(False)
+        self.apply_button.clicked.connect(self.window.view.apply_slice)
+        grid.addWidget(self.apply_button, 5, 2, 1, 2)
 
         self.separate_check = QtWidgets.QCheckBox("Export channels separate")
         self.separate_check.setToolTip(
             "Save each channel separately when exporting slices?"
         )
-        slicer_grid.addWidget(self.separate_check, 4, 0)
+        grid.addWidget(self.separate_check, 6, 0, 1, 4)
         self.full_check = QtWidgets.QCheckBox("Export full image")
         self.full_check.setToolTip(
             "Save the full field of view when exporting slices,\n"
             "otherwise only the current viewport is saved."
         )
-        slicer_grid.addWidget(self.full_check, 5, 0)
+        grid.addWidget(self.full_check, 7, 0, 1, 4)
         self.export_button = QtWidgets.QPushButton("Export Slices")
         self.export_button.setToolTip(
-            "Save all z slices as .tif files in the selected folder."
+            "Save consecutive slices of the set width, from the lowest\n"
+            "value on, as .tif files."
         )
         self.export_button.setAutoDefault(False)
         self.export_button.clicked.connect(self.export_stack)
-        slicer_grid.addWidget(self.export_button, 6, 0)
+        grid.addWidget(self.export_button, 8, 0, 1, 2)
 
-        # slice bounds are set in on_slice_position_changed; until then
-        # slicing keeps all localizations
-        self.bins = np.array([])
-        self.patches = []
-        self.slicer_cache = {}
-        self.slicermin = -np.inf
-        self.slicermax = np.inf
-        self.slicerposition = None
+        # until the dialog is opened, slicing keeps all localizations
+        self.column = None
+        self.value_min = -np.inf
+        self.value_max = np.inf
+        self.range_min = -np.inf
+        self.range_max = np.inf
+        self._span = None  # the range drawn over the histogram
 
-    @property
-    def zcoord(self) -> list:
-        """z coordinates of each channel of the main window (an empty
-        list for a channel without z)."""
+    # -- data ---------------------------------------------------------
+
+    def available_columns(self) -> list[str]:
+        """Numeric columns that every loaded channel has, z first."""
+        all_locs = self.window.view.locs
+        if not len(all_locs):
+            return []
+        columns = [
+            name
+            for name in all_locs[0].columns
+            if pd.api.types.is_numeric_dtype(all_locs[0][name])
+            and not pd.api.types.is_bool_dtype(all_locs[0][name])
+            and all(name in locs.columns for locs in all_locs[1:])
+        ]
+        if "z" in columns:
+            columns.remove("z")
+            columns.insert(0, "z")
+        return columns
+
+    def channel_values(self, column: str | None = None) -> list:
+        """Values of ``column`` (default: the sliced property) for each
+        channel of the main window (an empty list for a channel without
+        it)."""
+        column = column or self.column
         return [
-            locs["z"] if "z" in locs.columns else []
+            locs[column] if column in locs.columns else []
             for locs in self.window.view.locs
         ]
 
+    def in_range(self, values: pd.Series | np.ndarray) -> np.ndarray:
+        """Boolean mask of the ``values`` in the shown range,
+        ``[range_min, range_max)``; ``range_max`` is inclusive when it
+        is the largest value, so that the full range shows everything.
+        """
+        values = np.asarray(values)
+        upper = (
+            values <= self.range_max
+            if self.range_max >= self.value_max
+            else values < self.range_max
+        )
+        return (values >= self.range_min) & upper
+
+    def range_condition(self) -> str:
+        """The shown range as a condition of ``picasso.expression``,
+        e.g., ``"-150.0 <= z < 100.0"`` (``<=`` at the top, too, when it
+        is the largest value, see ``in_range``)."""
+        upper = "<=" if self.range_max >= self.value_max else "<"
+        return (
+            f"{float(self.range_min)!r} <= {self.column} "
+            f"{upper} {float(self.range_max)!r}"
+        )
+
+    # -- opening and updating ------------------------------------------
+
     def initialize(self) -> None:
-        """Called when the dialog is open, calculate the histograms and
-        show the dialog."""
+        """Called when the dialog is opened: calculate the histogram,
+        slice the data and show the dialog."""
+        if not len(self.window.view.locs):
+            return
         self.calculate_histogram()
-        self.slicer_radio_button.setChecked(True)
+        self.slice_check.setChecked(True)
         self.show()
 
     def calculate_histogram(self) -> None:
-        """Calculate the histograms of z coordinates of each channel."""
-        slice_thickness = self.pick_slice.value()
-        self.ax.clear()
+        """Fill the property list and draw the histogram of the sliced
+        property for each channel, e.g., after the channels changed.
+        The shown range is kept (clipped to the values) for the same
+        property and spans all values for a new one."""
+        columns = self.available_columns()
+        current = self.column if self.column in columns else None
+        if current is None:
+            preferred = [c for c in self.PREFERRED_COLUMNS if c in columns]
+            current = (preferred or columns or [None])[0]
+        self.property_box.blockSignals(True)
+        self.property_box.clear()
+        self.property_box.addItems(columns)
+        if current is not None:
+            self.property_box.setCurrentText(current)
+        self.property_box.blockSignals(False)
+        keep_range = current == self.column
+        self._set_column(current, keep_range=keep_range)
 
-        # get colors for each channel (from dataset dialog)
-        self.colors = [
+    def on_property_changed(self, column: str) -> None:
+        """Slice by another property, over all its values."""
+        if column and column != self.column:
+            self._set_column(column, keep_range=False)
+            self.update_scene()
+
+    def _set_column(self, column: str | None, keep_range: bool) -> None:
+        """Set the sliced property: its extent, the spin boxes and the
+        slider, and draw its histogram. The shown range is kept if
+        ``keep_range``, else it spans all values."""
+        self.column = column
+        self.ax.clear()
+        self._span = None
+        values = []
+        if column is not None:
+            values = [
+                np.asarray(v, dtype=np.float64)
+                for v in self.channel_values(column)
+            ]
+        all_values = np.concatenate(values) if values else np.array([])
+        all_values = all_values[np.isfinite(all_values)]
+        if not all_values.size:
+            self.value_min = self.range_min = -np.inf
+            self.value_max = self.range_max = np.inf
+            self.canvas.draw_idle()
+            return
+        old = (self.range_min, self.range_max)
+        self.value_min = float(all_values.min())
+        self.value_max = float(all_values.max())
+        span = self.value_max - self.value_min
+        decimals = (
+            int(np.clip(3 - np.floor(np.log10(span)), 2, 6)) if span else 2
+        )
+        step = span / 100 if span else 1.0
+        for box in (self.min_box, self.max_box, self.width_box):
+            box.blockSignals(True)
+            box.setDecimals(decimals)
+            box.setSingleStep(step)
+        for box in (self.min_box, self.max_box):
+            box.setRange(self.value_min, self.value_max)
+        self.width_box.setRange(0, span)
+        for box in (self.min_box, self.max_box, self.width_box):
+            box.blockSignals(False)
+        self.range_slider.blockSignals(True)
+        self.range_slider.setRange(self.value_min, self.value_max)
+        self.range_slider.blockSignals(False)
+        if keep_range and np.isfinite(old).all():
+            low = min(max(old[0], self.value_min), self.value_max)
+            high = min(max(old[1], low), self.value_max)
+        else:
+            low, high = self.value_min, self.value_max
+        self._draw_histogram(values)
+        self._set_range(low, high)
+
+    def _draw_histogram(self, values: list[np.ndarray]) -> None:
+        """Draw the histogram of the sliced property of each channel in
+        the channel's color."""
+        colors = [
             list(self.window.dataset_dialog.legend_color(i))
             for i in range(len(self.window.dataset_dialog.colordisp_all))
         ]
-
-        # get bins, starting with minimum z and ending above maximum z,
-        # so that there is always at least one slice and every loc
-        # falls into a slice [bins[i], bins[i + 1])
-        z_all = np.hstack(self.zcoord)
-        z_min = np.amin(z_all)
-        n_slices = int((np.amax(z_all) - z_min) // slice_thickness) + 1
-        self.bins = z_min + slice_thickness * np.arange(n_slices + 1)
-
-        # plot histograms
-        self.patches = []
-        for i in range(len(self.zcoord)):
-            _, _, patches = self.ax.hist(
-                self.zcoord[i],
-                self.bins,
+        all_values = np.concatenate(values)
+        all_values = all_values[np.isfinite(all_values)]
+        bins = lib.calculate_optimal_bins(all_values, max_n_bins=200)
+        for i, channel_values in enumerate(values):
+            if not len(channel_values):
+                continue
+            self.ax.hist(
+                channel_values,
+                bins,
                 density=True,
-                facecolor=self.colors[i],
+                facecolor=colors[i] if i < len(colors) else None,
                 alpha=0.5,
             )
-            self.patches.append(patches)
-
-        self.ax.set_xlabel("Z position (nm)")
+        # the same extent as the slider's track, so the two line up
+        if self.value_max > self.value_min:
+            self.ax.set_xlim(self.value_min, self.value_max)
+        self.ax.set_xlabel("z (nm)" if self.column == "z" else self.column)
         self.ax.set_ylabel("Rel. frequency")
-        self.ax.set_title("No. of localizations per z slice")
-        # reset cache
-        self.slicer_cache = {}
+        self.ax.set_title(f"Distribution of {self.column}")
 
-        # valueChanged is not emitted if the slider value does not
-        # change, so block it and update the slice bounds explicitly
-        self.sl.blockSignals(True)
-        self.sl.setMaximum(len(self.bins) - 2)
-        self.sl.setValue((len(self.bins) - 1) // 2)
-        self.sl.blockSignals(False)
-        self.on_slice_position_changed(self.sl.value())
+    def _set_range(self, low: float, high: float) -> None:
+        """Set the shown range everywhere (spin boxes, slider, the span
+        over the histogram) without rendering."""
+        low, high = float(low), float(max(high, low))
+        self.range_min = low
+        self.range_max = high
+        widgets = (self.min_box, self.max_box, self.width_box)
+        for widget in (*widgets, self.range_slider):
+            widget.blockSignals(True)
+        try:
+            self.min_box.setValue(low)
+            self.max_box.setValue(high)
+            self.width_box.setValue(high - low)
+            self.range_slider.setValues(low, high)
+        finally:
+            for widget in (*widgets, self.range_slider):
+                widget.blockSignals(False)
+        if self._span is not None:
+            self._span.remove()
+        self._span = self.ax.axvspan(
+            low, high, facecolor="0.5", edgecolor="0.3", alpha=0.3, zorder=0
+        )
+        self.canvas.draw_idle()
+        self.range_changed.emit(low, high)
 
-    def on_pick_slice_changed(self) -> None:
-        """Modify histograms when slice thickness changes."""
-        # reset cache
-        self.calculate_histogram()
+    # -- user input ----------------------------------------------------
+
+    def on_slider_changed(self, low: float, high: float) -> None:
+        """Show the range dragged with the slider; a live preview while
+        the slider is down."""
+        self._set_range(low, high)
+        self.update_scene(interactive=self.range_slider.isSliderDown())
+
+    def on_min_changed(self, value: float) -> None:
+        """Set the lower end of the range; the upper one follows if it
+        would be below."""
+        self._set_range(value, max(value, self.range_max))
+        self.update_scene()
+
+    def on_max_changed(self, value: float) -> None:
+        """Set the upper end of the range; the lower one follows if it
+        would be above."""
+        self._set_range(min(value, self.range_min), value)
+        self.update_scene()
+
+    def on_width_changed(self, width: float) -> None:
+        """Resize the range around its center, shifted to stay within
+        the values."""
+        center = (self.range_min + self.range_max) / 2
+        low = center - width / 2
+        low = min(max(low, self.value_min), self.value_max - width)
+        self._set_range(low, low + width)
+        self.update_scene()
+
+    def step(self, direction: int) -> None:
+        """Move the range by its width, up (``direction`` 1) or down
+        (-1), stopping at the ends of the values."""
+        width = self.range_max - self.range_min
+        if not width or not np.isfinite(width):
+            return
+        low = self.range_min + direction * width
+        low = min(max(low, self.value_min), self.value_max - width)
+        self._set_range(low, low + width)
+        self.update_scene()
 
     def toggle_slicer(self) -> None:
-        """Update scene in the main window when slicing is called."""
+        """Update the main window and the 3D view when slicing is
+        switched on or off."""
         self.window.view.update_scene()
+        self._update_3d_view()
 
-    def on_slice_position_changed(self, position: int) -> None:
-        """Change properties and update scene in the main window."""
-        for i in range(len(self.zcoord)):
-            for patch in self.patches[i]:
-                patch.set_facecolor(self.colors[i])
-            self.patches[i][position].set_facecolor("black")
-        self.slicerposition = position
-        self.canvas.draw()
-        self.slicermin = self.bins[position]
-        self.slicermax = self.bins[position + 1]
-        self.window.view.update_scene_slicer()
+    def update_scene(self, interactive: bool = False) -> None:
+        """Render the main window and the 3D view again if the data
+        are sliced."""
+        if self.slice_check.isChecked():
+            self.window.view.update_scene(interactive=interactive)
+            self._update_3d_view(interactive=interactive)
 
-    def _export_stack_individually(self, base: str) -> None:
-        checks = self.window.dataset_dialog.checks
-        shown = [check.isChecked() for check in checks]
-        # Uncheck all
-        for check in checks:
-            check.setChecked(False)
+    def _update_3d_view(self, interactive: bool = False) -> None:
+        """Render the open 3D view again, which shows the sliced range
+        too (see ``rotation.ViewRotation._clip_conditions``)."""
+        window_rot = getattr(self.window, "window_rot", None)
+        if window_rot is None or not window_rot.isVisible():
+            return
+        if window_rot.view_rot.locs:
+            window_rot.view_rot.update_scene(interactive=interactive)
 
-        for j in range(len(self.window.view.locs)):
-            # load a single channel
-            self.window.dataset_dialog.checks[j].setChecked(True)
-            progress = lib.ProgressDialog(
-                "Exporting slices..", 0, self.sl.maximum(), self
+    # -- export --------------------------------------------------------
+
+    def export_ranges(self) -> list[tuple[float, float]]:
+        """The consecutive ranges of the set width that ``Export
+        Slices`` saves, from the lowest value up to the largest one (the
+        last range includes its upper end, see ``in_range``)."""
+        width = self.range_max - self.range_min
+        if not width or not np.isfinite(width):
+            return [(self.range_min, self.range_max)]
+        n = max(1, ceil((self.value_max - self.value_min) / width))
+        edges = self.value_min + width * np.arange(n + 1)
+        return list(zip(edges[:-1], edges[1:]))
+
+    def _export_image(self) -> QtGui.QImage:
+        """Render the current slice synchronously, the full FOV or the
+        current view (see ``full_check``)."""
+        view = self.window.view
+        if self.full_check.isChecked():
+            return view.render_scene(
+                cache=False, viewport=view.full_fov_viewport()
             )
-            progress.set_value(0)
-            progress.show()
+        view.update_scene()
+        return view.qimage
 
-            # save each channel one by one
-            for i in range(self.sl.maximum() + 1):
-                self.sl.setValue(i)
-                out_path = f"{base}_Z{i:03d}_CH{j + 1:03d}.tif"
-                if self.full_check.isChecked():  # full FOV
-                    viewport = self.window.view.full_fov_viewport()
-                    qimage = self.window.view.render_scene(
-                        cache=False, viewport=viewport
-                    )
-                    gray = qimage.convertToFormat(
-                        QtGui.QImage.Format.Format_RGB16
-                    )
-                else:  # current FOV
-                    gray = self.window.view.qimage.convertToFormat(
-                        QtGui.QImage.Format.Format_RGB16
-                    )
-                gray.save(out_path)
-                progress.set_value(i)
-            progress.close()
-            self.window.dataset_dialog.checks[j].setChecked(False)
-        # show the channels that were shown before
-        for check, was_shown in zip(checks, shown):
-            check.setChecked(was_shown)
-
-    def _export_stacks_together(self, base: str) -> None:
+    def _export_slices(self, base: str, channel: str) -> None:
+        """Render and save every slice (see ``export_ranges``) of the
+        shown channels with the suffix ``channel``."""
+        ranges = self.export_ranges()
+        tag = "Z" if self.column == "z" else self.column
         progress = lib.ProgressDialog(
-            "Exporting slices..", 0, self.sl.maximum(), self
+            "Exporting slices..", 0, len(ranges), self
         )
         progress.set_value(0)
         progress.show()
-        for i in range(self.sl.maximum() + 1):
-            self.sl.setValue(i)
-            out_path = f"{base}_Z{i:03d}_CH001.tif"
-            if self.full_check.isChecked():  # full FOV
-                viewport = self.window.view.full_fov_viewport()
-                qimage = self.window.view.render_scene(
-                    cache=False, viewport=viewport
+        for i, (low, high) in enumerate(ranges):
+            self.range_min, self.range_max = low, high
+            qimage = self._export_image()
+            if self.separate_check.isChecked():
+                qimage = qimage.convertToFormat(
+                    QtGui.QImage.Format.Format_RGB16
                 )
-                qimage.save(out_path)
-            else:  # current FOV
-                self.window.view.qimage.save(out_path)
-            progress.set_value(i)
+            qimage.save(f"{base}_{tag}{i:03d}_{channel}.tif")
+            progress.set_value(i + 1)
         progress.close()
 
     def export_stack(self) -> None:
         """Save all slices as .tif files."""
-        # get filename for saving
         try:
             base, ext = os.path.splitext(self.window.view.locs_paths[0])
-        except AttributeError:
+        except (AttributeError, IndexError):
             return
-        out_path = f"{base}.tif"
         path, ext = lib.get_save_filename_ext_dialog(
-            self, "Save z slices", out_path, filter="*.tif"
+            self, "Save slices", f"{base}.tif", filter="*.tif"
         )
-        if path:
-            base, ext = os.path.splitext(path)
+        if not path:
+            return
+        base, ext = os.path.splitext(path)
+        view = self.window.view
+        shown_range = (self.range_min, self.range_max)
+        was_sliced = self.slice_check.isChecked()
+        self.slice_check.blockSignals(True)
+        self.slice_check.setChecked(True)
+        self.slice_check.blockSignals(False)
+        # each slice is read back right after it was rendered
+        async_rendering = view.async_rendering
+        view.async_rendering = False
+        checks = self.window.dataset_dialog.checks
+        shown = [check.isChecked() for check in checks]
+        try:
             # the slices are exported with the text sizes they always
-            # had, not those of the windows; the cache holds slices
-            # drawn for the screen
-            self.slicer_cache = {}
+            # had, not those of the windows
             with theme.unscaled_text():
                 if self.separate_check.isChecked():  # each channel alone
-                    self._export_stack_individually(base)
+                    for check in checks:
+                        check.setChecked(False)
+                    for j in range(len(view.locs)):
+                        checks[j].setChecked(True)
+                        self._export_slices(base, f"CH{j + 1:03d}")
+                        checks[j].setChecked(False)
                 else:  # all channels at once
-                    self._export_stacks_together(base)
-            self.slicer_cache = {}
-            self.window.view.update_scene()
+                    self._export_slices(base, "CH001")
+        finally:
+            view.async_rendering = async_rendering
+            for check, was_shown in zip(checks, shown):
+                check.setChecked(was_shown)
+            self.slice_check.blockSignals(True)
+            self.slice_check.setChecked(was_sliced)
+            self.slice_check.blockSignals(False)
+            self._set_range(*shown_range)
+            view.update_scene()
 
     def closeEvent(self, event: QtCore.QCloseEvent):
         """Unslice data."""
-        self.slicer_radio_button.setChecked(False)
+        self.slice_check.setChecked(False)
         event.accept()
 
     def reject(self, *args, **kwargs):
@@ -12649,16 +13010,521 @@ class _LoadProgress(lib.MockProgress):
         self.worker.subprogress.emit(int(value), int(self.maximum()))
 
 
+#: key of the ``Render`` user settings that remembers the last text
+#: table import (see ``TextImportDialog``)
+TEXT_IMPORT_SETTINGS_KEY = "Text import"
+
+
+def _is_text_table(path: str) -> bool:
+    """Whether Render opens ``path`` with ``TextImportDialog`` and
+    ``io.import_text``: a text table (``io.TEXT_EXTENSIONS``) that is no
+    MINFLUX, Vutara, Abbelight NEO or complete ThunderSTORM ``.csv``
+    file, which have importers of their own."""
+    return (
+        path.lower().endswith(io.TEXT_EXTENSIONS)
+        and not io.is_minflux_file(path)
+        and not io.is_vutara_file(path)
+        and not io.is_abbelight_file(path)
+        and not io.is_thunderstorm_file(path)
+    )
+
+
+class TextImportDialog(QtWidgets.QDialog):
+    """Map the columns of a text table of localizations (``.csv``,
+    ``.tsv``, ``.txt``, ...) written by any software onto Picasso's
+    columns, see ``io.import_text``.
+
+    Shows the first rows of the table as read with the chosen delimiter,
+    decimal separator and header, one row of widgets per Picasso column
+    (the column of the table, and the unit of lengths) and the range of
+    the coordinates in the preview, to spot a wrong unit. The mapping is
+    detected from the column names (``io.guess_text_columns``), unless
+    the last import, remembered in the user settings
+    (``TEXT_IMPORT_SETTINGS_KEY``), used columns the table has too.
+
+    The required Picasso columns (``io.TEXT_REQUIRED_FIELDS``) must be
+    chosen before OK is enabled: a column of the table or, for frame and
+    the precisions (``io.TEXT_VALUE_FIELDS``), one value for all
+    localizations. A required column that was not detected is left for
+    the user to choose.
+
+    Parameters
+    ----------
+    path : str
+        The path to the text table.
+    pixelsize : float
+        Camera pixel size (nm) shown initially.
+    remembered : dict or None
+        The options of the last import (see ``options``), None if none.
+    parent : QWidget or None, optional
+        Parent widget. Default is None.
+    """
+
+    PREVIEW_ROWS = 100
+    NOT_USED = "(not used)"
+    CHOOSE = "(choose)"
+    ONE_VALUE = "One value:"
+    #: item data of ``ONE_VALUE`` in the column combo boxes, an int as
+    #: columns have their name (str), ``NOT_USED`` and ``CHOOSE`` None
+    VALUE_ITEM = -1
+    #: initial values of ``ONE_VALUE`` (frame; precisions in nm)
+    DEFAULT_VALUES = {"frame": 0, "lpx": 10.0, "lpy": 10.0}
+    DELIMITERS = (
+        ("Auto", None),
+        ("Comma ( , )", ","),
+        ("Tab", "\t"),
+        ("Semicolon ( ; )", ";"),
+        ("Whitespace", " "),
+        ("Vertical bar ( | )", "|"),
+    )
+    DECIMALS = (("Auto", None), ("Point ( . )", "."), ("Comma ( , )", ","))
+    HEADERS = (("Auto", None), ("First row", True), ("None", False))
+    FIELD_LABELS = {
+        "frame": "Frame",
+        "x": "x",
+        "y": "y",
+        "z": "z",
+        "lpx": "Precision x",
+        "lpy": "Precision y",
+        "lpz": "Precision z",
+        "photons": "Photons",
+        "bg": "Background (photons/px)",
+        "sx": "PSF sigma x",
+        "sy": "PSF sigma y",
+        "group": "Group",
+    }
+    UNIT_LABELS = (("nm", "nm"), ("\u00b5m", "um"), ("camera pixels", "px"))
+
+    def __init__(
+        self,
+        path: str,
+        pixelsize: float,
+        remembered: dict | None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.path = path
+        self.table = None  # preview, see _read_preview
+        remembered = remembered if isinstance(remembered, dict) else {}
+        self._remembered = remembered
+        self.setWindowTitle(f"Import {os.path.basename(path)}")
+        layout = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(
+            "Choose the column of the file that holds each of Picasso's "
+            "columns. Frame, x, y and the precisions x and y are required; "
+            f"if the file has no column for the frame or the precisions, "
+            f"choose '{self.ONE_VALUE}' and enter one value for all "
+            "localizations. Lengths are converted to nm from the chosen "
+            "unit."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        # how to read the table
+        reading = QtWidgets.QGroupBox("Reading")
+        grid = QtWidgets.QGridLayout(reading)
+        self.delimiter = self._combo(
+            self.DELIMITERS, remembered.get("delimiter")
+        )
+        self.decimal = self._combo(self.DECIMALS, remembered.get("decimal"))
+        self.header = self._combo(self.HEADERS, remembered.get("header"))
+        self.skip_rows = QtWidgets.QSpinBox()
+        self.skip_rows.setRange(0, 1000)
+        self.skip_rows.setValue(int(remembered.get("skip_rows", 0) or 0))
+        self.skip_rows.setToolTip(
+            "Lines to ignore at the start of the file, e.g., a title.\n"
+            "Blank lines and lines starting with # are ignored anyway."
+        )
+        grid.addWidget(QtWidgets.QLabel("Delimiter:"), 0, 0)
+        grid.addWidget(self.delimiter, 0, 1)
+        grid.addWidget(QtWidgets.QLabel("Decimal separator:"), 0, 2)
+        grid.addWidget(self.decimal, 0, 3)
+        grid.addWidget(QtWidgets.QLabel("Column names:"), 1, 0)
+        grid.addWidget(self.header, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Skip lines:"), 1, 2)
+        grid.addWidget(self.skip_rows, 1, 3)
+        layout.addWidget(reading)
+
+        # preview
+        self.preview = QtWidgets.QTableWidget()
+        self.preview.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.preview.setMinimumHeight(160)
+        self.preview_error = QtWidgets.QLabel()
+        self.preview_error.setWordWrap(True)
+        self.preview_error.setVisible(False)
+        layout.addWidget(self.preview, 1)
+        layout.addWidget(self.preview_error)
+
+        # column mapping
+        mapping = QtWidgets.QGroupBox("Columns")
+        grid = QtWidgets.QGridLayout(mapping)
+        self.columns = {}
+        self.values = {}
+        self.units = {}
+        half = (len(io.TEXT_IMPORT_FIELDS) + 1) // 2
+        remembered_values = remembered.get("values") or {}
+        if not isinstance(remembered_values, dict):
+            remembered_values = {}
+        for i, field in enumerate(io.TEXT_IMPORT_FIELDS):
+            row, col = i % half, 4 * (i // half)
+            label = self.FIELD_LABELS[field]
+            if field in io.TEXT_REQUIRED_FIELDS:
+                label += " (required)"
+            grid.addWidget(QtWidgets.QLabel(f"{label}:"), row, col)
+            combo = lib_qt.TailElidedComboBox(max_chars=28)
+            combo.setMinimumWidth(180)
+            combo.currentIndexChanged.connect(self._on_column_changed)
+            self.columns[field] = combo
+            grid.addWidget(combo, row, col + 1)
+            if field in io.TEXT_VALUE_FIELDS:
+                value = self._value_box(field, remembered_values.get(field))
+                self.values[field] = value
+                grid.addWidget(value, row, col + 2)
+            if field in io.TEXT_LENGTH_FIELDS:
+                units = self.UNIT_LABELS
+                if field in ("z", "lpz"):  # no camera pixels along z
+                    units = units[:2]
+                unit = self._combo(units, "nm")
+                unit.currentIndexChanged.connect(self._update_extent)
+                self.units[field] = unit
+                grid.addWidget(unit, row, col + 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(5, 1)
+        layout.addWidget(mapping)
+
+        # frames, pixel size, other columns
+        form = QtWidgets.QFormLayout()
+        form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint
+        )
+        self.first_frame = QtWidgets.QComboBox()
+        self.first_frame.addItems(["0", "1"])
+        self.first_frame.setCurrentIndex(
+            1 if remembered.get("first_frame") == 1 else 0
+        )
+        self.first_frame.setToolTip(
+            "The number of the first camera frame in the file: 0 if its\n"
+            "frames count from 0 (e.g., Picasso, PyME, DECODE), 1 if from\n"
+            "1 (e.g., ThunderSTORM, SMAP)."
+        )
+        form.addRow("First frame in the file:", self.first_frame)
+        self.pixelsize = QtWidgets.QDoubleSpinBox()
+        self.pixelsize.setRange(0.01, 10000)
+        self.pixelsize.setDecimals(2)
+        self.pixelsize.setSuffix(" nm")
+        self.pixelsize.setValue(pixelsize)
+        self.pixelsize.setToolTip(
+            "Camera pixel size: sets the field of view and converts\n"
+            "columns given in camera pixels."
+        )
+        self.pixelsize.valueChanged.connect(self._update_extent)
+        form.addRow("Camera pixel size:", self.pixelsize)
+        self.keep_other = QtWidgets.QCheckBox("Keep the other numeric columns")
+        self.keep_other.setChecked(
+            bool(remembered.get("keep_other_columns", True))
+        )
+        form.addRow(self.keep_other)
+        self.extent = QtWidgets.QLabel()
+        self.extent.setWordWrap(True)
+        form.addRow(self.extent)
+        layout.addLayout(form)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        for widget in (self.delimiter, self.decimal, self.header):
+            widget.currentIndexChanged.connect(self._read_preview)
+        self.skip_rows.valueChanged.connect(self._read_preview)
+        self._read_preview(first=True)
+        self.resize(760, 680)
+
+    def _value_box(self, field: str, value) -> QtWidgets.QAbstractSpinBox:
+        """Spin box of the one value of ``field`` for all localizations,
+        shown when ``ONE_VALUE`` is chosen: a whole frame >= 0 or a
+        positive precision (in the unit of the row)."""
+        if field == "frame":
+            box = QtWidgets.QSpinBox()
+            box.setRange(0, 2**31 - 1)
+            box.setToolTip("Picasso's frame of every localization.")
+        else:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setDecimals(3)
+            box.setRange(0.001, 1e6)  # precisions must be positive
+            box.setToolTip(
+                "Localization precision of every localization, in the unit\n"
+                "on the right; it must be positive."
+            )
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            box.setValue(value)
+        else:
+            box.setValue(self.DEFAULT_VALUES[field])
+        policy = box.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)  # the grid stays put
+        box.setSizePolicy(policy)
+        box.setVisible(False)
+        return box
+
+    def _on_column_changed(self, *_) -> None:
+        """Show the value boxes of ``ONE_VALUE`` rows; update the
+        coordinate ranges and OK."""
+        for field, box in self.values.items():
+            box.setVisible(
+                self.columns[field].currentData() == self.VALUE_ITEM
+            )
+        self._update_extent()
+
+    @staticmethod
+    def _combo(items, value) -> QtWidgets.QComboBox:
+        """Combo box of ``(label, value)`` items with ``value``
+        selected (the first item if no item has it)."""
+        combo = QtWidgets.QComboBox()
+        for label, data in items:
+            combo.addItem(label, data)
+        for i, (_, data) in enumerate(items):
+            if data == value and type(data) is type(value):
+                combo.setCurrentIndex(i)
+                break
+        return combo
+
+    def reading_options(self) -> dict:
+        """How the table is read (``io.read_text_table`` keywords)."""
+        return {
+            "delimiter": self.delimiter.currentData(),
+            "header": self.header.currentData(),
+            "skip_rows": self.skip_rows.value(),
+            "decimal": self.decimal.currentData(),
+        }
+
+    def mapping(
+        self,
+    ) -> tuple[dict[str, str], dict[str, float], dict[str, str]]:
+        """The chosen columns, values and units, see
+        ``io.import_text``."""
+        columns = {}
+        values = {}
+        for field, combo in self.columns.items():
+            data = combo.currentData()
+            if data == self.VALUE_ITEM:
+                values[field] = self.values[field].value()
+            elif isinstance(data, str):
+                columns[field] = data
+        units = {
+            field: self.units[field].currentData()
+            for field in (*columns, *values)
+            if field in self.units
+        }
+        return columns, values, units
+
+    def missing(self) -> list[str]:
+        """Required Picasso columns given neither a column nor a
+        value."""
+        columns, values, _ = self.mapping()
+        return [
+            field
+            for field in io.TEXT_REQUIRED_FIELDS
+            if field not in columns and field not in values
+        ]
+
+    def options(self) -> dict:
+        """Keywords of ``io.import_text`` (except ``pixelsize``)."""
+        columns, values, units = self.mapping()
+        return {
+            **self.reading_options(),
+            "columns": columns,
+            "values": values,
+            "units": units,
+            "first_frame": int(self.first_frame.currentText()),
+            "keep_other_columns": self.keep_other.isChecked(),
+        }
+
+    def _read_preview(self, *_, first: bool = False) -> None:
+        """Read the first rows with the current reading options, show
+        them and offer their columns; keep the chosen columns that are
+        still there and the chosen values, detect the others (or take
+        the remembered mapping when the dialog opens)."""
+        try:
+            with warnings.catch_warnings():
+                # rows that do not fit the header: the preview shows it
+                warnings.simplefilter("ignore", pd.errors.ParserWarning)
+                table = io.read_text_table(
+                    self.path,
+                    nrows=self.PREVIEW_ROWS,
+                    **self.reading_options(),
+                )
+        except Exception as error:  # noqa: BLE001 - shown in the dialog
+            self.table = None
+            self.preview.clear()
+            self.preview.setRowCount(0)
+            self.preview.setColumnCount(0)
+            self.preview_error.setText(f"Could not read the file: {error}")
+            self.preview_error.setVisible(True)
+            names = []
+        else:
+            self.table = table
+            self.preview_error.setVisible(False)
+            self._fill_preview(table)
+            names = list(table.columns)
+
+        values = set()  # fields given one value
+        if first:
+            remembered_columns = self._remembered.get("columns") or {}
+            remembered_values = self._remembered.get("values") or {}
+            if (
+                isinstance(remembered_columns, dict)
+                and isinstance(remembered_values, dict)
+                and (remembered_columns or remembered_values)
+                and all(name in names for name in remembered_columns.values())
+            ):
+                columns = dict(remembered_columns)
+                values = set(remembered_values) & set(self.values)
+                units = dict(self._remembered.get("units") or {})
+            else:
+                columns, units = io.guess_text_columns(names)
+        else:
+            previous, previous_values, previous_units = self.mapping()
+            columns, units = io.guess_text_columns(names)
+            values = set(previous_values)
+            for field in values:
+                columns.pop(field, None)
+            for field, name in previous.items():
+                if name in names:
+                    columns[field] = name
+            units.update(
+                {
+                    field: unit
+                    for field, unit in previous_units.items()
+                    if field in values or previous.get(field) in names
+                }
+            )
+        for field, combo in self.columns.items():
+            combo.blockSignals(True)
+            combo.clear()
+            if field in io.TEXT_REQUIRED_FIELDS:
+                combo.addItem(self.CHOOSE, None)
+            else:
+                combo.addItem(self.NOT_USED, None)
+            if field in self.values:
+                combo.addItem(self.ONE_VALUE, self.VALUE_ITEM)
+            for name in names:
+                combo.addItem(name, name)
+            index = 0
+            if field in values:
+                index = combo.findData(self.VALUE_ITEM)
+            elif columns.get(field) in names:
+                index = (
+                    names.index(columns[field]) + combo.count() - len(names)
+                )
+            combo.setCurrentIndex(max(index, 0))
+            combo.blockSignals(False)
+            if field in self.units and field in units:
+                unit_combo = self.units[field]
+                index = unit_combo.findData(units[field])
+                if index >= 0:
+                    unit_combo.setCurrentIndex(index)
+        self._on_column_changed()
+
+    def _fill_preview(self, table: pd.DataFrame) -> None:
+        """Show ``table`` in the preview."""
+        self.preview.clear()
+        self.preview.setColumnCount(len(table.columns))
+        self.preview.setRowCount(len(table))
+        self.preview.setHorizontalHeaderLabels(list(table.columns))
+        for j, name in enumerate(table.columns):
+            for i, value in enumerate(table[name].to_numpy()):
+                self.preview.setItem(
+                    i, j, QtWidgets.QTableWidgetItem(str(value))
+                )
+        self.preview.resizeColumnsToContents()
+
+    def _update_extent(self, *_) -> None:
+        """Show the range of x and y (nm) in the preview, which reveals
+        a wrong unit, and allow OK only if every required Picasso column
+        has a column or a value."""
+        columns, _, units = self.mapping()
+        missing = self.missing()
+        ok = self.table is not None and not missing
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setEnabled(ok)
+        if self.table is None:
+            self.extent.setText("")
+            return
+        if missing:
+            labels = ", ".join(self.FIELD_LABELS[f] for f in missing)
+            self.extent.setText(
+                f"Choose a column (or, for frame and precisions, one value) "
+                f"for: {labels}."
+            )
+            if "x" not in columns or "y" not in columns:
+                return
+        factors = {"nm": 1.0, "um": 1000.0, "px": self.pixelsize.value()}
+        ranges = []
+        for field in ("x", "y"):
+            values = pd.to_numeric(self.table[columns[field]], errors="coerce")
+            values = values.to_numpy(dtype=np.float64)
+            values = values[np.isfinite(values)] * factors[units[field]]
+            if not len(values):
+                ranges.append(f"{field}: no numbers")
+            else:
+                ranges.append(
+                    f"{field}: {values.min():,.1f} to {values.max():,.1f} nm"
+                )
+        text = f"In the first {len(self.table)} rows: " + ", ".join(ranges)
+        if missing:
+            text = self.extent.text() + " " + text
+        self.extent.setText(text + ".")
+
+    @classmethod
+    def get_options(
+        cls,
+        path: str,
+        pixelsize: float,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> tuple[float, dict] | None:
+        """Ask how to import ``path`` (see the class); remember the
+        answer in the user settings.
+
+        Returns
+        -------
+        tuple or None
+            ``(pixelsize, options)``, ``options`` being the keywords of
+            ``io.import_text`` except ``pixelsize``; None if canceled.
+        """
+        settings = io.load_user_settings()
+        remembered = None
+        if isinstance(settings["Render"], dict):
+            remembered = settings["Render"].get(TEXT_IMPORT_SETTINGS_KEY)
+        dialog = cls(path, pixelsize, remembered, parent)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        options = dialog.options()
+        if isinstance(settings["Render"], dict):
+            settings["Render"][TEXT_IMPORT_SETTINGS_KEY] = dict(options)
+            io.save_user_settings(settings)
+        return dialog.pixelsize.value(), options
+
+
 def _read_locs_file(
     path: str,
     pixelsize: float | None = None,
     progress: lib.Progress | Literal["console"] | None = None,
     *,
     average_traces: bool = False,
+    text_options: dict | None = None,
+    precision: float | None = None,
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Read localizations and metadata from a given path, either Picasso
-    (.hdf5), ThunderSTORM (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf) or
-    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv) format.
+    (.hdf5), ThunderSTORM (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf),
+    MINFLUX (pyMINFLUX .pmx, MINFLUX .csv), Bruker Vutara (.csv),
+    Abbelight NEO (.csv) format or any text table (with
+    ``text_options``).
 
     Contains no GUI code, so it can run on a background thread, see
     ``LocsLoadWorker``.
@@ -12681,6 +13547,15 @@ def _read_locs_file(
     average_traces : bool, optional
         Whether to read one localization per MINFLUX trace (pyMINFLUX
         files only, see ``io.import_minflux``). Default is False.
+    text_options : dict or None, optional
+        If given, ``path`` is a text table read with ``io.import_text``
+        and these keywords (see ``TextImportDialog.options``). Default
+        is None.
+    precision : float or None, optional
+        Localization precision (nm) of every localization of a SMAP or
+        PyME file that stores none (see ``io.import_smap``,
+        ``io.import_pyme``); such a file raises
+        ``io.MissingPrecisionError`` without it. Default is None.
 
     Returns
     -------
@@ -12689,20 +13564,27 @@ def _read_locs_file(
     info : list of dict
         Loaded metadata.
     """
+    if text_options is not None:  # text table with a column mapping
+        return io.import_text(path, pixelsize=pixelsize, **text_options)
     if path.endswith(".hdf5"):  # standard Picasso localization file
         return io.load_locs(path, pixelsize=pixelsize, progress=progress)
     elif io.is_minflux_file(path):  # pyMINFLUX .pmx or MINFLUX .csv
         return io.import_minflux(path, average_traces=average_traces)
+    elif io.is_vutara_file(path):  # Bruker Vutara SRX .csv
+        return io.import_vutara(path, pixelsize, precision=precision)
+    elif io.is_abbelight_file(path):  # Abbelight NEO .csv
+        return io.import_abbelight(path, pixelsize, precision=precision)
     elif path.endswith(".csv"):  # ThunderSTORM localization file
         return io.import_ts(path, pixelsize)
     elif path.endswith(".mat"):  # SMAP localization file
-        return io.import_smap(path, pixelsize)
+        return io.import_smap(path, pixelsize, precision=precision)
     elif io.is_pyme_file(path):  # PyME localization file
-        return io.import_pyme(path, pixelsize)
+        return io.import_pyme(path, pixelsize, precision=precision)
     raise ValueError(
         "Unsupported file format. Please load a .hdf5 (Picasso), "
-        ".csv (ThunderSTORM), _sml.mat (SMAP), .h5r/.hdf (PyME) or "
-        ".pmx/.csv (MINFLUX) file."
+        ".csv (ThunderSTORM, Vutara, Abbelight NEO), _sml.mat (SMAP), "
+        ".h5r/.hdf (PyME) or .pmx/.csv (MINFLUX) file, or a text table "
+        "(.csv, .tsv, .txt, .dat)."
     )
 
 
@@ -12728,27 +13610,39 @@ def _read_locs_channels(
     progress: lib.Progress | Literal["console"] | None = None,
     *,
     average_traces: bool = False,
+    text_options: dict | None = None,
+    precision: float | None = None,
 ) -> list[tuple[str, pd.DataFrame, list[dict]]]:
     """Read the channel(s) stored in a localization file, see
     ``_read_locs_file``. A PyME file holds one channel per ``probe``
     value (see ``io.split_pyme_channels``), a pyMINFLUX file one per
-    fluorophore (see ``io.split_minflux_channels``), any other file one
+    fluorophore (see ``io.split_minflux_channels``), a Vutara file one
+    per probe (see ``io.split_vutara_channels``), any other file one
     channel.
 
     Returns
     -------
     channels : list of tuples
         ``(path, locs, info)`` per channel; the path of a channel split
-        from a PyME file is ``<base>_probe<k><ext>``, from a pyMINFLUX
-        file ``<base>_<fluorophore><ext>``.
+        from a PyME or Vutara file is ``<base>_probe<k><ext>``, from a
+        pyMINFLUX file ``<base>_<fluorophore><ext>``.
     """
     locs, info = _read_locs_file(
-        path, pixelsize, progress=progress, average_traces=average_traces
+        path,
+        pixelsize,
+        progress=progress,
+        average_traces=average_traces,
+        text_options=text_options,
+        precision=precision,
     )
+    if text_options is not None:
+        return [(path, locs, info)]
     if io.is_pyme_file(path):
         return io.split_pyme_channels(path, locs, info)
     if io.is_minflux_file(path):
         return io.split_minflux_channels(path, locs, info)
+    if io.is_vutara_file(path):
+        return io.split_vutara_channels(path, locs, info)
     return [(path, locs, info)]
 
 
@@ -12813,6 +13707,15 @@ class LocsLoadWorker(QtCore.QObject):
     average_traces : bool, optional
         Whether to load one localization per MINFLUX trace from
         pyMINFLUX files (see ``io.import_minflux``). Default is False.
+    text_options : dict or None, optional
+        Path -> keywords of ``io.import_text`` for the text tables among
+        the jobs (see ``TextImportDialog``). Default is None.
+    precisions : dict or None, optional
+        Path -> localization precision (nm) of every localization, for
+        SMAP and PyME files that store none. A file that needs one but
+        has none here is reported via ``precision_needed`` (not
+        ``failed``), so the GUI can ask for it and load the file again.
+        Default is None.
     """
 
     progress = QtCore.pyqtSignal(int, str)  # index, filename
@@ -12825,6 +13728,8 @@ class LocsLoadWorker(QtCore.QObject):
     loaded = QtCore.pyqtSignal(str, object, object, object)
     failed = QtCore.pyqtSignal(str, str)  # path, error message
     warned = QtCore.pyqtSignal(str, str)  # path, warning message(s)
+    # the file stores no localization precision: path, pixel size
+    precision_needed = QtCore.pyqtSignal(str, object)
     finished = QtCore.pyqtSignal()
 
     def __init__(
@@ -12832,10 +13737,14 @@ class LocsLoadWorker(QtCore.QObject):
         jobs: list[tuple[str, float | None]],
         *,
         average_traces: bool = False,
+        text_options: dict[str, dict] | None = None,
+        precisions: dict[str, float] | None = None,
     ) -> None:
         super().__init__()
         self.jobs = jobs
         self.average_traces = average_traces
+        self.text_options = text_options or {}
+        self.precisions = precisions or {}
         self._canceled = False
         # read here, on the GUI thread, as it may write the settings
         self.dropped_percent = dropped_locs_warning_setting()
@@ -12869,9 +13778,14 @@ class LocsLoadWorker(QtCore.QObject):
                 pixelsize,
                 progress=_LoadProgress(self),
                 average_traces=self.average_traces,
+                text_options=self.text_options.get(path),
+                precision=self.precisions.get(path),
             )
         except _LoadCanceledError:
             raise
+        except io.MissingPrecisionError:
+            self.precision_needed.emit(path, pixelsize)
+            return None
         except io.NoMetadataFileError:
             self.failed.emit(
                 path,
@@ -12926,6 +13840,32 @@ class LocsLoadWorker(QtCore.QObject):
                     break
                 self.loaded.emit(channel_path, locs, info, render_index)
         self.finished.emit()
+
+
+#: canceled loads of replaced views whose worker thread has not stopped
+#: yet (see ``View.abandon_load``), kept alive here until it does, as
+#: destroying a running QThread aborts the process
+_abandoned_loads: list[tuple[QtCore.QThread, LocsLoadWorker]] = []
+
+
+def _keep_until_finished(
+    thread: QtCore.QThread, worker: LocsLoadWorker
+) -> None:
+    """Hold a canceled load's thread and worker until the thread has
+    stopped, independent of the view that started them."""
+    _abandoned_loads[:] = [
+        load for load in _abandoned_loads if not load[0].isFinished()
+    ]
+    thread.setParent(None)  # outlive the view
+    thread.quit()  # once the worker's run() returns
+    _abandoned_loads.append((thread, worker))
+
+
+def _wait_for_abandoned_loads() -> None:
+    """Block until the threads of all canceled loads have stopped."""
+    for thread, _ in _abandoned_loads:
+        thread.wait()
+    _abandoned_loads.clear()
 
 
 #: ``auto`` interactive previews render at least this many
@@ -13165,6 +14105,13 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._move_shift = (0.0, 0.0)
         self._move_cursor = None  # display position of the shift label
         self.history = render_undo.History()
+        # sizes of the picks before a live resize (see
+        # ``resize_picks_live``), recorded as one step once it pauses
+        self._live_resize_before = None
+        self._live_resize_timer = QtCore.QTimer(self)
+        self._live_resize_timer.setSingleShot(True)
+        self._live_resize_timer.setInterval(LIVE_RESIZE_UNDO_DELAY)
+        self._live_resize_timer.timeout.connect(self.finish_live_resize)
         # track the cursor without a pressed button for live measuring
         self.setMouseTracking(True)
         self.index_blocks = []
@@ -13182,8 +14129,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_thread = None
         self._load_worker = None
         self._load_progress = None
-        # (jobs, on_finished, average_traces) requested while busy
+        # (jobs, on_finished, average_traces, text_options, precisions)
+        # requested while busy
         self._load_queue = []
+        # (path, pixelsize) of the files of the current load that store
+        # no localization precision, asked for when the load is done
+        self._load_precision_needed = []
         self._load_callback = None
         self._load_fit_in_view = True
         self._load_index = 0  # file currently being read
@@ -13351,6 +14302,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         ``probe`` value.
         New in v1.0.0: Can read a MINFLUX .pmx/.csv file, one channel
         per fluorophore.
+        New in v1.0.0: Can read Bruker Vutara (one channel per probe)
+        and Abbelight NEO .csv files.
 
         Parameters
         ----------
@@ -13513,10 +14466,22 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             if average_traces is None:  # canceled by the user
                 paths = [path for path in paths if path not in minflux]
                 average_traces = False
+        # how to read text tables of other software (column mapping)
+        text_options = {}
+        text_paths = [path for path in paths if _is_text_table(path)]
+        if text_paths:
+            text_options = self._prompt_text_options(text_paths)
+            paths = [
+                path
+                for path in paths
+                if path not in text_paths or path in text_options
+            ]
         jobs = []
         for path in paths:
             if path in minflux:
                 pixelsize = None
+            elif path in text_options:
+                pixelsize, _ = text_options[path]
             elif (
                 path.endswith((".csv", ".mat"))
                 or (io.is_pyme_file(path) and io.pyme_pixelsize(path) is None)
@@ -13530,20 +14495,77 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             jobs.append((path, pixelsize))
         if not jobs:
             return
+        text_options = {path: opts for path, (_, opts) in text_options.items()}
         if self._load_thread is not None:
             # a load is running; start this one when that one is done
-            self._load_queue.append((jobs, on_finished, average_traces))
+            self._load_queue.append(
+                (jobs, on_finished, average_traces, text_options)
+            )
             return
-        self._start_load(jobs, on_finished, average_traces)
+        self._start_load(jobs, on_finished, average_traces, text_options)
+
+    def _prompt_text_options(
+        self, paths: list[str]
+    ) -> dict[str, tuple[float, dict]]:
+        """Ask how to import the text tables ``paths`` (see
+        ``TextImportDialog``). A file whose column names are those of
+        the file asked about before is imported the same way without
+        asking again.
+
+        Returns
+        -------
+        dict
+            Path -> ``(pixelsize, options)`` for each file to import;
+            files the user canceled are left out.
+        """
+        answers = {}
+        last = None  # (column names, pixelsize, options)
+        for path in paths:
+            if last is not None:
+                names, pixelsize, options = last
+                reading = {
+                    key: options[key]
+                    for key in ("delimiter", "header", "skip_rows", "decimal")
+                }
+                try:
+                    same = (
+                        list(io.read_text_table(path, nrows=1, **reading))
+                        == names
+                    )
+                except Exception:  # noqa: BLE001 - asked below
+                    same = False
+                if same:
+                    answers[path] = (pixelsize, options)
+                    continue
+            answer = TextImportDialog.get_options(
+                path, self.default_pixelsize(), parent=self
+            )
+            if answer is None:  # canceled: skip this file
+                continue
+            pixelsize, options = answer
+            reading = {
+                key: options[key]
+                for key in ("delimiter", "header", "skip_rows", "decimal")
+            }
+            try:
+                names = list(io.read_text_table(path, nrows=1, **reading))
+            except Exception:  # noqa: BLE001 - reported when loaded
+                names = None
+            last = (names, pixelsize, options) if names else None
+            answers[path] = answer
+        return answers
 
     def _start_load(
         self,
         jobs: list[tuple[str, float | None]],
         on_finished: Callable | None,
         average_traces: bool = False,
+        text_options: dict[str, dict] | None = None,
+        precisions: dict[str, float] | None = None,
     ) -> None:
         """Read the given ``(path, pixelsize)`` jobs on a background
-        thread, see ``LocsLoadWorker`` (also for ``average_traces``)."""
+        thread, see ``LocsLoadWorker`` (also for ``average_traces``,
+        ``text_options`` and ``precisions``)."""
         self._load_fit_in_view = len(self.locs) == 0
         self._load_callback = on_finished
         self._load_index = 0
@@ -13567,7 +14589,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_progress = progress
 
         thread = QtCore.QThread(self)
-        worker = LocsLoadWorker(jobs, average_traces=average_traces)
+        worker = LocsLoadWorker(
+            jobs,
+            average_traces=average_traces,
+            text_options=text_options,
+            precisions=precisions,
+        )
         worker.moveToThread(thread)
         self._load_thread = thread
         self._load_worker = worker
@@ -13579,6 +14606,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         worker.loaded.connect(self._on_locs_loaded)
         worker.failed.connect(self._on_load_failed)
         worker.warned.connect(self._on_load_warned)
+        worker.precision_needed.connect(self._on_load_precision_needed)
         worker.finished.connect(self._on_load_finished)
         # direct connection so that the flag is set immediately; the
         # worker thread is busy in run() and would not service a queued
@@ -13661,9 +14689,53 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             f"While loading {os.path.basename(path)}:\n{message}",
         )
 
+    def _on_load_precision_needed(self, path: str, pixelsize) -> None:
+        """Remember a file that stores no localization precision; the
+        user is asked for one once the load is done (a modal dialog now
+        would deliver the next file's ``loaded`` in the middle of
+        ``add``, see ``_reconcile_pixelsizes``)."""
+        self._load_precision_needed.append((path, pixelsize))
+
+    def _prompt_precision(self, path: str) -> float | None:
+        """Ask for the localization precision (nm) of every localization
+        of a file that stores none (see ``io.MissingPrecisionError``).
+        None if canceled."""
+        precision, ok = QtWidgets.QInputDialog.getDouble(
+            self,
+            "Localization precision",
+            f"{os.path.basename(path)} stores no localization precision,\n"
+            "which Picasso requires. Enter one value for all "
+            "localizations (nm):",
+            value=10.0,
+            min=0.001,  # must be positive
+            max=1e6,
+            decimals=3,
+        )
+        return precision if ok else None
+
+    def _retry_with_precision(self) -> None:
+        """Ask for the localization precision of the files of the last
+        load that store none and load them again with it; canceled
+        files are skipped."""
+        needed = self._load_precision_needed
+        self._load_precision_needed = []
+        jobs = []
+        precisions = {}
+        for path, pixelsize in needed:
+            precision = self._prompt_precision(path)
+            if precision is None:
+                continue
+            jobs.append((path, pixelsize))
+            precisions[path] = precision
+        if jobs:
+            self._load_queue.append((jobs, None, False, None, precisions))
+
     def _on_load_finished(self) -> None:
         """Render the loaded files and tear the worker thread down."""
         n_loaded = len(self.locs)
+        canceled = (
+            self._load_worker is not None and self._load_worker._canceled
+        )
         self._finish_load()
         if n_loaded:  # if loading was successful
             self._show_added_channels(self._load_fit_in_view)
@@ -13671,9 +14743,12 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._load_callback = None
         if callback is not None and n_loaded:
             callback()
+        if canceled:  # do not ask about files of a canceled load
+            self._load_precision_needed = []
+        elif self._load_precision_needed:
+            self._retry_with_precision()
         if self._load_queue:  # files requested while this load ran
-            jobs, on_finished, average_traces = self._load_queue.pop(0)
-            self._start_load(jobs, on_finished, average_traces)
+            self._start_load(*self._load_queue.pop(0))
 
     def _show_added_channels(self, first: bool) -> None:
         """Render newly added channels.
@@ -13902,11 +14977,55 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         has stopped. Called before the window is destroyed, because
         destroying a running QThread aborts the process."""
         self._load_queue = []
+        self._load_precision_needed = []
         if self._load_worker is not None:
             self._load_worker.cancel()
         if self._load_thread is not None:
             self._load_thread.quit()
             self._load_thread.wait()
+
+    def abandon_load(self) -> None:
+        """Cancel any load in progress without waiting for the worker
+        thread to stop, and ignore whatever it reports from now on.
+
+        Called before the view is replaced (``Window.remove_locs``):
+        the replaced view must not receive the files still being read,
+        and the worker may stay busy for many seconds (e.g., building a
+        spatial index, which it cannot interrupt), during which Picasso
+        Render should not freeze. The thread is kept alive until it
+        stops (``_wait_for_abandoned_loads``)."""
+        self._load_queue = []
+        self._load_precision_needed = []
+        self._load_callback = None
+        thread, worker = self._load_thread, self._load_worker
+        self._load_thread = None
+        self._load_worker = None
+        if self._load_progress is not None:
+            # disconnect first: closing a QProgressDialog cancels it
+            try:
+                self._load_progress.canceled.disconnect()
+            except TypeError:  # nothing connected
+                pass
+            self._load_progress.close()
+            self._load_progress = None
+        if worker is None:
+            return
+        worker.cancel()
+        for signal in (
+            worker.progress,
+            worker.subprogress,
+            worker.indexing,
+            worker.loaded,
+            worker.failed,
+            worker.warned,
+            worker.precision_needed,
+            worker.finished,
+        ):
+            try:
+                signal.disconnect()
+            except TypeError:  # nothing connected
+                pass
+        _keep_until_finished(thread, worker)
 
     @property
     def _picks(self) -> list:
@@ -14065,13 +15184,58 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         shape : {"Circle", "Rectangle", "Square"}
             Shape of the picks to resize.
         """
-        size = self._tool_pick_size(shape)
         with self.undo_step("Resize picks", picks=True):
-            self._pick_sizes = [
-                size if shape_ == shape else size_
-                for shape_, size_ in zip(self._pick_shapes, self._pick_sizes)
-            ]
+            self._pick_sizes = self._resized_pick_sizes(shape)
         self.update_scene(picks_only=True)
+
+    def _resized_pick_sizes(self, shape: str) -> list[float | None]:
+        """The sizes of the picks with those of ``shape`` set to the
+        size of new picks."""
+        size = self._tool_pick_size(shape)
+        return [
+            size if shape_ == shape else size_
+            for shape_, size_ in zip(self._pick_shapes, self._pick_sizes)
+        ]
+
+    def resize_picks_live(self, shape: str) -> None:
+        """Like ``resize_picks``, for each step of the size spin box
+        while scrolling through it: the picks follow at once, and the
+        steps that follow each other within ``LIVE_RESIZE_UNDO_DELAY``
+        ms become one step to undo (see ``finish_live_resize``).
+
+        Parameters
+        ----------
+        shape : {"Circle", "Rectangle", "Square"}
+            Shape of the picks to resize.
+        """
+        if self._live_resize_before is None:
+            self._live_resize_before = (
+                self._pick_list,
+                len(self._pick_list),
+                list(self._pick_sizes),
+            )
+        self._pick_sizes = self._resized_pick_sizes(shape)
+        self._live_resize_timer.start()
+        self.update_scene(picks_only=True)
+
+    def finish_live_resize(self) -> None:
+        """Record the live resize in progress (``resize_picks_live``)
+        as one step to undo. Called once the spin box pauses and before
+        any other step, undo or redo."""
+        self._live_resize_timer.stop()
+        before = self._live_resize_before
+        self._live_resize_before = None
+        if before is None:
+            return
+        pick_list, n_picks, sizes = before
+        if self._pick_list is not pick_list or len(pick_list) != n_picks:
+            return  # the picks changed without a step; keep the sizes
+        resized = self._pick_sizes
+        if resized == sizes:
+            return
+        self._pick_sizes = sizes  # the state before, for the step
+        with self.undo_step("Resize picks", picks=True):
+            self._pick_sizes = resized
 
     def add_box_pick(self, end_position: QtCore.QPoint) -> None:
         """Finish a dragged box pick and add it.
@@ -14458,7 +15622,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             return
         # by default, do not allow transient dark frames, so that only
         # localizations in strictly consecutive frames form an event
-        r_max, max_dark, ok = LinkDialog.getParams(max_dark_time=0)  # nm
+        r_max, max_dark, ok = LinkDialog.getParams(  # nm
+            max_dark_time=0, help_url=LinkDialog.SELECT_CENTRAL_DOCS_URL
+        )
         if not ok:
             return
         locs, info = self.locs[channel], self.infos[channel]
@@ -15725,9 +16891,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         ``_on_render_finished``."""
         self._set_blit_source(qimage, rendered_viewport)
         # the contrast bar below continues the image's background
-        style_contrast_bar = getattr(self.window, "style_contrast_bar", None)
-        if style_contrast_bar is not None:
-            style_contrast_bar(self._color_range[0])
+        contrast_bar = getattr(self.window, "contrast_bar", None)
+        if contrast_bar is not None:
+            contrast_bar.set_background(self._color_range[0])
         # show the zoom in the Display Settings Dialog
         self.window.display_settings_dlg.set_display_width_silently(
             1e-3 * self.display_width()
@@ -15936,10 +17102,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         histogram renders from: a single pyramid for a bare DataFrame,
         a list for a list of channels. None for the paths that rebuild
         channels per render (render by property, group splitting, the
-        z slicer): the renderer then builds an index on the fly."""
+        slicer): the renderer then builds an index on the fly."""
         if self.window.display_settings_dlg.render_check.isChecked():
             return None
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return None
         if len(self.locs) == 1 and "group" in self.locs[0].columns:
             return None
@@ -15966,11 +17132,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         large part of the FOV, ``spatial_index._BYPASS_COVERAGE_RATIO``)
         or unavailable — the backend then culls the whole channel
         itself. None altogether for the paths that rebuild channels per
-        render (render by property, group splitting, the z slicer),
+        render (render by property, group splitting, the slicer),
         which render whole."""
         if self.window.display_settings_dlg.render_check.isChecked():
             return None
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return None
         if len(self.locs) == 1 and "group" in self.locs[0].columns:
             return None
@@ -15995,7 +17161,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         renders straight from its buffers.
 
         Whole channels without a row selection (render by property,
-        and group splitting or the z slicer on a backend with resident
+        and group splitting or the slicer on a backend with resident
         uploads) count every row as population; the target is then
         rescaled by the in-view fraction, so a zoomed-in preview keeps
         its visible density."""
@@ -16091,6 +17257,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         slightly outdated. Stale results never touch the raw-image
         cache or the contrast spinboxes.
         """
+        if self._render_thread is None:
+            # the worker was stopped (a closed window, or a view
+            # replaced by "Remove all localizations"), but a render it
+            # finished before was still queued for this view
+            return
         if request_id != self._render_request_id:
             # superseded: still fresher than what is on screen — adopt
             # as the blit source, repositioned for the current viewport
@@ -16120,7 +17291,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         channel has no pyramid, or the slicer is active, the rendered
         count (which then includes the margin ring) is reported
         instead."""
-        if self.window.slicer_dialog.slicer_radio_button.isChecked():
+        if self.window.slicer_dialog.slice_check.isChecked():
             return rendered_n
         total = 0
         for i in range(len(self.locs)):
@@ -16153,53 +17324,14 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             self._render_thread.wait()
             self._render_thread = None
 
-    def draw_scene_slicer(
-        self,
-        viewport: tuple[tuple[float, float], tuple[float, float]],
-        autoscale: bool = False,
-        use_cache: bool = False,
-        picks_only: bool = False,
-    ) -> None:
-        """Render z-sliced localizations in the given viewport and draw
-        picks, legend, etc.
-
-        Parameters
-        ----------
-        viewport : tuple
-            Viewport defining the current FOV ``((y_min, x_min),
-            (y_max, x_max))``.
-        autoscale : bool, optional
-            True if contrast should be optimally adjusted. Default is
-            False.
-        use_cache : bool, optional
-            True if saved QImage of rendered locs is to be used. Default
-            is False.
-        picks_only : bool, optional
-            True if only picks and points are to be rendered. Default is
-            False.
-        """
-        # try to get a saved pixmap
-        slicerposition = self.window.slicer_dialog.slicerposition
-        pixmap = self.window.slicer_dialog.slicer_cache.get(slicerposition)
-
-        if pixmap is None:  # if no pixmap found
-            self.draw_scene(
-                viewport,
-                autoscale=autoscale,
-                use_cache=use_cache,
-                picks_only=picks_only,
-            )
-            self.window.slicer_dialog.slicer_cache[slicerposition] = (
-                self.pixmap
-            )
-        else:
-            self.setPixmap(pixmap)
-
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         """When a file is dropped onto the window, if the file ends with
         ``.hdf5`` (or is a PyME ``.h5r``/``.hdf`` or pyMINFLUX ``.pmx``
-        file), try loading localizations. If it ends with ``.txt``, try
-        loading a fov file. If it ends with ``.yaml``, try loading pick
+        file), try loading localizations. Text tables (``.csv``,
+        ``.tsv``, ``.dat``, several ``.txt``) are opened as
+        localizations, too (see ``TextImportDialog``). A single ``.txt``
+        is loaded as a fov or drift file if it is one, else as
+        localizations. If it ends with ``.yaml``, try loading pick
         regions. If it is a single ``.png`` or ``.tif`` image, overlay it
         (see ``ImageOverlayDialog``)."""
         urls = event.mimeData().urls()
@@ -16223,17 +17355,16 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             loaded_shape = file.get("Shape", None)
             if loaded_shape in lib.PICK_SHAPES + (io._MIXED_PICKS_SHAPE,):
                 self.load_picks(paths[0])
-        if extensions == [".csv"]:  # one csv: ThunderSTORM or MINFLUX
+        if extensions == [".mat"]:  # just one mat dropped, SMAP
             self.add_multiple(paths)
-        elif extensions == [".mat"]:  # just one mat dropped, SMAP
-            self.add_multiple(paths)
-        else:
+        elif extensions != [".txt"]:  # a single .txt is handled above
             paths = [
                 path
                 for path, ext in zip(paths, extensions)
                 if ext == ".hdf5"
                 or ext in io.PYME_EXTENSIONS
                 or ext in io.MINFLUX_EXTENSIONS
+                or ext in io.TEXT_EXTENSIONS  # incl. ThunderSTORM, MINFLUX
             ]
             self.add_multiple(paths)
 
@@ -16565,10 +17696,16 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Tries to load a single .txt file that contains either FOV
         coordinates or is a drift correction file (both in nm; files
         written before Picasso 1.0 are in camera pixels and converted
-        with the camera pixel size of the channels' metadata)."""
+        with the camera pixel size of the channels' metadata). Any other
+        table is opened as localizations (see ``TextImportDialog``)."""
         try:
             data = np.loadtxt(path)
         except ValueError:
+            data = None
+        if data is None or not (
+            data.shape == (4,) or (data.ndim == 2 and data.shape[1] in [2, 3])
+        ):
+            self.add_multiple([path])
             return
         if data.shape == (4,):  # try loading FOV
             fov = self.read_fov_file(path)
@@ -16694,8 +17831,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Read a picks .yaml file in nm (see ``io.load_picks``); a file
         written before Picasso 1.0 (camera pixels) is converted with
         the camera pixel size of the first channel (its metadata), which
-        the user is asked for if no channel is loaded. None if
-        canceled."""
+        the user is asked for if no channel is loaded. Any other file is
+        read as a localization file whose metadata records picks (see
+        ``_read_recorded_picks``). None if canceled."""
+        if not path.endswith(".yaml"):
+            return self._read_recorded_picks(path)
         pixelsizes = self.pixelsizes
         return self._load_or_report(
             io.load_picks,
@@ -16703,9 +17843,56 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             pixelsize=pixelsizes[0] if pixelsizes else None,
         )
 
+    def _read_recorded_picks(self, path: str) -> tuple | None:
+        """Read the picks recorded in the metadata of the localization
+        file ``path`` (see ``io.recorded_picks``), asking which step's
+        picks if several steps recorded them; picks recorded before
+        Picasso 1.0 are converted with the camera pixel size of the
+        file's metadata (or one the user is asked for). None if
+        canceled or the file records no picks."""
+        try:
+            info = io.load_info(path)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
+            return None
+        entries = io.recorded_picks(info)
+        if not entries:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Load pick regions",
+                f"{os.path.basename(path)} records no pick regions in its "
+                "metadata.",
+            )
+            return None
+        entry = entries[-1]
+        if len(entries) > 1:
+            labels = [
+                f"[{i}] {info[i].get('Generated by', info[i].get('Step', ''))}"
+                f" - {lib_qt.picks_summary(info[i][io.PICKS_KEY])}"
+                for i in entries
+            ]
+            label, ok = QtWidgets.QInputDialog.getItem(
+                self,
+                "Load pick regions",
+                "Several steps recorded picks. Load the picks of:",
+                labels,
+                len(labels) - 1,
+                False,
+            )
+            if not ok:
+                return None
+            entry = entries[labels.index(label)]
+        return self._load_or_report(
+            lambda path_, **kwargs: io.picks_from_metadata(
+                info, entry=entry, path=path_, **kwargs
+            ),
+            path,
+        )
+
     def load_picks(self, path: str) -> None:
-        """Load picks from .yaml file (nm; see ``_read_picks_file`` for
-        files written before Picasso 1.0).
+        """Load picks from a .yaml file (nm; see ``_read_picks_file`` for
+        files written before Picasso 1.0) or from the metadata of a
+        localization file.
 
         Raises
         ------
@@ -16715,8 +17902,32 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         loaded = self._read_picks_file(path)
         if loaded is None:  # canceled
             return
+        self._set_loaded_picks(*loaded)
+
+    def load_recorded_picks(self, channel: int, entry: int) -> None:
+        """Load the picks recorded in entry ``entry`` of the metadata of
+        ``channel`` (see ``io.recorded_picks``), e.g., from the context
+        menu of the metadata dialog."""
+        info = self.infos[channel]
+        loaded = self._load_or_report(
+            lambda path_, **kwargs: io.picks_from_metadata(
+                info, entry=entry, path=path_, **kwargs
+            ),
+            self.locs_paths[channel],
+        )
+        if loaded is None:  # canceled
+            return
+        self._set_loaded_picks(*loaded)
+
+    def _set_loaded_picks(
+        self,
+        picks: list,
+        shape: str | list[str],
+        size: float | list[float | None] | None,
+    ) -> None:
+        """Replace the picks with loaded ones (see ``io.load_picks``);
+        the pick tool takes their shape and size."""
         tools_dlg = self.window.tools_settings_dialog
-        picks, shape, size = loaded
         with self.undo_step("Load pick regions", picks=True):
             self._set_picks(picks, shape, size)
         # every pick keeps its shape and size; with one shape, the pick
@@ -16851,7 +18062,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         Parameters
         ----------
         path : str
-            Path specifying .yaml file with picks.
+            Path of the picks .yaml file, or of a localization file
+            whose metadata records picks.
         """
         # not with the check_circular_picks decorator, which would drop
         # the path
@@ -17186,6 +18398,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Begin a step to undo, which ``end_undo_step`` records, e.g.,
         on the press and on the release of the mouse; see
         ``undo_step``."""
+        self.finish_live_resize()
         if self.history.begin(label):
             names = [
                 name
@@ -17253,6 +18466,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         return self._undo_or_redo(redo=True)
 
     def _undo_or_redo(self, redo: bool) -> bool:
+        self.finish_live_resize()
         # not while a step is made, e.g., channels are dragged
         if self._move_channels or lib_qt.gui_busy():
             return False
@@ -17328,6 +18542,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         for channel in step.records:
             self.invalidate_locs_index(channel)
         self.image = None
+        if self.window.slicer_dialog.isVisible():
+            # its track spans the values of the localizations
+            self.window.slicer_dialog.calculate_histogram()
         self.update_scene(resample_locs=True)
 
     def clear_undo_history(self) -> None:
@@ -18340,6 +19557,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         dy, dx : float
             Relative displacement of the viewport in y/x axis.
         """
+        if self.viewport is None:  # nothing shown yet
+            return
         viewport_height, viewport_width = render.viewport_size(self.viewport)
         x_move = dx * viewport_width
         y_move = dy * viewport_height
@@ -19642,6 +20861,47 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self.update_pick_info_short()
         self.update_scene(picks_only=True)
 
+    def apply_slice(self) -> None:
+        """Remove the localizations outside the range of the Slicer
+        from every channel that has the sliced property, see
+        ``SlicerDialog``. The range is recorded in the metadata as a
+        Filter step (``expression.filter_locs``), so that it can be
+        replayed like one."""
+        slicer = self.window.slicer_dialog
+        column = slicer.column
+        channels = [
+            i for i, locs in enumerate(self.locs) if column in locs.columns
+        ]
+        if column is None or not channels:
+            return
+        empty = [
+            os.path.basename(self.locs_paths[i])
+            for i in channels
+            if not slicer.in_range(self.locs[i][column]).any()
+        ]
+        if empty:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Apply slice",
+                "No localizations in the range in "
+                + ", ".join(empty)
+                + ". Choose a range that keeps localizations in every "
+                "channel.",
+            )
+            return
+        condition = slicer.range_condition()
+        with self.undo_step("Apply slice"):
+            for i in channels:
+                # a new list, the old one may be shared with linked windows
+                self.locs[i], self.infos[i] = expression.filter_locs(
+                    self.locs[i], self.infos[i], conditions=[condition]
+                )
+            if len(self.locs) == 1 and "group" in self.locs[0].columns:
+                self.group_color = render.get_group_color(self.locs[0])
+            # the values left span the range, which now shows them all
+            slicer.calculate_histogram()
+            self.update_scene(resample_locs=True)
+
     @check_pick
     def remove_picked_locs(self) -> None:
         """Get channel for removing picked localizations."""
@@ -19829,7 +21089,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         return qimage
 
     def read_colors(
-        self, n_channels: int | None = None
+        self,
+        n_channels: int | None = None,
+        render_property: bool | None = None,
     ) -> list[lib.FloatArray2D]:
         """Find currently selected colors/colormaps for multicolor
         rendering.
@@ -19847,6 +21109,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         n_channels : int
             Number of channels to be rendered. If None, it is taken
             automatically as the number of locs files loaded.
+        render_property : bool, optional
+            Whether to return the colors of the rendered property's
+            bins. If None, follows this window's render-by-property
+            state.
 
         Returns
         -------
@@ -19895,7 +21161,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             ]
 
         # render properties
-        if self.x_render_state:
+        if render_property is None:
+            render_property = self.x_render_state
+        if render_property:
             prop_rgbs = render.get_colors_from_colormap(
                 len(self.property_locs()),
                 self.window.display_settings_dlg.colormap_prop.currentText(),
@@ -19904,7 +21172,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
 
         return colors
 
-    def read_channel_contrast(self) -> list[tuple[float, float]]:
+    def read_channel_contrast(
+        self, render_property: bool | None = None
+    ) -> list[tuple[float, float]]:
         """Find the currently selected per-channel contrast for
         multicolor rendering.
 
@@ -19915,6 +21185,13 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         If render by property is selected or a single channel is split
         by its groups, every 'channel', i.e., color, uses the global
         contrast.
+
+        Parameters
+        ----------
+        render_property : bool, optional
+            Whether to return the contrast of the rendered property's
+            bins. If None, follows this window's render-by-property
+            state.
 
         Returns
         -------
@@ -19930,7 +21207,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             for i in range(len(self.locs))
             if dataset_dialog.checks[i].isChecked()
         ]
-        if self.x_render_state:
+        if render_property is None:
+            render_property = self.x_render_state
+        if render_property:
             channel_contrast = [(0.0, 1.0)] * len(self.property_locs())
         elif len(self.locs) == 1 and "group" in self.locs[0].columns:
             channel_contrast = [(0.0, 1.0)] * N_GROUP_COLORS
@@ -19973,17 +21252,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             infos = [self.infos[0]] * len(locs)
         return locs, infos
 
-    def _clip_locs_to_z_slice(self, locs: list[pd.DataFrame]) -> None:
-        """Clip each channel's locs to the active z-slice range, in
-        place, if the slicer is enabled."""
-        slicer = self.window.slicer_dialog.slicer_radio_button
+    def _clip_locs_to_slice(self, locs: list[pd.DataFrame]) -> None:
+        """Clip each channel's locs to the range of the Slicer, in
+        place, if slicing is enabled (see ``SlicerDialog``)."""
+        slicer = self.window.slicer_dialog
+        if not slicer.slice_check.isChecked() or slicer.column is None:
+            return
         for i in range(len(locs)):
-            if "z" in locs[i].columns:
-                if slicer.isChecked():
-                    z_min = self.window.slicer_dialog.slicermin
-                    z_max = self.window.slicer_dialog.slicermax
-                    in_view = (locs[i]["z"] >= z_min) & (locs[i]["z"] < z_max)
-                    locs[i] = locs[i][in_view]
+            if slicer.column in locs[i].columns:
+                locs[i] = locs[i][slicer.in_range(locs[i][slicer.column])]
 
     def _filter_checked_channels(self, locs, infos):
         """Restrict multichannel locs to channels checked in the
@@ -20021,6 +21298,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             return "group"
         return "colormap"
 
+    def _colormap_unused_reason(self) -> str | None:
+        """Why the Display settings colormap does not apply to the
+        loaded channels (see ``set_colormap_unused``), None if it
+        does or nothing is loaded."""
+        mode = self._single_channel_mode()
+        if mode is None and len(self.locs) > 1:
+            return COLORMAP_UNUSED["multichannel"]
+        return COLORMAP_UNUSED.get(mode)
+
     def _prepare_locs_for_rendering(
         self,
         viewport: (
@@ -20033,7 +21319,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         Applies the following filtering and preparation steps:
         - Render-by-property coloring if enabled (splits into x_locs);
         - Group-based splitting if group column exists;
-        - Z-slice clipping if slicer is enabled;
+        - Clipping to the Slicer's range if slicing is enabled;
         - Channel filtering to only include checked channels.
 
         When ``viewport`` is provided, each per-channel locs DataFrame
@@ -20051,13 +21337,19 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         else:
             locs, infos = self._grouped_or_multichannel_locs(viewport)
 
-        self._clip_locs_to_z_slice(locs)
+        self._clip_locs_to_slice(locs)
 
         # if multiple channels are loaded, selected only the ones which
         # are checked in the Dataset Dialog
         locs, infos = self._filter_checked_channels(locs, infos)
         self.window.dataset_dialog.set_single_channel_mode(
             self._single_channel_mode()
+        )
+        dialog = self.window.display_settings_dlg
+        set_colormap_unused(
+            dialog.colormap_label,
+            dialog.colormap,
+            self._colormap_unused_reason(),
         )
         return locs, infos
 
@@ -20128,8 +21420,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
     def _add_picks_to_info(
         self, pick_info: dict, indices: list[int] | None = None
     ) -> None:
-        """Add the pick regions to ``pick_info`` if the user settings ask
-        for it (``Save picks in metadata``, disabled by default).
+        """Add the pick regions to ``pick_info`` (``"Picks"``, see
+        ``io.recorded_picks``), so they can be recovered from the saved
+        file.
 
         Parameters
         ----------
@@ -20138,9 +21431,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         indices : list of int, optional
             Picks to save. Default is None, i.e., all current picks.
         """
-        if not io._save_picks_in_metadata():
-            return
-        pick_info["Picks"] = self._picks_dict(indices)
+        pick_info[io.PICKS_KEY] = self._picks_dict(indices)
 
     def _build_base_pick_info(
         self, channels_combined: list | None = None
@@ -20320,6 +21611,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             ``(path, channel)`` for each channel to be saved.
         """
         # allow running even if no picks are present but group info is
+        picks_entry = {}
         if len(self._picks) == 0:
             for _, channel in jobs:
                 if "group" not in self.locs[channel].columns:
@@ -20333,6 +21625,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             pick_areas = None
         else:
             pick_areas = self.pick_areas()
+            self._add_picks_to_info(picks_entry)
         n_picks = len(self._picks)
         influx = self.window.info_dialog.influx_rate.value()
         max_dark_time = self.window.info_dialog.max_dark_time.value()
@@ -20367,7 +21660,9 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
                 )
                 progress.check_canceled()
                 new_info = info + [
-                    lib.step_info(step, **{"Influx rate": influx})
+                    lib.step_info(
+                        step, **{"Influx rate": influx}, **picks_entry
+                    )
                 ]
                 io.save_datasets(path, new_info, groups=pick_props)
 
@@ -20404,6 +21699,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self.update_scene()
         self.activate_property_menu()  # allows changing render parameters
         self.window.display_settings_dlg.update_histogram()
+        # the 3D view follows the render-by-property settings too
+        window_rot = getattr(self.window, "window_rot", None)
+        if (
+            window_rot is not None
+            and window_rot.isVisible()
+            and window_rot.view_rot.locs
+            and getattr(window_rot.view_rot, "viewport", None)
+        ):
+            window_rot.view_rot.update_scene()
 
     def property_locs(self) -> list[pd.DataFrame]:
         """The localizations of the first channel split by the chosen
@@ -20919,42 +22223,53 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """Shifts grouped localizations onto a square grid with a chosen
         number of columns and spacing. Localizations can be grouped, for
         example, by picking (saving picked localizations is not
-        necessary) or clustering."""
-        if len(self.locs) > 1:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Unfold error",
-                "Please load only one channel.",
-            )
-            return
+        necessary) or clustering.
 
+        All channels are unfolded together: a group takes the same tile
+        in each of them. Picks are used unless every channel is grouped.
+        """
         # automatically assign the group if picks are present; the
         # localizations change only once the user confirmed
-        if "group" not in self.locs[0].columns and len(self._picks):
-            locs = self.picked_locs(0, add_group=True)
-            locs = pd.concat(locs, ignore_index=True)
-            remove_group = True
-        elif "group" in self.locs[0].columns:
-            locs = self.locs[0]
-            remove_group = False
+        grouped = ["group" in locs.columns for locs in self.locs]
+        if all(grouped):
+            channels = list(self.locs)
+            use_picks = False
+        elif len(self._picks):
+            channels = []
+            for channel, locs in enumerate(self.locs):
+                picked = self.picked_locs(channel, add_group=True)
+                channels.append(
+                    pd.concat(picked, ignore_index=True)
+                    if picked
+                    else lib.append_group(locs.iloc[:0].copy(), 0)
+                )
+            use_picks = True
         else:
             QtWidgets.QMessageBox.information(
                 self,
                 "Unfold error",
                 (
                     "Localizations need to be grouped before unfolding."
-                    " Alternatively, select circular picks to auto-assign"
-                    " groups based on picks."
+                    " Alternatively, select picks to auto-assign groups"
+                    " based on picks."
                 ),
             )
             return
+        if not any(len(locs) for locs in channels):
+            QtWidgets.QMessageBox.information(
+                self, "Unfold error", "The picks contain no localizations."
+            )
+            return
 
+        n_groups = len(
+            np.unique(np.concatenate([locs["group"] for locs in channels]))
+        )
         n_square, ok = QtWidgets.QInputDialog.getInt(
             self,
             "Input Dialog",
             "Set number of elements per column:",
-            int(np.ceil(np.sqrt(len(np.unique(locs["group"]))))),
-            max=len(np.unique(locs["group"])),
+            int(np.ceil(np.sqrt(n_groups))),
+            max=n_groups,
         )
         if not ok:
             return
@@ -20969,15 +22284,24 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
 
         # the picks are used up, so they come back with Undo
         with self.undo_step("Unfold groups", picks=True):
-            self.locs[0], self.infos[0] = lib.unfold_localizations_square(
-                locs,
-                self.infos[0],
+            channels, infos = lib.unfold_localizations_square(
+                channels,
+                self.infos,
                 n_square=n_square,
                 spacing=spacing,
             )
-            if remove_group:  # discard groups and reset picks
-                self.locs[0].drop(columns="group", inplace=True)
+            if use_picks:  # discard the pick groups and reset picks
+                for locs, had_group in zip(channels, grouped):
+                    locs.drop(columns="group", inplace=True)
+                    if had_group:  # put back the previous grouping
+                        locs.rename(
+                            columns={"group_input": "group"}, inplace=True
+                        )
                 self._set_picks([], [])
+            for channel, (locs, info) in enumerate(zip(channels, infos)):
+                # new lists, the old ones may be shared with linked windows
+                self.locs[channel] = locs
+                self.infos[channel] = info
             self.update_scene(resample_locs=True)
         self.fit_in_view()
 
@@ -21236,8 +22560,6 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """
         # linked windows pass on channels replaced since the last redraw
         self.scene_requested.emit()
-        # Clear slicer cache
-        self.window.slicer_dialog.slicer_cache = {}
         if self.n_channels:  # a redraw of the picks reads nothing back
             if resample_locs:
                 self.invalidate_locs_index()
@@ -21252,44 +22574,6 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
                 use_cache=use_cache,
                 picks_only=picks_only,
                 interactive=interactive,
-            )
-            self.update_cursor()
-
-    def update_scene_slicer(
-        self,
-        viewport: (
-            tuple[tuple[float, float], tuple[float, float]] | None
-        ) = None,
-        autoscale: bool = False,
-        use_cache: bool = False,
-        picks_only: bool = False,
-    ) -> None:
-        """Update the view of rendered localizations when they are
-        sliced.
-
-        Parameters
-        ----------
-        viewport : tuple, optional
-            Viewport to be rendered ``((y_min, x_min), (y_max, x_max))``.
-            If None ``self.viewport`` is taken. Default is None
-        autoscale : bool, optional
-            True if optimally adjust contrast. Default is False.
-        use_cache : bool, optional
-            True if use stored image. Default is False.
-        picks_only : bool, optional
-            True if only picks and points are to be rendered. Default is
-            False.
-        """
-        n_channels = len(self.locs)
-        if n_channels:
-            # see ``update_scene``: ``self.viewport`` may still be None
-            # before the first draw, so fall back to the full FOV.
-            viewport = viewport or self.viewport or self.full_fov_viewport()
-            self.draw_scene_slicer(
-                viewport,
-                autoscale=autoscale,
-                use_cache=use_cache,
-                picks_only=picks_only,
             )
             self.update_cursor()
 
@@ -21309,6 +22593,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             Cursor's position on the screen. If None, zooming is
             centered around viewport's center. Default is None.
         """
+        if self.viewport is None:  # nothing shown yet
+            return
         new_viewport = render.zoom_viewport(
             self.viewport, factor, cursor_position
         )
@@ -21381,12 +22667,12 @@ class Window(QtWidgets.QMainWindow):
     color_vision : str or None
         Color vision deficiency simulated on screen (main and 3D
         window), see ``set_color_vision``; None for normal vision.
-    contrast_bar : QWidget
+    contrast_bar : ContrastBar
         Holds ``contrast_slider`` and its Auto button below the view;
         shown if ``contrast_slider`` is on in the user settings.
     contrast_slider : DensityContrastSlider
         Slider for the minimum and maximum density, bound to the spin
-        boxes of ``display_settings_dlg``.
+        boxes of ``display_settings_dlg``; ``contrast_bar.slider``.
     data_actions : list of QAction
         Actions of the View, Tools and Postprocess menus, which the
         toolbar may show, enabled once a file is loaded.
@@ -21447,146 +22733,18 @@ class Window(QtWidgets.QMainWindow):
         if link_group is not None:
             link_group.add(self)
 
-    def _build_contrast_bar(self) -> QtWidgets.QWidget:
-        """Build the contrast slider shown below the view (if the user
-        settings ask for it, see ``apply_contrast_slider_setting``).
-
-        The slider is a second view onto the minimum and maximum density
-        of the display settings dialog, like the slider in the dialog;
-        the Auto button next to it autoscales the contrast once. Its
-        colors follow the image's background, see
-        ``style_contrast_bar``.
-
-        Returns
-        -------
-        contrast_bar : QWidget
-            The slider and the Auto button, hidden until
-            ``apply_contrast_slider_setting`` runs.
-        """
-        dialog = self.display_settings_dlg
-        self.contrast_slider = lib.DensityContrastSlider(
-            dialog.minimum,
-            dialog.maximum,
-            image=lambda: getattr(self.view, "image", None),
-        )
-        self.contrast_slider.setToolTip(
-            "Drag the minimum and maximum density rendered (localizations"
-            " per display pixel)."
-        )
-        self._contrast_auto_button = QtWidgets.QToolButton()
-        auto_button = self._contrast_auto_button
-        auto_button.setText("Auto")
-        auto_button.setToolTip("Set the contrast automatically.")
-        font = auto_button.font()
-        font.setPointSizeF(font.pointSizeF() * 0.8)
-        auto_button.setFont(font)
-        auto_button.setFixedHeight(
-            max(15, auto_button.fontMetrics().height() + 2)
-        )
-        auto_button.clicked.connect(self._autoscale_contrast)
-        contrast_bar = QtWidgets.QWidget()
-        contrast_bar.setObjectName("contrastBar")
-        # paints the background of its style sheet (a plain QWidget
-        # does not), see ``style_contrast_bar``
-        contrast_bar.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
-        )
-        layout = QtWidgets.QHBoxLayout(contrast_bar)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-        layout.addWidget(self.contrast_slider)
-        layout.addWidget(auto_button)
-        contrast_bar.setVisible(False)
-        return contrast_bar
-
-    def style_contrast_bar(self, background: np.ndarray | None) -> None:
-        """Color the contrast bar like the background of the rendered
-        image, so that it continues the image instead of the window.
-
-        The groove, the outline and the text of the Auto button are
-        light on a dark background and dark on a light one; the handles
-        keep the accent color.
-
-        Parameters
-        ----------
-        background : np.ndarray or None
-            RGB color (uint8) of shape ``(3,)`` of pixels without
-            localizations, see ``render.color_range``. None restores the
-            colors of the theme, e.g., while nothing is rendered.
-        """
-        if background is None:
-            self._contrast_bar_color = None
-            self.contrast_bar.setStyleSheet("")
-            self.contrast_slider.setPalette(QtGui.QPalette())
-            self._contrast_auto_button.setStyleSheet(
-                """
-                QToolButton {
-                    border: 1px solid palette(mid);
-                    border-radius: 3px;
-                    padding: 0px 4px;
-                    background: transparent;
-                }
-                QToolButton:pressed {
-                    border-color: palette(highlight);
-                    background: palette(highlight);
-                    color: palette(highlighted-text);
-                }
-                """
-            )
-            return
-        r, g, b = (int(c) for c in background[:3])
-        if getattr(self, "_contrast_bar_color", None) == (r, g, b):
-            return
-        self._contrast_bar_color = (r, g, b)
-        # perceived lightness (Rec. 709 luma) decides light or dark text
-        light = 0.2126 * r + 0.7152 * g + 0.0722 * b > 127.5
-        fg = (0, 0, 0) if light else (255, 255, 255)
-        # the groove and the outline: the text color, blended into the
-        # background
-        mid = tuple(round(0.65 * c + 0.35 * f) for c, f in zip((r, g, b), fg))
-        dim = tuple(round(0.8 * c + 0.2 * f) for c, f in zip((r, g, b), fg))
-        bg_css = f"rgb({r}, {g}, {b})"
-        fg_css = "rgb({}, {}, {})".format(*fg)
-        mid_css = "rgb({}, {}, {})".format(*mid)
-        self.contrast_bar.setStyleSheet(
-            f"#contrastBar {{ background: {bg_css}; }}"
-        )
-        palette = self.contrast_slider.palette()
-        palette.setColor(QtGui.QPalette.ColorRole.Mid, QtGui.QColor(*mid))
-        palette.setColor(
-            QtGui.QPalette.ColorGroup.Disabled,
-            QtGui.QPalette.ColorRole.Midlight,
-            QtGui.QColor(*dim),
-        )
-        self.contrast_slider.setPalette(palette)
-        self._contrast_auto_button.setStyleSheet(
-            f"""
-            QToolButton {{
-                border: 1px solid {mid_css};
-                border-radius: 3px;
-                padding: 0px 4px;
-                background: transparent;
-                color: {fg_css};
-            }}
-            QToolButton:pressed {{
-                border-color: palette(highlight);
-                background: palette(highlight);
-                color: palette(highlighted-text);
-            }}
-            """
-        )
-
     def _autoscale_contrast(self) -> None:
         """Re-render with the contrast set automatically."""
         if self.view.locs:
             self.view.update_scene(autoscale=True)
 
     def apply_contrast_slider_setting(self) -> None:
-        """Show or hide the contrast slider below the view, as set by
-        ``contrast_slider`` in the user settings (hidden by default)."""
-        self.contrast_bar.setVisible(
-            lib.contrast_slider_setting("Render", False)
-        )
+        """Show or hide the contrast sliders below the views of this and
+        of the 3D window, as set by ``contrast_slider`` in the user
+        settings (hidden by default)."""
+        show = lib.contrast_slider_setting("Render", False)
+        self.contrast_bar.setVisible(show)
+        self.window_rot.contrast_bar.setVisible(show)
 
     def setWindowTitle(self, title: str) -> None:
         """Set the window title; linked windows are numbered.
@@ -21634,10 +22792,15 @@ class Window(QtWidgets.QMainWindow):
 
         # set up dialogs
         self.display_settings_dlg = DisplaySettingsDialog(self)
-        self.contrast_bar = self._build_contrast_bar()
-        # in the colors of the theme until the first render
-        self._contrast_bar_color = None
-        self.style_contrast_bar(None)
+        # a second view onto the minimum and maximum density of the
+        # dialog, in the colors of the theme until the first render
+        self.contrast_bar = lib.ContrastBar(
+            self.display_settings_dlg.minimum,
+            self.display_settings_dlg.maximum,
+            image=lambda: getattr(self.view, "image", None),
+            autoscale=self._autoscale_contrast,
+        )
+        self.contrast_slider = self.contrast_bar.slider
         central_layout.addWidget(self.contrast_bar)
         self.tools_settings_dialog = ToolsSettingsDialog(self)
         self.view._pick_shape = (
@@ -21650,6 +22813,9 @@ class Window(QtWidgets.QMainWindow):
         self.slicer_dialog = SlicerDialog(self)
         self.info_dialog = InfoDialog(self)
         self.metadata_dialog = lib.MetadataDialog(self)
+        self.metadata_dialog.load_picks_requested.connect(
+            self._load_recorded_picks
+        )
         self.dataset_dialog = DatasetDialog(self)
         self.image_overlay_dialog = ImageOverlayDialog(self)
         self.window_rot = RotationWindow(self)
@@ -22140,7 +23306,6 @@ class Window(QtWidgets.QMainWindow):
         self.actions_3d = [
             plotpick3d_action,
             plotpick3d_iso_action,
-            slicer_action,
             undrift_from_picked2d_action,
             rot_win_action,
         ]
@@ -22252,6 +23417,7 @@ class Window(QtWidgets.QMainWindow):
         opened from another window closes only itself."""
         # destroying a running QThread aborts the process
         self.view.stop_load()
+        _wait_for_abandoned_loads()
         self.view.stop_render_worker()
         self.window_rot.view_rot.stop_render_worker()
         if self._is_secondary:
@@ -22276,6 +23442,9 @@ class Window(QtWidgets.QMainWindow):
         settings["Render"]["Colormap"] = current_colormap
         settings["Render"]["Colormap Property"] = (
             self.display_settings_dlg.colormap_prop.currentText()
+        )
+        settings["Render"][RENDER_METHOD_KEY] = (
+            self.display_settings_dlg.render_method_setting()
         )
         if self.view.locs_paths != []:
             settings["Render"]["PWD"] = os.path.dirname(
@@ -22916,17 +24085,17 @@ class Window(QtWidgets.QMainWindow):
         if self.no_locs_warning("Load pick regions"):
             return
         path, ext = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Load pick regions", filter="*.yaml"
+            self, "Load pick regions", filter=PICKS_FILE_FILTER
         )
         if path:
             self.view.load_picks(path)
 
     def subtract_picks(self) -> None:
-        """Subtract picks from a .yaml file. See
-        ``View.subtract_picks``."""
+        """Subtract picks from a .yaml file or recorded in the metadata
+        of a localization file. See ``View.subtract_picks``."""
         if self.view._picks:
             path, ext = QtWidgets.QFileDialog.getOpenFileName(
-                self, "Load pick regions", filter="*.yaml"
+                self, "Load pick regions", filter=PICKS_FILE_FILTER
             )
             if path:
                 self.view.subtract_picks(path)
@@ -22960,6 +24129,10 @@ class Window(QtWidgets.QMainWindow):
                 self.display_settings_dlg.colormap_prop.setCurrentIndex(index)
                 break
         self.pwd = render_settings.get("PWD") or []
+        # the render method used last
+        self.display_settings_dlg.load_render_method_setting(
+            render_settings.get(RENDER_METHOD_KEY)
+        )
 
         # User-defined colormaps for per-channel rendering
         try:
@@ -23111,9 +24284,14 @@ class Window(QtWidgets.QMainWindow):
 
     def open_file_dialog(self) -> None:
         """Open localizations file(s): Picasso (.hdf5), ThunderSTORM
-        (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf) or MINFLUX (.pmx,
-        .csv)."""
-        file_filter = "Localizations (*.hdf5 *.csv *.mat *.h5r *.hdf *.pmx)"
+        (.csv), SMAP (_sml.mat), PyME (.h5r, .hdf), MINFLUX (.pmx,
+        .csv), Bruker Vutara (.csv), Abbelight NEO (.csv) or text tables
+        of any software (.csv, .tsv, .txt, .dat, see
+        ``TextImportDialog``)."""
+        file_filter = (
+            "Localizations (*.hdf5 *.csv *.tsv *.txt *.dat *.mat *.h5r *.hdf"
+            " *.pmx);;Text tables (*.csv *.tsv *.txt *.dat)"
+        )
         if self.pwd == []:
             paths, ext = QtWidgets.QFileDialog.getOpenFileNames(
                 self, "Add localizations", filter=file_filter
@@ -23756,13 +24934,23 @@ class Window(QtWidgets.QMainWindow):
         """Remove all localizations and reset the window to its initial
         state by rebuilding the view, dialogs and menu bar."""
         # the rebuilt UI replaces the views; their worker threads must
-        # stop first, or their eventual destruction aborts the process
+        # stop first, or their eventual destruction aborts the process.
+        # A load in progress is canceled without waiting for it
+        self.view.abandon_load()
         self.view.stop_render_worker()
         self.window_rot.view_rot.stop_render_worker()
         render.backend.release_uploads()  # GPU memory of the datasets
-        for dialog in self.dialogs:
+        self.view.history.clear()  # its steps hold localizations
+        old_dialogs = list(self.dialogs)
+        for dialog in old_dialogs:
             dialog.close()
         self.initUI(plugins_loaded=True)
+        # the replaced dialogs are children of this window, which
+        # close() only hides: unless deleted, they keep the old view,
+        # and with it every localization loaded so far, alive until the
+        # window closes
+        for dialog in old_dialogs:
+            dialog.deleteLater()
 
     def release_idle_memory(self) -> bool:
         """Drop the memory that is rebuilt on demand, while the GUI is
@@ -23783,7 +24971,6 @@ class Window(QtWidgets.QMainWindow):
         if contrast_bar_slider is not None:
             contrast_bar_slider.release_image()
         self.display_settings_dlg.contrast_slider.release_image()
-        self.slicer_dialog.slicer_cache = {}
         # before the localizations: the GPU holds uploaded columns
         if not render.backend.close(wait=False):
             return False
@@ -23855,8 +25042,6 @@ class Window(QtWidgets.QMainWindow):
         if deficiency == self.color_vision:
             return
         self.color_vision = deficiency
-        # the slicer caches the displayed pixmaps
-        self.slicer_dialog.slicer_cache = {}
         if getattr(self.view, "qimage_no_picks", None) is not None:
             self.view._draw_picks_and_show()
         self.window_rot.view_rot.show_qimage()
@@ -23930,6 +25115,13 @@ class Window(QtWidgets.QMainWindow):
         )
         return True
 
+    def _load_recorded_picks(self, channel: int, entry: int) -> None:
+        """Load the picks recorded in the metadata of ``channel``, see
+        ``View.load_recorded_picks``."""
+        if channel >= len(self.view.infos):
+            return
+        self.view.load_recorded_picks(channel, entry)
+
     def show_metadata(self) -> None:
         """Open the metadata dialog with current infos."""
         if not self.view.infos:
@@ -23945,8 +25137,10 @@ class Window(QtWidgets.QMainWindow):
     def open_3d_view(self) -> None:
         """Open the 3D view (``RotationWindow``): of the single selected
         pick, or of the current field of view when no pick is selected
-        (several picks count as none). With the window already open on
-        the same content, only raise it, keeping its rotation."""
+        (several picks count as none). Each call reloads the
+        localizations, so the view shows any change made in the main
+        window since (e.g., drift correction, filtering, the channels
+        shown); the rotation is kept."""
         if not self.view.locs:
             return
         if not all("z" in locs.columns for locs in self.view.locs):
@@ -23965,16 +25159,10 @@ class Window(QtWidgets.QMainWindow):
         else:
             source = "fov"
         view_rot = self.window_rot.view_rot
-        if (
-            self.window_rot.isVisible()
-            and view_rot.locs
-            and view_rot._source_key == source_key(self.view, source)
-        ):
-            self.window_rot.raise_()
-            self.window_rot.activateWindow()
-            return
         view_rot.load_locs(update_window=True, source=source)
         self.window_rot.show()
+        self.window_rot.raise_()
+        self.window_rot.activateWindow()
         view_rot.update_scene(autoscale=True)
 
     def rot_win(self) -> None:
@@ -24018,9 +25206,19 @@ class Window(QtWidgets.QMainWindow):
         self.info_dialog.update_fit_precision()
 
     def open_resi_dialog(self) -> None:
-        """Open the RESI dialog."""
+        """Open the RESI dialog for the loaded channels. It is deleted
+        once closed (its rows are the channels loaded when it opened),
+        so that each opening does not leave one behind."""
         resi_dialog = RESIDialog(self)
+        resi_dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         self.dialogs.append(resi_dialog)
+
+        def forget() -> None:
+            # absent if "Remove all localizations" rebuilt the list
+            if resi_dialog in self.dialogs:
+                self.dialogs.remove(resi_dialog)
+
+        resi_dialog.destroyed.connect(forget)
         resi_dialog.show()
 
 

@@ -64,6 +64,7 @@ Then build a registration with ``Calibration`` > ``Register channels (2D)``, whi
    Measure the registration from the movie(s) currently open, so load the bead images themselves as the channels: one bead movie per channel, reference first (in split-FOV mode, the single bead movie holding every region).
 
    - Beads are detected and fitted with the current ``Box side length`` and ``Min. net gradient``, matched to the reference channel's beads, and a transform is fitted per channel with outlier pairs dropped.
+   - Every mirror orientation is tried, so a channel that the splitter folds or a second camera mirrors is registered too, as is one that sits far off. Separate bead movies of the same field usually overlap, so the unmirrored orientation wins when the beads match equally well either way.
    - Tick **Each frame is a different field of view** when the bead movie scans several stage positions rather than repeating one field.
 
      - Beads are then detected frame by frame and **only ever paired with beads in the same frame** — every field images onto the same sensor coordinates, so pooling them would pair beads that are nowhere near each other — while every field's pairs constrain the one transform.

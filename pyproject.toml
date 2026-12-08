@@ -37,6 +37,9 @@ classifiers = [
 ]
 dependencies = [
     "PyQt6>=6.10.2,<7",  # prevent backward incompatible changes
+    # Qt 6.11.0 and 6.11.1 crash on macOS when they show a cursor drawn
+    # from an image, e.g., the busy cursor (QTBUG-147602)
+    "PyQt6-Qt6!=6.11.0,!=6.11.1",
     "numpy>=2.2.6,<3",
     "matplotlib>=3.10.7,<4",
     "h5py>=3.15.1,<4",
@@ -86,6 +89,7 @@ server = [
 dev = [
     "build",
     "pre-commit",
+    "pytest",
     "ruff",
     "twine",
 ]
@@ -128,6 +132,7 @@ vectorfit-gpu = [
 # (both install vectorfit_py), so each edition below adds one of them.
 installer_base = [
     "PyQt6==6.11.0",
+    "PyQt6-Qt6==6.11.2",
     "numpy==2.3.5",  # 2.4 breaks HDBSCAN, see picasso/clusterer.py
     "matplotlib==3.10.8",
     "h5py==3.16.0",

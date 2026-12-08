@@ -1253,23 +1253,19 @@ class Window(QtWidgets.QMainWindow):
             the folder on the disk is kept.
         """
         spilled, self._spilled = self._spilled, None
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
-        try:
-            self._locs_full = spilled.load()
-        except io.SpillError as error:
-            self._locs_full = None
-            self.filtered_idx = None
-            self.table_model.set_data(pd.DataFrame(), 0)
-            self._clear_undo()
-            raise io.SpillError(
-                f"The localizations moved to disk while Filter was idle"
-                f" could not be read back ({error}). Please open the file"
-                f" again."
-            ) from error
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        with lib_qt.wait_cursor():
+            try:
+                self._locs_full = spilled.load()
+            except io.SpillError as error:
+                self._locs_full = None
+                self.filtered_idx = None
+                self.table_model.set_data(pd.DataFrame(), 0)
+                self._clear_undo()
+                raise io.SpillError(
+                    f"The localizations moved to disk while Filter was idle"
+                    f" could not be read back ({error}). Please open the file"
+                    f" again."
+                ) from error
         spilled.discard()
 
     def _discard_spill(self) -> None:

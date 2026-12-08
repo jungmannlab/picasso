@@ -4,6 +4,12 @@ Render
 .. figure:: /images/render.png
    :width: 720px
    :alt: Picasso Render main window showing a rendered super-resolution image of localizations
+   :class: screenshot only-light
+
+.. figure:: /images/render-dark.png
+   :width: 720px
+   :alt: Picasso Render main window showing a rendered super-resolution image of localizations
+   :class: screenshot only-dark
 
 ``Picasso: Render`` displays the super-resolution image reconstructed from
 localization files. It also provides a plethora of tools to process
