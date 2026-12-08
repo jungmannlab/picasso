@@ -1,9 +1,11 @@
-"""The contrast slider below the image of Render and Localize.
+"""The contrast slider below the image of Render (2D and 3D) and
+Localize.
 
 Whether it is shown is set by ``contrast_slider`` in the module's
-section of the user settings: off by default in Render, on in Localize.
-Render's slider is bound to the minimum and maximum density of the
-Display Settings dialog.
+section of the user settings (one setting for both Render windows): off
+by default in Render, on in Localize. Render's sliders are
+bound to the minimum and maximum density of the Display Settings
+dialogs.
 
 :author: Rafal Kowalewski, 2026
 :copyright: Copyright (c) 2026 Jungmann Lab, MPI of Biochemistry
@@ -203,19 +205,79 @@ def test_localize_shows_the_slider_by_default(qt_offscreen):
 
 def test_render_bar_follows_the_image_background(render_window):
     # theme colors until something is rendered
-    assert render_window.contrast_bar.styleSheet() == ""
+    bar = render_window.contrast_bar
+    assert bar.styleSheet() == ""
     render_window.view.async_rendering = False
     render_window.view.update_scene(autoscale=True)
     empty = tuple(int(c) for c in render_window.view._color_range[0])
-    assert render_window._contrast_bar_color == empty
-    assert "rgb({}, {}, {})".format(*empty) in (
-        render_window.contrast_bar.styleSheet()
-    )
+    assert bar.background == empty
+    assert "rgb({}, {}, {})".format(*empty) in bar.styleSheet()
     # light text on the dark (magma) background, dark on a white one
-    assert "color: rgb(255, 255, 255)" in (
-        render_window._contrast_auto_button.styleSheet()
-    )
+    assert "color: rgb(255, 255, 255)" in bar.auto_button.styleSheet()
     render_window.dataset_dialog.wbackground.setChecked(True)
-    assert "color: rgb(0, 0, 0)" in (
-        render_window._contrast_auto_button.styleSheet()
-    )
+    assert "color: rgb(0, 0, 0)" in bar.auto_button.styleSheet()
+
+
+@pytest.fixture
+def window_3d(qt_offscreen, tmp_path):
+    window = gui_render.Window(plugins_loaded=True)
+    rng = np.random.default_rng(1)
+    locs = _locs().assign(z=rng.uniform(-100.0, 100.0, size=500))
+    window.view.add(str(tmp_path / "locs.hdf5"), locs, _info(), render_=False)
+    window.view.viewport = [
+        (0.0, 0.0),
+        (HEIGHT * PIXELSIZE, WIDTH * PIXELSIZE),
+    ]
+    window.view.resize(128, 128)
+    window_rot = window.window_rot
+    window_rot.view_rot.async_rendering = False
+    window.open_3d_view()
+    yield window_rot
+    window_rot.view_rot.stop_render_worker()
+    window.view.stop_render_worker()
+
+
+def test_3d_hides_the_slider_by_default(window_3d):
+    assert window_3d.contrast_bar.isHidden()
+
+
+def test_3d_follows_the_render_setting_once_saved(window_3d):
+    """One setting, ``contrast_slider`` in ``Render``, shows or hides
+    the sliders of both windows."""
+    main_window = window_3d.window
+    _set("Render", True)
+    main_window.user_settings_dialog.saved.emit()
+    assert not window_3d.contrast_bar.isHidden()
+    assert not main_window.contrast_bar.isHidden()
+    _set("Render", False)
+    main_window.user_settings_dialog.saved.emit()
+    assert window_3d.contrast_bar.isHidden()
+    assert main_window.contrast_bar.isHidden()
+
+
+def test_3d_slider_is_bound_to_the_3d_density_boxes(window_3d):
+    dialog = window_3d.display_settings_dlg
+    bar = window_3d.contrast_bar.slider
+    values = (dialog.minimum.value(), dialog.maximum.value())
+    # silent updates (autoscale) move the bar too
+    assert bar.values() == pytest.approx(values)
+    low, high = 0.1 * values[1], 0.5 * values[1]
+    bar.setValues(low, high)
+    values = (dialog.minimum.value(), dialog.maximum.value())
+    assert values == pytest.approx((low, high), rel=1e-3)
+    assert dialog.contrast_slider.values() == pytest.approx(values)
+    assert dialog.contrast_slider.range() == pytest.approx(bar.range())
+
+
+def test_3d_auto_rescales(window_3d):
+    dialog = window_3d.display_settings_dlg
+    dialog.maximum.setValue(1e4)
+    window_3d.contrast_bar.auto_button.click()
+    assert dialog.maximum.value() < 1e4
+
+
+def test_3d_bar_follows_the_image_background(window_3d):
+    bar = window_3d.contrast_bar
+    empty = tuple(int(c) for c in window_3d.view_rot._color_range[0])
+    assert bar.background == empty
+    assert "rgb({}, {}, {})".format(*empty) in bar.styleSheet()

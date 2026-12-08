@@ -214,6 +214,14 @@ The per-channel contrast is shared with the main window: it is set in the main
 window's ``View > Files...`` (see :ref:`Per-channel contrast <render-channel-contrast>`) and applied
 to the 3D view's own minimum and maximum density.
 
+.. _render-3d-contrast-slider:
+
+As in the main window, a contrast slider with an ``Auto`` button can be shown
+below the 3D view, in the background color of the image; it moves the 3D view's
+``Min. density`` and ``Max. density``. It is shown together with the main
+window's slider, by ``contrast_slider`` in the ``Render`` section of the user
+settings, see :ref:`render-contrast-slider`.
+
 .. _render-3d-grid:
 
 Grid

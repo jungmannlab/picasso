@@ -256,6 +256,7 @@ _QT_NAMES = (
     "RangeSlider",
     "SpinBoxRangeSlider",
     "DensityContrastSlider",
+    "ContrastBar",
     "GenericPlotWindow",
     "RemoveColumnsDialog",
     "HelpButton",

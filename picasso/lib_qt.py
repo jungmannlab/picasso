@@ -4547,6 +4547,155 @@ class DensityContrastSlider(SpinBoxRangeSlider):
         self._keep_upper = True
 
 
+class ContrastBar(QtWidgets.QWidget):
+    """Density contrast slider with an Auto button, shown below the
+    image of Render's main and 3D windows.
+
+    The slider is a second view onto the minimum and maximum density
+    spin boxes of a display settings dialog (see
+    ``DensityContrastSlider``). Its colors follow the background of the
+    rendered image, see ``set_background``.
+
+    Attributes
+    ----------
+    auto_button : QToolButton
+        Sets the contrast automatically once.
+    background : tuple of int or None
+        RGB color the bar is painted in, None for the theme's colors.
+    slider : DensityContrastSlider
+        Slider bound to the minimum and maximum density spin boxes.
+    """
+
+    def __init__(
+        self,
+        minimum_box: QtWidgets.QDoubleSpinBox,
+        maximum_box: QtWidgets.QDoubleSpinBox,
+        image: Callable[[], object],
+        autoscale: Callable[[], None],
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        """Build the bar, hidden and in the theme's colors.
+
+        Parameters
+        ----------
+        minimum_box, maximum_box : QDoubleSpinBox
+            The spin boxes holding the minimum and maximum density.
+        image : callable
+            Returns the raw rendered image or None, see
+            ``DensityContrastSlider``.
+        autoscale : callable
+            Called by the Auto button.
+        parent : QWidget, optional
+            The parent widget. Default is None.
+        """
+        super().__init__(parent)
+        self.slider = DensityContrastSlider(
+            minimum_box, maximum_box, image=image
+        )
+        self.slider.setToolTip(
+            "Drag the minimum and maximum density rendered (localizations"
+            " per display pixel)."
+        )
+        self.auto_button = QtWidgets.QToolButton()
+        self.auto_button.setText("Auto")
+        self.auto_button.setToolTip("Set the contrast automatically.")
+        font = self.auto_button.font()
+        font.setPointSizeF(font.pointSizeF() * 0.8)
+        self.auto_button.setFont(font)
+        self.auto_button.setFixedHeight(
+            max(15, self.auto_button.fontMetrics().height() + 2)
+        )
+        self.auto_button.clicked.connect(lambda: autoscale())
+        self.setObjectName("contrastBar")
+        # paints the background of its style sheet (a plain QWidget
+        # does not), see ``set_background``
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(4)
+        layout.addWidget(self.slider)
+        layout.addWidget(self.auto_button)
+        self.background = None
+        self.set_background(None)
+        self.setVisible(False)
+
+    def set_background(self, background: Any) -> None:
+        """Color the bar like the background of the rendered image, so
+        that it continues the image instead of the window.
+
+        The groove, the outline and the text of the Auto button are
+        light on a dark background and dark on a light one; the handles
+        keep the accent color.
+
+        Parameters
+        ----------
+        background : array-like or None
+            RGB color (0-255) of pixels without localizations, see
+            ``render.color_range``. None restores the colors of the
+            theme, e.g., while nothing is rendered.
+        """
+        if background is None:
+            self.background = None
+            self.setStyleSheet("")
+            self.slider.setPalette(QtGui.QPalette())
+            self.auto_button.setStyleSheet(
+                """
+                QToolButton {
+                    border: 1px solid palette(mid);
+                    border-radius: 3px;
+                    padding: 0px 4px;
+                    background: transparent;
+                }
+                QToolButton:pressed {
+                    border-color: palette(highlight);
+                    background: palette(highlight);
+                    color: palette(highlighted-text);
+                }
+                """
+            )
+            return
+        r, g, b = (int(c) for c in background[:3])
+        if self.background == (r, g, b):
+            return
+        self.background = (r, g, b)
+        # perceived lightness (Rec. 709 luma) decides light or dark text
+        light = 0.2126 * r + 0.7152 * g + 0.0722 * b > 127.5
+        fg = (0, 0, 0) if light else (255, 255, 255)
+        # the groove and the outline: the text color, blended into the
+        # background
+        mid = tuple(round(0.65 * c + 0.35 * f) for c, f in zip((r, g, b), fg))
+        dim = tuple(round(0.8 * c + 0.2 * f) for c, f in zip((r, g, b), fg))
+        fg_css = "rgb({}, {}, {})".format(*fg)
+        mid_css = "rgb({}, {}, {})".format(*mid)
+        self.setStyleSheet(
+            f"#contrastBar {{ background: rgb({r}, {g}, {b}); }}"
+        )
+        palette = self.slider.palette()
+        palette.setColor(QtGui.QPalette.ColorRole.Mid, QtGui.QColor(*mid))
+        palette.setColor(
+            QtGui.QPalette.ColorGroup.Disabled,
+            QtGui.QPalette.ColorRole.Midlight,
+            QtGui.QColor(*dim),
+        )
+        self.slider.setPalette(palette)
+        self.auto_button.setStyleSheet(
+            f"""
+            QToolButton {{
+                border: 1px solid {mid_css};
+                border-radius: 3px;
+                padding: 0px 4px;
+                background: transparent;
+                color: {fg_css};
+            }}
+            QToolButton:pressed {{
+                border-color: palette(highlight);
+                background: palette(highlight);
+                color: palette(highlighted-text);
+            }}
+            """
+        )
+
+
 class GenericPlotWindow(QtWidgets.QTabWidget):
     """Interface for displaying matplotlib plots in a separate
     window.

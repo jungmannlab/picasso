@@ -885,15 +885,24 @@ class DisplaySettingsRotationDialog(lib.Dialog):
         self.minimum.blockSignals(True)
         self.minimum.setValue(value)
         self.minimum.blockSignals(False)
-        # the spin box' signals are blocked, so the slider is moved here
-        self.contrast_slider.sync()
+        # the spin box' signals are blocked, so the sliders are moved here
+        self.sync_contrast_sliders()
 
     def silent_maximum_update(self, value: float) -> None:
         """Change the value of self.maximum in the background."""
         self.maximum.blockSignals(True)
         self.maximum.setValue(value)
         self.maximum.blockSignals(False)
+        self.sync_contrast_sliders()
+
+    def sync_contrast_sliders(self) -> None:
+        """Move the contrast sliders of the dialog and of the 3D window
+        onto the spin box values."""
         self.contrast_slider.sync()
+        # built after this dialog, see ``RotationWindow.__init__``
+        window_bar = getattr(self.window, "contrast_bar", None)
+        if window_bar is not None:
+            window_bar.slider.sync()
 
     def render_scene(self, *args, **kwargs):
         """Update scene in the rotation window."""
@@ -2521,6 +2530,8 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self.qimage = self.draw_rotation_angles(self.qimage)
         self.qimage = self.draw_points(self.qimage)
         self.show_qimage()
+        # the contrast bar below continues the image's background
+        self.window.contrast_bar.set_background(self._color_range[0])
 
     def show_qimage(self) -> None:
         """Display ``qimage``, as people with color blindness see it if
@@ -2664,6 +2675,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self.image = None
         self._clip_cache = {}
         self.window.display_settings_dlg.contrast_slider.release_image()
+        self.window.contrast_bar.slider.release_image()
         if not self.window.isVisible():
             self.stop_render_worker()
             self.locs = []
@@ -3858,6 +3870,11 @@ class RotationWindow(QtWidgets.QMainWindow):
         Action to toggle the display of current rotation angles.
     animation_dialog : AnimationDialog
         Instance of animation dialog.
+    contrast_bar : ContrastBar
+        Contrast slider and its Auto button below the view, bound to
+        the density spin boxes of ``display_settings_dlg``; shown if
+        ``contrast_slider`` is on in the ``Render`` section of the user
+        settings, like the main window's.
     display_settings_dlg : DisplaySettingsRotationDialog
         Instance of display settings rotation dialog.
     legend_action : QtGui.QAction
@@ -3889,8 +3906,22 @@ class RotationWindow(QtWidgets.QMainWindow):
 
         self.window = window
         self.view_rot = ViewRotation(self)
-        self.setCentralWidget(self.view_rot)
         self.display_settings_dlg = DisplaySettingsRotationDialog(self)
+        # a second view onto the minimum and maximum density of the
+        # dialog, in the colors of the theme until the first render
+        self.contrast_bar = lib.ContrastBar(
+            self.display_settings_dlg.minimum,
+            self.display_settings_dlg.maximum,
+            image=lambda: self.view_rot.image,
+            autoscale=self._autoscale_contrast,
+        )
+        central_widget = QtWidgets.QWidget()
+        central_layout = QtWidgets.QVBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.view_rot)
+        central_layout.addWidget(self.contrast_bar)
+        self.setCentralWidget(central_widget)
         self.animation_dialog = AnimationDialog(self)
 
         self.menu_bar = self.menuBar()
@@ -4231,6 +4262,11 @@ class RotationWindow(QtWidgets.QMainWindow):
     def update_scene(self) -> None:
         """Update the scene in ViewRotation."""
         self.view_rot.update_scene()
+
+    def _autoscale_contrast(self) -> None:
+        """Re-render with the contrast set automatically."""
+        if self.view_rot.locs:
+            self.view_rot.update_scene(autoscale=True)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         """Arm the menu bar when the window is shown, see ``hideEvent``."""

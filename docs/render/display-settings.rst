@@ -96,7 +96,8 @@ contrast automatically, as when a file is opened.
 It is hidden by default; to show it, set ``contrast_slider: true`` in the
 ``Render`` section of ``~/.picasso/settings.yaml``, e.g., via
 ``File > Picasso settings`` (see :ref:`user-settings-file`). The change
-applies as soon as the settings are saved.
+applies as soon as the settings are saved. The setting also shows the slider of
+the 3D view, see :ref:`render-3d-contrast-slider`.
 
 The selected colormap will be saved when closing render, under ``Colormap`` in
 the ``Render`` section of ``~/.picasso/settings.yaml`` (see
