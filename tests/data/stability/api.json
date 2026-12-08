@@ -218,6 +218,7 @@
   "calibrate_lateral_transform",
   "fit_lateral_transform",
   "plot_lateral_calibration",
+  "lateral_transform_from_matrix",
   "check_nena",
   "check_kinetics",
   "check_drift",

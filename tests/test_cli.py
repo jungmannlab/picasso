@@ -1097,6 +1097,47 @@ def test_lateral_calibrate_needs_an_output(tmp_path, monkeypatch):
         _picasso(monkeypatch, "lateral-calibrate", movie, movie, "-px", 130)
 
 
+def test_lateral_matrix(tmp_path, monkeypatch):
+    """A matrix from another program (MATLAB row layout, 1-based pixels,
+    camera pixels) is converted and appended to an existing calibration."""
+    from picasso import lib
+
+    calibration = str(tmp_path / "lateral.yaml")
+    _picasso(monkeypatch, "lateral-matrix", "1 0 4; 0 1 0", "-o", calibration)
+    matrix_file = tmp_path / "matrix.txt"
+    matrix_file.write_text("1 0 0\n0 1 0\n0.5 -0.25 1\n")
+    _picasso(
+        monkeypatch,
+        "lateral-matrix",
+        str(matrix_file),
+        "-t",
+        "astigmatism",
+        "-u",
+        "px",
+        "-l",
+        "row",
+        "--first-pixel-center",
+        1,
+        "-px",
+        100,
+        "-c",
+        calibration,
+    )
+    chromatic, astigmatism = lib.lateral_transforms(
+        io.load_any_calibration(calibration)
+    )
+    assert chromatic["Type"] == "chromatic"
+    assert chromatic["Transform"]["matrix"][0][2] == pytest.approx(4.0)
+    assert astigmatism["Type"] == "astigmatism"
+    shift = transforms.from_dict(astigmatism["Transform"]).apply([[0, 0]])[0]
+    assert shift == pytest.approx([50.0, -25.0])
+
+
+def test_lateral_matrix_needs_an_output(monkeypatch):
+    with pytest.raises(Exception, match="Pass --calibration"):
+        _picasso(monkeypatch, "lateral-matrix", "1 0 0; 0 1 0")
+
+
 # ---------------------------------------------------------------------------
 # picasso plugins
 # ---------------------------------------------------------------------------

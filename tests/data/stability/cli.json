@@ -173,6 +173,23 @@
   "-px",
   "-t"
  ],
+ "lateral-matrix": [
+  "--calibration",
+  "--direction",
+  "--first-pixel-center",
+  "--layout",
+  "--output",
+  "--pixelsize",
+  "--type",
+  "--unit",
+  "-c",
+  "-d",
+  "-l",
+  "-o",
+  "-px",
+  "-t",
+  "-u"
+ ],
  "link": [
   "--distance",
   "--tolerance",

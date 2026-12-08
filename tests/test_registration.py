@@ -194,6 +194,57 @@ class TestBeadRegistration:
             transform.apply(grid), _apply(grid, truth), atol=0.15
         )
 
+    # reference -> channel, in the 128 px frame of ``_bead_image``
+    REORIENTED = {
+        "flip-x": [[-1.0, 0.0, 130.0], [0.0, 1.0, -2.0]],
+        "flip-y": [[1.0, 0.0, 3.0], [0.0, -1.0, 125.0]],
+        "flip-xy": [[-1.0, 0.0, 130.0], [0.0, -1.0, 125.0]],
+        "far shift": [[1.0, 0.0, 55.0], [0.0, 1.0, -48.0]],
+    }
+
+    @pytest.mark.parametrize("case", sorted(REORIENTED))
+    def test_separate_movies_recover_a_mirrored_or_far_channel(self, case):
+        """A second camera mirrors its channel, and a channel may sit
+        further off than the pairing radius: separate bead movies search
+        every mirror orientation, as split-FOV ones do."""
+        rng = np.random.RandomState(0)
+        points = []
+        while len(points) < 30:
+            p = rng.uniform(10, 118, 2)
+            if all(np.hypot(*(p - q)) > 8 for q in points):
+                points.append(p)
+        beads = np.array(points)
+        truth = np.array(self.REORIENTED[case])
+        mapped = _apply(beads, truth)
+        inside = np.all((mapped > 4) & (mapped < 124), axis=1)
+        beads, mapped = beads[inside], mapped[inside]
+        movies = [_bead_image(beads, seed=1), _bead_image(mapped, seed=2)]
+
+        calibration = registration.calibrate_channel_registration_from_beads(
+            movies, box=BOX, identification_method=BEAD_NG
+        )
+
+        transform = tform.from_dict(calibration["channel_transforms"][1])
+        np.testing.assert_allclose(transform.apply(beads), mapped, atol=0.15)
+
+    def test_separate_movies_seed_from_the_identity_first(self):
+        """The identity leads, so a tie - e.g. a regular grid, which looks the
+        same mirrored - keeps overlapping channels unmirrored; a rigid model
+        cannot mirror and gets no mirror seeds."""
+        ref_xy = np.array([[10.0, 10.0], [50.0, 20.0], [30.0, 60.0]])
+        seeds = registration.overlapping_channel_seeds(
+            "affine", ref_xy, ref_xy + 5.0, (64, 64)
+        )
+        assert seeds[0].is_identity()
+        assert len(seeds) == 5
+        dets = [np.linalg.det(s.jacobian(ref_xy[:1])[0]) for s in seeds]
+        assert sum(d < 0 for d in dets) == 2
+        rigid = registration.overlapping_channel_seeds(
+            "rigid", ref_xy, ref_xy + 5.0, (64, 64)
+        )
+        assert len(rigid) == 2
+        assert all(np.linalg.det(s.jacobian(ref_xy[:1])[0]) > 0 for s in rigid)
+
     def test_rejects_a_single_channel(self):
         with pytest.raises(ValueError, match="at least 2 channels"):
             registration.calibrate_channel_registration_from_beads(

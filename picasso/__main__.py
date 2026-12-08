@@ -4501,6 +4501,53 @@ def _lateral_calibrate(args: argparse.Namespace) -> None:
     print("  " + ", ".join(lib.describe_lateral_transforms(calibration)))
 
 
+def _lateral_matrix(args: argparse.Namespace) -> None:
+    """Append a lateral (astigmatism / chromatic) correction given as a
+    matrix, e.g. from another program, to a calibration file."""
+    import os
+
+    from . import lib, localize
+    from .io import load_any_calibration, save_any_calibration
+
+    out_path = args.output or args.calibration
+    if not out_path:
+        raise Exception(
+            "Pass --calibration (to append to an existing calibration) or "
+            "--output (to write a standalone lateral calibration)."
+        )
+    # a text file holding the matrix, or the matrix itself
+    matrix = args.matrix
+    if os.path.isfile(matrix):
+        with open(matrix, encoding="utf-8") as f:
+            matrix = f.read()
+    calibration = (
+        load_any_calibration(args.calibration, pixelsize=args.pixelsize)
+        if args.calibration
+        else {}
+    )
+    calibration = localize.lateral_transform_from_matrix(
+        matrix,
+        calibration=calibration,
+        transform_type=args.type,
+        unit=args.unit,
+        pixelsize=args.pixelsize,
+        direction=args.direction,
+        layout=args.layout,
+        first_pixel_center=args.first_pixel_center,
+    )
+    save_any_calibration(out_path, calibration)
+    entry = lib.lateral_transforms(calibration)
+    entry = next(e for e in entry if e.get("Type") == args.type)
+    d = entry["Decomposition"]
+    print(f"{args.type} correction saved to {out_path}")
+    print(
+        f"  rotation {d['rotation_deg']:.4f} deg, scale x {d['scale_x']:.5f}"
+        f" y {d['scale_y']:.5f}, shift x {d['tx_nm']:.1f} nm"
+        f" y {d['ty_nm']:.1f} nm"
+        + (f", mirrored (flip {d['flip_axis']})" if d.get("mirror") else "")
+    )
+
+
 def _render_many(
     locs,
     info,
@@ -5888,6 +5935,92 @@ def _build_parser() -> tuple[
         type=str,
         default="",
         help="write the diagnostic figure to this path",
+    )
+
+    lateral_matrix_parser = subparsers.add_parser(
+        "lateral-matrix",
+        help=(
+            "store a lateral (astigmatism / chromatic) x-y correction given"
+            " as a matrix, e.g. from another program"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "matrix",
+        type=str,
+        help=(
+            "the matrix, or a text file holding it: an affine (2 x 3 or"
+            " 3 x 3) or a projective transform (3 x 3), rows separated by"
+            " ';' or line breaks, e.g. \"1 0 5; 0 1 -3\""
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-t",
+        "--type",
+        choices=["astigmatism", "chromatic"],
+        default="chromatic",
+        help="what the transform corrects",
+    )
+    lateral_matrix_parser.add_argument(
+        "-u",
+        "--unit",
+        choices=["nm", "px"],
+        default="nm",
+        help=("unit of the coordinates the matrix maps; px needs --pixelsize"),
+    )
+    lateral_matrix_parser.add_argument(
+        "-d",
+        "--direction",
+        choices=["target_to_reference", "reference_to_target"],
+        default="target_to_reference",
+        help=(
+            "which way the matrix maps; Picasso maps the target into the"
+            " reference and inverts a reference_to_target matrix"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-l",
+        "--layout",
+        choices=["column", "row"],
+        default="column",
+        help=(
+            "column: [x' y' 1]^T = M [x y 1]^T (Picasso, NumPy, OpenCV);"
+            " row: [x' y' 1] = [x y 1] M (MATLAB affine2d / projective2d)"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "--first-pixel-center",
+        type=float,
+        default=0.0,
+        help=(
+            "coordinate of the first pixel's center, in camera pixels, in"
+            " the program the matrix comes from: 0 (Picasso, NumPy), 1"
+            " (MATLAB), 0.5 (image corner as origin); other than 0 needs"
+            " --pixelsize"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-px",
+        "--pixelsize",
+        type=float,
+        default=None,
+        help="camera pixel size in nm, recorded in the calibration",
+    )
+    lateral_matrix_parser.add_argument(
+        "-c",
+        "--calibration",
+        type=str,
+        default="",
+        help=(
+            "existing calibration (.yaml or .hdf5) to append the correction"
+            " to; omit to write a standalone one with --output"
+        ),
+    )
+    lateral_matrix_parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default="",
+        help="where to write the calibration; defaults to --calibration",
     )
 
     filter_parser = subparsers.add_parser(
@@ -7692,6 +7825,8 @@ def main():  # noqa: C901
             _spline_calibrate(args)
         elif args.command == "lateral-calibrate":
             _lateral_calibrate(args)
+        elif args.command == "lateral-matrix":
+            _lateral_matrix(args)
         elif args.command == "filter":
             if args.files:
                 if not args.conditions:

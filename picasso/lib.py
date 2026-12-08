@@ -5154,5 +5154,9 @@ def describe_lateral_transforms(calibration: dict | list | None) -> list[str]:
         model = (transform.get("Transform") or {}).get("model")
         pairs = transform.get("Bead pairs")
         label = f"{purpose}, {model}" if model else str(purpose)
-        described.append(f"{label} ({pairs} bead pairs)" if pairs else label)
+        if pairs:
+            label += f" ({pairs} bead pairs)"
+        elif transform.get("Source") == "manual":
+            label += " (entered manually)"
+        described.append(label)
     return described

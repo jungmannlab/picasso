@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 07-DEC-2026 CET
+Last change: 08-DEC-2026 CET
 
 ## 1.0.0
 
@@ -154,6 +154,8 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Automatic min. net gradient, see the [documentation](https://picassosr.readthedocs.io/en/latest/localize/identification.html#localize-estimate-min-net-gradient).
 - New rigid transform model (3 DOF, a rotation and a shift, at least 2 bead pairs), offered wherever Picasso fits a geometric transform, see the [documentation](https://picassosr.readthedocs.io/en/latest/localize/lateral-correction.html#localize-lateral-transform-models).
 - Every calibration records how its spots were identified, under `Identification`.
+- A lateral (astigmatism / chromatic) correction measured with another program can be entered as a matrix, see the [documentation](https://picassosr.readthedocs.io/en/latest/localize/lateral-correction.html#localize-lateral-entering-a-matrix).
+- The lateral calibration and the channel registration from separate bead movies try every mirror orientation, so a channel mirrored by a second camera, or one further off than the pairing radius, is matched (as split-FOV registrations already did).
 - Customizable scale bar, see the [documentation](https://picassosr.readthedocs.io/en/latest/localize/identification.html).
 - Fixed: ratiometric multichannel spline fitting ignored the per-pixel sCMOS variance of the camera calibration.
 - Fixed: with an sCMOS camera calibration and a CUDA GPU, spline fits of movies with more than about 1.5-2 million localizations reported wrong localization precisions (`lpx`, `lpy`, `lpz`, ...) beyond the first ~2 million, which were computed with the readout variance of other localizations.

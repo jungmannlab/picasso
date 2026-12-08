@@ -5031,30 +5031,74 @@ class CalibrateAffineDialog(lib.Dialog):
         type_row.addWidget(lib.HelpButton(self.LATERAL_URL))
         vbox.addLayout(type_row)
 
+        source_row = QtWidgets.QHBoxLayout()
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItem("Fit from bead images", "fit")
+        self.source_combo.addItem("Enter matrix", "matrix")
+        self.source_combo.setToolTip(
+            "Fit the transform from two bead images, or enter one that\n"
+            "was obtained elsewhere, e.g. with another program."
+        )
+        source_row.addWidget(QtWidgets.QLabel("Source:"))
+        source_row.addWidget(self.source_combo)
+        source_row.addStretch(1)
+        vbox.addLayout(source_row)
+
+        # the widgets of "Fit from bead images"
+        self.fit_box = QtWidgets.QWidget()
+        fit_vbox = QtWidgets.QVBoxLayout(self.fit_box)
+        fit_vbox.setContentsMargins(0, 0, 0, 0)
         model_row = QtWidgets.QHBoxLayout()
         self.model_combo = _transform_model_combo()
         model_row.addWidget(QtWidgets.QLabel("Transform model:"))
         model_row.addWidget(self.model_combo)
         model_row.addStretch(1)
-        vbox.addLayout(model_row)
-
-        grid = QtWidgets.QGridLayout()
-
-        rows = [
-            (self._browse_reference, self._show_reference),
-            (self._browse_target, self._show_target),
-            (self._browse_calibration, None),
-        ]
+        fit_vbox.addLayout(model_row)
+        fit_grid = QtWidgets.QGridLayout()
         self.reference_edit = QtWidgets.QLineEdit()
         self.target_edit = QtWidgets.QLineEdit()
-        self.calibration_edit = QtWidgets.QLineEdit()
-        edits = [
-            self.reference_edit,
-            self.target_edit,
-            self.calibration_edit,
-        ]
         self.reference_label = QtWidgets.QLabel()
         self.target_label = QtWidgets.QLabel()
+        image_rows = [
+            (
+                self.reference_label,
+                self.reference_edit,
+                self._browse_reference,
+                self._show_reference,
+            ),
+            (
+                self.target_label,
+                self.target_edit,
+                self._browse_target,
+                self._show_target,
+            ),
+        ]
+        for row_idx, (label, edit, browse, show) in enumerate(image_rows):
+            edit.setReadOnly(True)
+            edit.setMinimumWidth(400)
+            browse_button = QtWidgets.QPushButton("Browse")
+            browse_button.clicked.connect(browse)
+            show_button = QtWidgets.QPushButton("Show")
+            show_button.setToolTip(
+                "Load this image in the main window and open the"
+                " parameters dialog to tune the identification"
+                " parameters (box size, min. net gradient) with a"
+                " live preview."
+            )
+            show_button.clicked.connect(show)
+            fit_grid.addWidget(label, row_idx, 0)
+            fit_grid.addWidget(edit, row_idx, 1)
+            fit_grid.addWidget(browse_button, row_idx, 2)
+            fit_grid.addWidget(show_button, row_idx, 3)
+        fit_vbox.addLayout(fit_grid)
+        vbox.addWidget(self.fit_box)
+
+        # the widgets of "Enter matrix"
+        self.matrix_box = self._build_matrix_box()
+        vbox.addWidget(self.matrix_box)
+
+        grid = QtWidgets.QGridLayout()
+        self.calibration_edit = QtWidgets.QLineEdit()
         calibration_label = QtWidgets.QLabel("Calibration:")
         calibration_tooltip = (
             "Where the transform is stored. Select an existing calibration\n"
@@ -5064,37 +5108,22 @@ class CalibrateAffineDialog(lib.Dialog):
         )
         calibration_label.setToolTip(calibration_tooltip)
         self.calibration_edit.setToolTip(calibration_tooltip)
-        labels = [self.reference_label, self.target_label, calibration_label]
-        for row_idx, ((slot, show_slot), edit, label) in enumerate(
-            zip(rows, edits, labels)
-        ):
-            edit.setReadOnly(True)
-            edit.setMinimumWidth(400)
-            button = QtWidgets.QPushButton("Browse")
-            button.clicked.connect(slot)
-            grid.addWidget(label, row_idx, 0)
-            grid.addWidget(edit, row_idx, 1)
-            grid.addWidget(button, row_idx, 2)
-            if show_slot is not None:
-                show_button = QtWidgets.QPushButton("Show")
-                show_button.setToolTip(
-                    "Load this image in the main window and open the"
-                    " parameters dialog to tune the identification"
-                    " parameters (box size, min. net gradient) with a"
-                    " live preview."
-                )
-                show_button.clicked.connect(show_slot)
-                grid.addWidget(show_button, row_idx, 3)
-            else:
-                new_button = QtWidgets.QPushButton("New")
-                new_button.setToolTip(
-                    "Create a new standalone lateral calibration file\n"
-                    "(.yaml), holding only lateral corrections. Use it when\n"
-                    "there is no 3D calibration to append to, e.g. a\n"
-                    "chromatic correction for 2D data."
-                )
-                new_button.clicked.connect(self._new_calibration)
-                grid.addWidget(new_button, row_idx, 3)
+        self.calibration_edit.setReadOnly(True)
+        self.calibration_edit.setMinimumWidth(400)
+        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button.clicked.connect(self._browse_calibration)
+        new_button = QtWidgets.QPushButton("New")
+        new_button.setToolTip(
+            "Create a new standalone lateral calibration file\n"
+            "(.yaml), holding only lateral corrections. Use it when\n"
+            "there is no 3D calibration to append to, e.g. a\n"
+            "chromatic correction for 2D data."
+        )
+        new_button.clicked.connect(self._new_calibration)
+        grid.addWidget(calibration_label, 0, 0)
+        grid.addWidget(self.calibration_edit, 0, 1)
+        grid.addWidget(browse_button, 0, 2)
+        grid.addWidget(new_button, 0, 3)
         self._update_labels()
         vbox.addLayout(grid)
 
@@ -5117,15 +5146,188 @@ class CalibrateAffineDialog(lib.Dialog):
             "Calibrate",
             QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole,
         )
-        self.calibrate_button.setToolTip(
-            "Fit the transform and append it to the calibration file.\n"
-            "The dialog stays open so the bead pairing can be inspected\n"
-            "on both images with 'Show'."
-        )
+        # text and tooltip follow the source, see _update_source
         self.calibrate_button.setDefault(True)
         self.calibrate_button.clicked.connect(self.calibrate_requested.emit)
         vbox.addWidget(self.buttons)
         self.buttons.rejected.connect(self.reject)
+        self.source_combo.currentIndexChanged.connect(self._update_source)
+        self.type_combo.currentIndexChanged.connect(
+            self._update_matrix_preview
+        )
+        self._update_source()
+
+    # (label, data) of the matrix conventions, Picasso's own first
+    MATRIX_UNITS = (("nm", "nm"), ("camera pixels", "px"))
+    MATRIX_DIRECTIONS = (
+        ("target \u2192 reference", "target_to_reference"),
+        ("reference \u2192 target", "reference_to_target"),
+    )
+    MATRIX_LAYOUTS = (
+        ("column vectors: [x' y' 1]\u1d40 = M [x y 1]\u1d40", "column"),
+        ("row vectors: [x' y' 1] = [x y 1] M", "row"),
+    )
+
+    def _build_matrix_box(self) -> QtWidgets.QWidget:
+        """The widgets for entering a transform as a matrix, with a live
+        readout of what it does once converted to Picasso's convention."""
+        box = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.matrix_edit = QtWidgets.QPlainTextEdit("1 0 0\n0 1 0\n0 0 1")
+        self.matrix_edit.setFont(
+            QtGui.QFontDatabase.systemFont(
+                QtGui.QFontDatabase.SystemFont.FixedFont
+            )
+        )
+        line = self.matrix_edit.fontMetrics().lineSpacing()
+        self.matrix_edit.setFixedHeight(5 * line)
+        self.matrix_edit.setToolTip(
+            "An affine (2 x 3 or 3 x 3) or a projective transform (3 x 3).\n"
+            "Rows are separated by line breaks or ';', values by spaces,\n"
+            "commas or tabs; brackets are ignored, so a matrix copied from\n"
+            "MATLAB, Python or a text file can be pasted as it is."
+        )
+        form.addRow("Matrix:", self.matrix_edit)
+
+        def combo(items, tooltip):
+            widget = QtWidgets.QComboBox()
+            for label, data in items:
+                widget.addItem(label, data)
+            widget.setToolTip(tooltip)
+            widget.currentIndexChanged.connect(self._update_matrix_preview)
+            return widget
+
+        self.matrix_unit_combo = combo(
+            self.MATRIX_UNITS,
+            "The unit of the coordinates the matrix maps. Only the\n"
+            "translation depends on it.",
+        )
+        form.addRow("Unit:", self.matrix_unit_combo)
+        self.matrix_direction_combo = combo(
+            self.MATRIX_DIRECTIONS,
+            "Which way the matrix maps. Picasso maps the image to be\n"
+            "corrected (target) into the reference; a matrix that maps\n"
+            "the reference into the target is inverted.",
+        )
+        form.addRow("Direction:", self.matrix_direction_combo)
+        self.matrix_layout_combo = combo(
+            self.MATRIX_LAYOUTS,
+            "Column vectors: the convention of Picasso, NumPy and OpenCV.\n"
+            "Row vectors: the convention of MATLAB's affine2d and\n"
+            "projective2d (property T); the matrix is transposed.",
+        )
+        form.addRow("Layout:", self.matrix_layout_combo)
+        self.first_pixel_spin = QtWidgets.QDoubleSpinBox()
+        self.first_pixel_spin.setRange(-10.0, 10.0)
+        self.first_pixel_spin.setSingleStep(0.5)
+        self.first_pixel_spin.setDecimals(2)
+        self.first_pixel_spin.setSuffix(" px")
+        self.first_pixel_spin.setToolTip(
+            "The coordinate of the center of the first pixel in the\n"
+            "program the matrix comes from: 0 in Picasso and Python,\n"
+            "1 in MATLAB's image coordinates, 0.5 where the corner of the\n"
+            "image is the origin."
+        )
+        self.first_pixel_spin.valueChanged.connect(self._update_matrix_preview)
+        form.addRow("First pixel center:", self.first_pixel_spin)
+        self.matrix_pixelsize_spin = QtWidgets.QDoubleSpinBox()
+        self.matrix_pixelsize_spin.setRange(0.01, 1e6)
+        self.matrix_pixelsize_spin.setDecimals(2)
+        self.matrix_pixelsize_spin.setSuffix(" nm")
+        self.matrix_pixelsize_spin.setValue(_default_pixelsize(self.window))
+        self.matrix_pixelsize_spin.setToolTip(
+            "Camera pixel size, recorded in the calibration. Used to\n"
+            "convert a matrix in camera pixels or a first pixel center\n"
+            "other than 0 to nm."
+        )
+        self.matrix_pixelsize_spin.valueChanged.connect(
+            self._update_matrix_preview
+        )
+        form.addRow("Camera pixel size:", self.matrix_pixelsize_spin)
+        self.matrix_preview = QtWidgets.QLabel()
+        self.matrix_preview.setWordWrap(True)
+        self.matrix_preview.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        form.addRow("In Picasso:", self.matrix_preview)
+        self.matrix_edit.textChanged.connect(self._update_matrix_preview)
+        return box
+
+    @property
+    def source(self) -> str:
+        """``"fit"`` (from bead images) or ``"matrix"`` (entered)."""
+        return self.source_combo.currentData()
+
+    @property
+    def matrix_text(self) -> str:
+        return self.matrix_edit.toPlainText()
+
+    def matrix_kwargs(self) -> dict:
+        """How the entered matrix is to be read, as the keyword arguments
+        of ``localize.lateral_transform_from_matrix``."""
+        return {
+            "unit": self.matrix_unit_combo.currentData(),
+            "direction": self.matrix_direction_combo.currentData(),
+            "layout": self.matrix_layout_combo.currentData(),
+            "first_pixel_center": self.first_pixel_spin.value(),
+            "pixelsize": self.matrix_pixelsize_spin.value(),
+        }
+
+    def _update_source(self) -> None:
+        """Show only the widgets of the selected source."""
+        matrix = self.source == "matrix"
+        self.fit_box.setVisible(not matrix)
+        self.matrix_box.setVisible(matrix)
+        if matrix:
+            self.calibrate_button.setText("Save")
+            self.calibrate_button.setToolTip(
+                "Convert the matrix and append it to the calibration file."
+            )
+            self._update_matrix_preview()
+        else:
+            self.calibrate_button.setText("Calibrate")
+            self.calibrate_button.setToolTip(
+                "Fit the transform and append it to the calibration file.\n"
+                "The dialog stays open so the bead pairing can be inspected\n"
+                "on both images with 'Show'."
+            )
+        self.adjustSize()
+
+    def _update_matrix_preview(self) -> None:
+        """Describe the entered matrix as Picasso will apply it, or say why
+        it cannot be used."""
+        if self.source != "matrix":
+            return
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                calibration = localize.lateral_transform_from_matrix(
+                    self.matrix_text,
+                    calibration={},
+                    transform_type=self.transform_type,
+                    **self.matrix_kwargs(),
+                )
+        except ValueError as e:
+            self.matrix_preview.setText(str(e))
+            self.matrix_preview.setStyleSheet("color: #d62728;")
+            self.calibrate_button.setEnabled(False)
+            return
+        (entry,) = lib.lateral_transforms(calibration)
+        d = entry["Decomposition"]
+        text = (
+            f"{entry['Transform']['model']}, rotation "
+            f"{d['rotation_deg']:.4f}\u00b0, scale x {d['scale_x']:.5f} / "
+            f"y {d['scale_y']:.5f}, shear {d['shear_deg']:.4f}\u00b0, "
+            f"shift x {d['tx_nm']:.1f} / y {d['ty_nm']:.1f} nm"
+        )
+        if d.get("mirror"):
+            text += f", mirrored (flip {d['flip_axis']})"
+        if caught:
+            text += "\n" + str(caught[0].message)
+        self.matrix_preview.setText(text)
+        self.matrix_preview.setStyleSheet("color: #d62728;" if caught else "")
+        self.calibrate_button.setEnabled(True)
 
     @property
     def transform_type(self) -> str:
@@ -6547,8 +6749,8 @@ class ParametersDialog(lib.Dialog):
         load_spline_calib = QtWidgets.QPushButton("Load calibration")
         load_spline_calib.setToolTip(
             "Load a cubic-spline PSF calibration (.hdf5), built via\n"
-            "3D > Calibrate spline PSF. Used by the 'Experimental PSF\n"
-            "(cubic spline)' fit model."
+            "Calibration > Calibrate spline PSF. Used by the\n"
+            "'Experimental PSF (cubic spline)' fit model."
         )
         load_spline_calib.setAutoDefault(False)
         load_spline_calib.clicked.connect(self.load_spline_calib)
@@ -6766,7 +6968,7 @@ class ParametersDialog(lib.Dialog):
         affine_groupbox.setToolTip(
             "Corrections applied to the fitted x/y, typically a\n"
             "chromatic-aberration correction. Build one with\n"
-            "3D > Calibrate lateral transform and load it here.\n\n"
+            "Calibration > Calibrate lateral transform and load it here.\n\n"
             "Works with 2D and 3D fits alike. With astigmatic 3D fitting\n"
             "these are applied after the z fit, on top of any correction\n"
             "the 3D calibration carries - so keeping a correction in its\n"
@@ -7734,7 +7936,8 @@ class ParametersDialog(lib.Dialog):
                 "Load lateral correction",
                 "No affine corrections found in: "
                 + ", ".join(empty)
-                + ".\nBuild one with 3D > Calibrate lateral transform.",
+                + ".\nBuild one with Calibration > Calibrate lateral "
+                "transform.",
             )
         if already:
             QtWidgets.QMessageBox.warning(
@@ -10043,9 +10246,10 @@ class Window(QtWidgets.QMainWindow):
             "Calibrate lateral transform (astigmatism / chromatic)..."
         )
         calibrate_affine_action.setToolTip(
-            "Fit a lateral correction from two bead images and append\n"
-            "it to any calibration (Gaussian, spline, or a new\n"
-            "standalone lateral calibration). Several corrections stack\n"
+            "Fit a lateral correction from two bead images, or enter a\n"
+            "matrix from other software, and append it to any\n"
+            "calibration (Gaussian, spline, or a new standalone\n"
+            "lateral calibration). Several corrections stack\n"
             "and are applied one after another."
         )
         calibrate_affine_action.triggered.connect(self.calibrate_affine)
@@ -10204,6 +10408,9 @@ class Window(QtWidgets.QMainWindow):
         the result to the selected calibration file. Called when the
         affine-transform calibration dialog is accepted."""
         dialog = self._affine_dialog
+        if dialog.source == "matrix":
+            self._save_lateral_matrix(dialog)
+            return
         ref_path = dialog.reference_path
         target_path = dialog.target_path
         calib_path = dialog.calibration_path
@@ -10261,6 +10468,48 @@ class Window(QtWidgets.QMainWindow):
         self.affine_calibration_worker = worker
         self.status_bar.showMessage("Calibrating lateral transform ...")
         self._start_worker(worker)
+
+    def _save_lateral_matrix(self, dialog: CalibrateAffineDialog) -> None:
+        """Append the matrix entered in the lateral-transform dialog to the
+        selected calibration file. Instant, so it runs on the GUI thread."""
+        calib_path = dialog.calibration_path
+        if not calib_path:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Calibrate lateral transform",
+                "Select a calibration file, or 'New' to start one.",
+            )
+            return
+        kwargs = dialog.matrix_kwargs()
+        try:
+            # one from before Picasso 1.0 (camera pixels) is converted to
+            # nm with the pixel size entered in the dialog
+            calibration = (
+                io.load_any_calibration(
+                    calib_path, pixelsize=kwargs["pixelsize"]
+                )
+                if os.path.exists(calib_path)
+                else {}
+            )
+            with warnings.catch_warnings():
+                # the dialog's readout already shows the warning
+                warnings.simplefilter("ignore")
+                calibration = localize.lateral_transform_from_matrix(
+                    dialog.matrix_text,
+                    calibration=calibration,
+                    transform_type=dialog.transform_type,
+                    **kwargs,
+                )
+            io.save_any_calibration(calib_path, calibration)
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            QtWidgets.QMessageBox.warning(
+                self, "Calibrate lateral transform", str(e)
+            )
+            return
+        self.status_bar.showMessage(
+            f"{dialog.transform_type.capitalize()} correction appended to "
+            f"{os.path.basename(calib_path)}."
+        )
 
     def _on_affine_prompt_requested(
         self, callback, args_kwargs, holder: dict
@@ -15810,7 +16059,7 @@ class Window(QtWidgets.QMainWindow):
                     "Fit",
                     "Load a spline PSF calibration first (Experimental "
                     "PSF (spline) > Load calibration), or build one via "
-                    "3D > Calibrate spline PSF.",
+                    "Calibration > Calibrate spline PSF.",
                 )
                 return
             spline_calibration = dialog.spline_calibration
@@ -15951,7 +16200,7 @@ class Window(QtWidgets.QMainWindow):
                 "Spline PSF fit",
                 "Load a spline PSF calibration first (Experimental "
                 "PSF (spline) > Load calibration), or build one via "
-                "3D > Calibrate spline PSF.",
+                "Calibration > Calibrate spline PSF.",
             )
             return None
         if spline_calibration.get("model") == "spline-3d-multichannel":

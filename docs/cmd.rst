@@ -574,6 +574,69 @@ The beads are identified with the same arguments as in ``picasso localize``
      - none
      - Save the diagnostic figure to this path.
 
+.. _cmd-lateral-matrix:
+
+lateral-matrix
+--------------
+Store a lateral correction of ``x`` and ``y`` given as a matrix, e.g. one
+measured with another program, in a calibration (see
+:ref:`localize-lateral-entering-a-matrix`). The matrix is converted to
+Picasso's convention and stored like a fitted one.
+
+.. code-block:: bash
+
+   picasso lateral-matrix matrix (-c calibration | -o output) [options]
+
+``matrix`` is the matrix itself or a text file holding it: an affine
+(2 x 3 or 3 x 3) or a projective transform (3 x 3), rows separated by
+``;`` or line breaks. For example, a chromatic correction exported from
+MATLAB's ``affine2d`` in camera pixels:
+
+.. code-block:: bash
+
+   picasso lateral-matrix "1.0012 0.0021 0; -0.0019 1.0008 0; 2.31 -1.07 1" -l row --first-pixel-center 1 -u px -px 130 -o chromatic.yaml
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 20 55
+
+   * - Option
+     - Default
+     - Description
+   * - ``-t``, ``--type``
+     - ``chromatic``
+     - ``astigmatism`` or ``chromatic``: what the correction is for.
+   * - ``-u``, ``--unit``
+     - ``nm``
+     - ``nm`` or ``px``: the unit of the coordinates the matrix maps.
+       ``px`` needs ``--pixelsize``.
+   * - ``-d``, ``--direction``
+     - ``target_to_reference``
+     - Which way the matrix maps. A ``reference_to_target`` matrix is
+       inverted.
+   * - ``-l``, ``--layout``
+     - ``column``
+     - ``column``: ``[x' y' 1]^T = M [x y 1]^T`` (Picasso, NumPy, OpenCV);
+       ``row``: ``[x' y' 1] = [x y 1] M`` (MATLAB's ``affine2d`` and
+       ``projective2d``).
+   * - ``--first-pixel-center`` (float)
+     - ``0``
+     - The coordinate of the center of the first pixel, in camera pixels,
+       in the program the matrix comes from: 0 (Picasso, NumPy), 1
+       (MATLAB), 0.5 (image corner as origin). Other than 0 needs
+       ``--pixelsize``.
+   * - ``-px``, ``--pixelsize`` (float)
+     - none
+     - Camera pixel size (nm), recorded in the calibration.
+   * - ``-c``, ``--calibration`` (str)
+     - none
+     - An existing calibration (``.yaml`` or ``.hdf5``) to append the
+       correction to.
+   * - ``-o``, ``--output`` (str)
+     - ``--calibration``
+     - Where to write the calibration. Without ``--calibration``, a
+       standalone lateral calibration is written here.
+
 .. _cmd-render:
 
 render
