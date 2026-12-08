@@ -5,7 +5,7 @@ The logic of the estimation (spot selection, initial values, the
 symmetry bookkeeping of the global update, the likelihood derivatives) and
 its wiring into ``localize``, the command line and the GUI are tested
 without VectorFit. The tests that evaluate the model need VectorFit
-bindings with ``Fitter.evaluate`` (vectorfit-py 0.4.0) and are skipped
+bindings with ``Fitter.evaluate`` (vectorfit-py 0.5.0) and are skipped
 without them.
 
 :author: Thomas Bonte, 2026
@@ -37,7 +37,7 @@ def _estimation_supported() -> bool:
 requires_evaluate = pytest.mark.skipif(
     not _estimation_supported(),
     reason="needs VectorFit bindings with Fitter.evaluate (vectorfit-py "
-    ">= 0.4.0)",
+    ">= 0.5.0)",
 )
 
 
@@ -410,7 +410,7 @@ def test_check_supported_needs_evaluate(monkeypatch):
         Fitter=type("Fitter", (), {}), __version__="0.3.2"
     )
     monkeypatch.setattr(vectorfit, "_import_vectorfit", lambda: fake)
-    with pytest.raises(ImportError, match="0.4.0"):
+    with pytest.raises(ImportError, match="0.5.0"):
         va.check_supported()
 
 
@@ -595,7 +595,7 @@ class TestLocalizeWiring:
         self, monkeypatch, movie
     ):
         def unsupported():
-            raise ImportError("needs vectorfit-py 0.4.0")
+            raise ImportError("needs vectorfit-py 0.5.0")
 
         monkeypatch.setattr(va, "check_supported", unsupported)
         monkeypatch.setattr(
@@ -603,7 +603,7 @@ class TestLocalizeWiring:
             "get_spots",
             lambda *args, **kwargs: pytest.fail("spots were cut"),
         )
-        with pytest.raises(ImportError, match="0.4.0"):
+        with pytest.raises(ImportError, match="0.5.0"):
             localize.fit(
                 movie,
                 camera_info={

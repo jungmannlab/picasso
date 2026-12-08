@@ -492,7 +492,7 @@ def check_supported() -> None:
     ) or not hasattr(vectorfit_py, "doubleView5D"):
         raise ImportError(
             "Estimating aberrations needs a VectorFit version with "
-            "Fitter.evaluate and Fitter.set_theta (vectorfit-py 0.4.0 or "
+            "Fitter.evaluate and Fitter.set_theta (vectorfit-py 0.5.0 or "
             f"newer); the installed one is {vectorfit_py.__version__}."
         )
 

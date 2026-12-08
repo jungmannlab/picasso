@@ -38,6 +38,7 @@ Which installer should I use?
   NVIDIA graphics card. *CUDA13* needs a Turing or newer GPU and a driver
   of version 580 or newer; otherwise, use *CUDA12*.
   :ref:`installation-check-cuda` shows how to check your GPU and
+  driver. GPU
   rendering in Render works with all editions. The editions install to
   ``C:\Picasso``, ``C:\Picasso-CUDA12`` and ``C:\Picasso-CUDA13`` and can be
   installed side by side.
