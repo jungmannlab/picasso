@@ -37,9 +37,9 @@ Which installer should I use?
   ``vectorfit-gpu``) and support plugins that rely on CUDA, and need an
   NVIDIA graphics card. *CUDA13* needs a Turing or newer GPU and a driver
   of version 580 or newer; otherwise, use *CUDA12*.
-  :ref:`installation-check-cuda` shows how to check your GPU and
-  driver. GPU
-  rendering in Render works with all editions. The editions install to
+  :ref:`Which CUDA build does my PC support? <installation-check-cuda>`
+  shows how to check your GPU and driver. GPU rendering in Render works
+  with all editions. The editions install to
   ``C:\Picasso``, ``C:\Picasso-CUDA12`` and ``C:\Picasso-CUDA13`` and can be
   installed side by side.
 - **macOS:** the one-click installer runs on Apple Silicon (M1 and later)
@@ -49,6 +49,8 @@ Which installer should I use?
   :ref:`faq-python-315`).
 
 See :doc:`getting-started/installation`.
+
+.. _faq-macos-warning:
 
 macOS says it cannot check Picasso for malicious software
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
