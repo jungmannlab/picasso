@@ -355,6 +355,33 @@ def test_play_hands_the_task_to_the_game(qt_offscreen, parent, game_offered):
     window.close()
 
 
+def test_play_from_a_view_that_shadows_window(qt_offscreen, game_offered):
+    """Render's views hold their main window in a ``window`` attribute,
+    which shadows ``QWidget.window``; Play must still find the window."""
+    from picasso.gui import minigame
+
+    class View(QtWidgets.QLabel):
+        def __init__(self, window):
+            super().__init__(window)
+            self.window = window  # as Render's View
+
+    main = QtWidgets.QMainWindow()
+    view = View(main)
+    main.setCentralWidget(view)
+    main.show()
+    release = threading.Event()
+    task = _blocked_task(view, release)
+    task.dialog.show()
+    task.dialog.play_requested.emit()  # as Play was clicked
+    window = minigame.game_window()
+    assert window is not None and window.isVisible()
+    assert task.game_link.window is main
+    release.set()
+    _wait_until(qt_offscreen, lambda: not task.is_running())
+    window.close()
+    main.close()
+
+
 def test_a_finished_task_leaves_the_game_open(
     qt_offscreen, parent, game_offered
 ):

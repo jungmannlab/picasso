@@ -19557,6 +19557,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         dy, dx : float
             Relative displacement of the viewport in y/x axis.
         """
+        if self.viewport is None:  # nothing shown yet
+            return
         viewport_height, viewport_width = render.viewport_size(self.viewport)
         x_move = dx * viewport_width
         y_move = dy * viewport_height
@@ -22591,6 +22593,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             Cursor's position on the screen. If None, zooming is
             centered around viewport's center. Default is None.
         """
+        if self.viewport is None:  # nothing shown yet
+            return
         new_viewport = render.zoom_viewport(
             self.viewport, factor, cursor_position
         )

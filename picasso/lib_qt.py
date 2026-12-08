@@ -2399,7 +2399,13 @@ class Task(QtCore.QObject):
         if not self.is_running():
             return
         if self.game_link is None:
-            window = self._parent.window() if self._parent else None
+            # QWidget.window: views (e.g. Render's) shadow it with an
+            # attribute holding their main window
+            window = (
+                QtWidgets.QWidget.window(self._parent)
+                if self._parent
+                else None
+            )
             link = minigame.TaskLink(
                 self.description, window=window, cancel=self._cancel_from_game
             )
