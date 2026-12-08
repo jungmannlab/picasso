@@ -32,10 +32,6 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
         7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
         of version 580 or newer.
 
-      Both CUDA builds also fit vectorial PSFs on the GPU (VectorFit,
-      ``vectorfit-gpu``, on a GPU of compute capability 6.0 or higher); the
-      default build fits them on the CPU.
-
       All builds render on the graphics card in Render (via ``wgpu``, any
       vendor). Choose a CUDA build only if you have a compatible NVIDIA GPU
       and want the accelerated tools: CUDA13 if your GPU and driver support

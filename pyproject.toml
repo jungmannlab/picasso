@@ -161,8 +161,7 @@ installer_base = [
 # CPU build (also used for the macOS installer)
 installer = [
     "picassosr[installer_base]",
-    # VectorFit's CPU build (the CUDA editions have its GPU build). No
-    # macOS wheels.
+    # VectorFit's CPU build. No macOS wheels.
     "vectorfit-py==0.4.0; sys_platform=='win32' or sys_platform=='linux'",
 ]
 # CUDA 12 build (create_installer_windows_cuda12.bat): the CPU installer

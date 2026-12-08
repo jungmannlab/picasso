@@ -62,6 +62,8 @@ VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. T
    pip install picassosr[vectorfit-gpu]
 
 The GPU build (vectorfit-py-cu12) is built with CUDA 12 and brings its own CUDA runtime, so it needs an NVIDIA driver of version **525 or newer** (any driver that supports CUDA 12 or 13) and a GPU of compute capability **6.0** (Pascal, e.g., GTX 10xx) or higher. On GPUs newer than the Ampere and Ada generations (compute capability 9.0 and higher: Hopper, Blackwell), the driver compiles VectorFit's GPU code for the GPU, which needs a driver that supports CUDA 12.5 or newer (version 555 or newer). ``nvidia-smi`` shows the driver version, the highest CUDA version it supports and the compute capability, see :ref:`installation-check-cuda`.
+
+
 Both builds install the same Python module, so install **one or the other**: with both installed, the one installed last is used, and uninstalling either one removes the other's files too. To switch from the CPU build to the GPU build, uninstall both, then install the GPU build:
 
 .. code-block:: bash

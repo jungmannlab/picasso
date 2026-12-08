@@ -136,9 +136,8 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #: - "Aberration estimation max global iterations": most iterations of
 #:   one global update, at least 2: the first one evaluates the starting
 #:   aberrations, each further one tries a step. Its tolerance, and the
-#:   tolerance and most
-#:   iterations of the fits of the spots, are the fit's own convergence
-#:   criterion and maximum number of iterations.
+#:   tolerance and most iterations of the fits of the spots, are the fit's
+#:   own convergence criterion and maximum number of iterations.
 DEFAULT_PARAMETERS = {
     "Fit model": "2D",
     "Wavelength": 680.0,

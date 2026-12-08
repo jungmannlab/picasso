@@ -4785,7 +4785,7 @@ def fit(
           "Spherical aberration" (Z_4^0): fixed primary aberrations in
           nm, default 0;
         - "Discard outliers": drop the spots VectorFit flags as outliers,
-          default True.
+          default True;
         - "Mirror z after fitting": multiply the fitted ``z`` by -1
           (3D model only), default False. The model cannot tell ``z``
           from ``-z`` together with the opposite astigmatism and spherical

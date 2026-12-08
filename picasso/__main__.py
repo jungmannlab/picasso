@@ -2511,14 +2511,14 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
             "refractive index of the cover slip (default 1.525)",
         ),
         (
+            "--vf-n-immersion",
+            "refractive index of the immersion fluid (default 1.515)",
+        ),
+        (
             "--vf-n-immersion-nominal",
             "refractive index of the immersion fluid the objective is "
             "designed for, e.g. 1.52 for an oil objective used with water "
             "(default: --vf-n-immersion)",
-        ),
-        (
-            "--vf-n-immersion",
-            "refractive index of the immersion fluid (default 1.515)",
         ),
         (
             "--vf-vertical-astigmatism",

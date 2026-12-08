@@ -52,7 +52,7 @@ REM                              DLLs (delvewheel-vendored msvcp140); without th
 REM                              the app fails with "DLL load failed while
 REM                              importing runtime".
 REM   --hidden-import vectorfit_py : VectorFit (GPU build, as in the CUDA 13
-REM                              edition) is imported dynamically;
+REM                              installer) is imported dynamically;
 REM                              hook-vectorfit_py.py adds its extension,
 REM                              metadata and vectorfit_py_cu12.libs DLLs.
 REM Note: numba-cuda redirects "numba.cuda" to its own target via a
