@@ -80,6 +80,8 @@ __all__ = [
     "frc",
     "frc_rois",
     "plot_frc",
+    "FRC_MAX_IMAGE_SIZE",
+    "FRCImageTooLargeError",
     "decorrelation",
     "plot_decorrelation",
     # spatial analysis
@@ -647,8 +649,7 @@ def pick_similar(
         )
     if picks is None:
         raise ValueError(
-            "Pick similar needs seed picks, or n_locs_range and/or "
-            "rmsd_range."
+            "Pick similar needs seed picks, or n_locs_range and/or rmsd_range."
         )
     pick_shape, pick_size = _pick_similar_shape_and_size(
         picks, pick_shape, pick_size
@@ -867,6 +868,13 @@ def structure_classes(
     ValueError
         If there are fewer than 2 candidates.
 
+    References
+    ----------
+    Ankerst, M., Breunig, M. M., Kriegel, H.-P. & Sander, J. OPTICS:
+    ordering points to identify the clustering structure. ACM SIGMOD Rec
+    28, 49-60 (1999).
+    https://doi.org/10.1145/304181.304187
+
     Examples
     --------
     >>> candidates = postprocess.pick_similar_candidates(
@@ -1031,13 +1039,13 @@ def _validate_pick_similar_args(
 ) -> None:
     """Validate ``pick_similar``'s shape/size/spacing arguments."""
     _valid_shapes = ("Circle", "Rectangle", "Square", "Box")
-    assert (
-        pick_shape in _valid_shapes
-    ), f"Invalid pick shape: {pick_shape}. Choose one of {_valid_shapes}."
+    assert pick_shape in _valid_shapes, (
+        f"Invalid pick shape: {pick_shape}. Choose one of {_valid_shapes}."
+    )
     if pick_shape != "Box":
-        assert isinstance(
-            pick_size, (int, float)
-        ), "pick_size must be a number."
+        assert isinstance(pick_size, (int, float)), (
+            "pick_size must be a number."
+        )
     if grid_spacing is not None and pick_shape != "Rectangle":
         raise ValueError(
             "grid_spacing is only supported for rectangular picks."
@@ -1136,18 +1144,25 @@ def _pick_similar_circular(
                 index_blocks[7],
             )
             pick_locs_xy = lib.locs_in_circle(x, y, block_locs_xy, r)
-        n_locs.append(pick_locs_xy.shape[1])
+        n = pick_locs_xy.shape[1]
+        if n < 2:
+            warnings.warn(
+                f"Pick at ({x:.2f}, {y:.2f}) contains fewer than 2 "
+                "localizations and is ignored when calculating the "
+                "similarity criteria."
+            )
+            continue
+        n_locs.append(n)
         rmsd.append(lib.rmsd_at_com(pick_locs_xy))
+    if not n_locs:
+        raise ValueError(
+            "None of the picks contains enough localizations to define "
+            "the similarity criteria."
+        )
 
     # calculate min and max n_locs and rmsd for picking similar
-    mean_n_locs = np.mean(n_locs)
-    mean_rmsd = np.mean(rmsd)
-    std_n_locs = np.std(n_locs)
-    std_rmsd = np.std(rmsd)
-    min_n_locs = max(2, mean_n_locs - std_range * std_n_locs)
-    max_n_locs = mean_n_locs + std_range * std_n_locs
-    min_rmsd = mean_rmsd - std_range * std_rmsd
-    max_rmsd = mean_rmsd + std_range * std_rmsd
+    min_n_locs, max_n_locs = _similarity_window(n_locs, std_range, minimum=2)
+    min_rmsd, max_rmsd = _similarity_window(rmsd, std_range)
 
     # x, y coordinates of found regions:
     x_similar = np.array([_[0] for _ in picks], dtype=np.float64)
@@ -2890,8 +2905,7 @@ def nena(
 ) -> tuple[dict, float]:
     """Calculate NeNA - experimental estimate of localization
     precision. Please refer to the original paper for details:
-    Endesfelder, et al. Histochemistry and Cell Biology, 2014.
-    DOI: 10.1007/s00418-014-1192-3.
+    Endesfelder et al. (2014).
 
     Parameters
     ----------
@@ -2913,6 +2927,14 @@ def nena(
         fit and fitted parameters.
     s : float
         Estimated localization precision in nm.
+
+    References
+    ----------
+    Endesfelder, U., Malkusch, S., Fricke, F. & Heilemann, M. A simple
+    method to estimate the average localization precision of a
+    single-molecule localization microscopy experiment. Histochem Cell
+    Biol 141, 629-638 (2014).
+    https://doi.org/10.1007/s00418-014-1192-3
     """
     with lib.tracked_progress(
         progress, "Calculating NeNA", unit="loc"
@@ -3152,6 +3174,245 @@ def _fill_dnfl(
                         dnfl[bin] += 1
 
 
+#: Largest side length (pixels) of the images that ``frc`` and
+#: ``frc_rois`` render by default. Memory grows with the square of it.
+FRC_MAX_IMAGE_SIZE = 16384
+
+
+class FRCImageTooLargeError(ValueError):
+    """The images of ``frc`` would be larger than ``max_image_size``
+    pixels on a side.
+
+    Attributes
+    ----------
+    image_size : float
+        Side length (pixels) the images would have.
+    max_image_size : int
+        Largest side length (pixels) allowed.
+    bin_size : float
+        Pixel size (nm) of the images, half the localization precision.
+    """
+
+    def __init__(
+        self, image_size: float, max_image_size: int, bin_size: float
+    ) -> None:
+        self.image_size = image_size
+        self.max_image_size = max_image_size
+        self.bin_size = bin_size
+        super().__init__(
+            f"The FRC images would be {image_size:,.0f} x "
+            f"{image_size:,.0f} pixels (bin size {bin_size:.2f} nm, half "
+            f"the localization precision), more than max_image_size = "
+            f"{max_image_size:,} pixels on a side, and may not fit into "
+            "memory. Use a smaller viewport or ROI, or raise "
+            "max_image_size."
+        )
+
+
+def _check_frc_image_size(
+    side_length: float, lp: float, max_image_size: int | None
+) -> None:
+    """Raise ``FRCImageTooLargeError`` if a square of ``side_length``
+    (nm) rendered with a bin size of ``lp / 2`` (nm) is larger than
+    ``max_image_size`` pixels on a side (None: no limit)."""
+    bin_size = lp / 2
+    image_size = side_length / bin_size
+    if max_image_size is not None and image_size > max_image_size:
+        raise FRCImageTooLargeError(image_size, max_image_size, bin_size)
+
+
+def _is_linked(locs: pd.DataFrame) -> bool:
+    """Whether ``locs`` are linked binding events (see ``link``), i.e.,
+    have the columns ``len`` and ``n``."""
+    return len(locs) > 0 and {"len", "n"}.issubset(locs.columns)
+
+
+def _to_link(locs: pd.DataFrame) -> bool:
+    """Whether the resolution estimates (``frc``, ``frc_rois``,
+    ``decorrelation``) link ``locs``: not if they are linked already,
+    and not, with a warning, if they lack the columns ``link`` needs."""
+    if _is_linked(locs):
+        return False
+    missing = sorted({"frame", "lpx", "lpy"} - set(locs.columns))
+    if missing:
+        warnings.warn(
+            f"The localizations have no {', '.join(missing)} and cannot be"
+            " linked into binding events. The localizations of one binding"
+            " event may make the resolution appear better than it is.",
+            UserWarning,
+            stacklevel=3,  # the caller of frc, frc_rois or decorrelation
+        )
+        return False
+    return True
+
+
+def _frc_precision(
+    locs: pd.DataFrame,
+    info: list[dict],
+    lp: float | None,
+    linked: bool,
+    progress: lib.Progress | None = None,
+) -> tuple[float, float | None, float | None]:
+    """Localization precision that sets the bin size of the FRC images.
+
+    ``lp`` if given; otherwise NeNA of unlinked ``locs`` and, if that
+    fails or ``locs`` are linked, the median of ``lpx`` and ``lpy``.
+
+    Returns
+    -------
+    lp : float
+        Localization precision (nm).
+    found_nena : float or None
+        NeNA (nm) if calculated successfully here, None otherwise.
+    median_lp : float or None
+        Median of ``lpx`` and ``lpy`` (nm), None if not available or
+        not needed (``lp`` given and ``locs`` linked).
+
+    Raises
+    ------
+    ValueError
+        If no valid positive precision can be determined.
+    """
+    # median localization precision, needed for linking (r_max) or as a
+    # fallback for lp
+    median_lp = _median_lp(locs) if not linked or lp is None else None
+
+    found_nena = None
+    if lp is None:
+        if not linked:  # NeNA needs unlinked localizations
+            try:
+                nena_lp = nena(locs, info, progress=progress)[1]
+            except RuntimeError:  # the fit failed
+                nena_lp = None
+            if nena_lp is not None and np.isfinite(nena_lp) and nena_lp > 0:
+                found_nena = lp = float(nena_lp)
+        if lp is None:
+            lp = median_lp
+    else:
+        lp = float(lp)
+
+    if lp is None or not np.isfinite(lp) or lp <= 0:
+        raise ValueError(
+            "Cannot determine a valid positive localization precision "
+            "'lp'. Pass 'lp' explicitly or ensure valid 'lpx' and 'lpy' "
+            "values are available."
+        )
+    return lp, found_nena, median_lp
+
+
+def _frc_lp_from_bin_size(
+    lp: float | None, bin_size: float | None
+) -> float | None:
+    """``lp`` for the ``bin_size`` (nm) of ``frc`` and ``frc_rois``:
+    ``2 * bin_size`` if given, ``lp`` otherwise.
+
+    Raises
+    ------
+    ValueError
+        If both are given or ``bin_size`` is not a finite positive
+        distance.
+    """
+    if bin_size is None:
+        return lp
+    if lp is not None:
+        raise ValueError("Pass either 'lp' or 'bin_size', not both.")
+    bin_size = float(bin_size)
+    if not np.isfinite(bin_size) or bin_size <= 0:
+        raise ValueError("'bin_size' must be a finite positive distance.")
+    return 2 * bin_size
+
+
+def _median_lp(locs: pd.DataFrame) -> float | None:
+    """Mean of the medians of ``lpx`` and ``lpy`` (nm), None if they
+    are missing or not finite and positive."""
+    if not {"lpx", "lpy"}.issubset(locs.columns) or not len(locs):
+        return None
+    with warnings.catch_warnings():  # all-NaN columns
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = float(
+            np.nanmean([np.nanmedian(locs["lpx"]), np.nanmedian(locs["lpy"])])
+        )
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _link_near(
+    locs: pd.DataFrame,
+    info: list[dict],
+    viewport: tuple[tuple[float, float], tuple[float, float]],
+    r_max: float,
+    max_dark_time: int,
+    progress: lib.Progress,
+) -> pd.DataFrame:
+    """Link the localizations within a margin of 10 x ``r_max`` (nm)
+    around ``viewport``, so that binding events crossing its border are
+    complete, for the resolution estimates (``frc``, ``decorrelation``).
+    Reports the phase "Linking localizations" to ``progress``.
+
+    Ambiguous event lengths are kept: the resolution only needs one
+    position estimate per binding event, not its complete length.
+    """
+    (y_min, x_min), (y_max, x_max) = viewport
+    margin = 10.0 * r_max
+    in_region = (
+        (locs["x"] > x_min - margin)
+        & (locs["y"] > y_min - margin)
+        & (locs["x"] < x_max + margin)
+        & (locs["y"] < y_max + margin)
+    )
+    n_locs = int(in_region.sum())
+    lib.start_phase(progress, "Linking localizations", n_locs, unit="loc")
+    progress.set_value(0)
+    linked_locs, _ = link(
+        locs.loc[in_region],
+        info,
+        r_max=r_max,
+        max_dark_time=max_dark_time,
+        remove_ambiguous_lengths=False,
+    )
+    progress.set_value(n_locs)
+    return linked_locs
+
+
+def _link_r_max(
+    r_max: float | Literal["auto"], median_lp: float | None
+) -> float:
+    """Linking distance (nm) of ``frc``, ``frc_rois`` and
+    ``decorrelation``: 3 x
+    ``median_lp`` for ``"auto"``, else ``r_max``, with a warning if it
+    is smaller than ``median_lp``.
+
+    Raises
+    ------
+    ValueError
+        If ``r_max`` is an unknown option, ``"auto"`` without a median
+        precision, or not a finite positive distance.
+    """
+    if isinstance(r_max, str):
+        if r_max != "auto":
+            raise ValueError(f"Unsupported r_max option: {r_max!r}")
+        if median_lp is None:
+            raise ValueError(
+                "Cannot determine a valid median localization precision "
+                "for automatic linking. Ensure valid 'lpx' and 'lpy' "
+                "values are available, or pass 'r_max' explicitly."
+            )
+        return 3.0 * median_lp
+
+    resolved = float(r_max)
+    if not np.isfinite(resolved) or resolved <= 0:
+        raise ValueError("'r_max' must be a finite positive distance.")
+    if median_lp is not None and resolved < median_lp:
+        warnings.warn(
+            f"'r_max' ({resolved:.2f} nm) is smaller than the median "
+            f"localization precision ({median_lp:.2f} nm). This may "
+            "prevent correct linking of localizations belonging to the "
+            "same emitter.",
+            UserWarning,
+            stacklevel=3,  # the caller of frc, frc_rois or decorrelation
+        )
+    return resolved
+
+
 def plot_frc(
     frc_result: dict,
     fig: plt.Figure = None,
@@ -3208,11 +3469,15 @@ def frc(
     viewport: tuple[tuple[float, float], tuple[float, float]],
     random_seed: int = 42,
     lp: float | None = None,
-    max_image_size: int | None = 16384,
+    bin_size: float | None = None,
+    max_image_size: int | None = FRC_MAX_IMAGE_SIZE,
+    r_max: float | Literal["auto"] = "auto",
+    max_dark_time: int = 3,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> dict:
     """Calculate the Fourier Ring Correlation (FRC) resolution.
 
-    See Nieuwenhuizen et al., Nat. Methods 10, 557–562 (2013).
+    See Nieuwenhuizen et al. (2013).
 
     Parameters
     ----------
@@ -3229,82 +3494,141 @@ def frc(
     lp : float or None, optional
         Localization precision (nm) that sets the bin size of the
         rendered images (``lp / 2``). If None (default), NeNA of
-        ``locs`` is used.
+        ``locs`` is used; the median of ``lpx`` and ``lpy`` if the NeNA
+        fit fails or ``locs`` are already linked.
+    bin_size : float or None, optional
+        Pixel size (nm) of the rendered images, in place of ``lp / 2``
+        (NeNA is then not calculated). Pass either ``lp`` or
+        ``bin_size``. Default is None.
     max_image_size : int or None, optional
         Largest side length (pixels) of the rendered images. A larger
-        (square) viewport raises a ValueError instead of rendering
-        images that may not fit into memory, which grows with the
-        square of the side length. None renders any size. Default is
-        16384.
+        (square) viewport raises ``FRCImageTooLargeError`` (a
+        ValueError) instead of rendering images that may not fit into
+        memory, which grows with the square of the side length. None
+        renders any size. Default is ``FRC_MAX_IMAGE_SIZE`` (16384).
+    r_max : float or {'auto'}, optional
+        Maximum distance (nm) for linking unlinked localizations across
+        frames prior to splitting. If 'auto', set to 3.0 * median lp
+        (in nm) calculated from lpx and lpy. An explicit value overrides
+        this default. A UserWarning is issued if the explicit value is
+        smaller than median lp, when available. Default is 'auto'.
+    max_dark_time : int, optional
+        Maximum number of dark frames bridged when linking
+        localizations. Default is 3.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``. Reports
+        "Calculating NeNA" when required, "Linking localizations" when
+        linking is required, and "Calculating FRC". Default is None.
 
     Returns
     -------
     frc_result : dict
         Dictionary with keys "frc_curve", "frc_curve_smooth",
         "frequencies" (for spatial frequencies probed (nm^-1)),
-        "resolution" (estimated resolution in nm) and "images"
-        (2 grayscale images rendered and masked).
+        "resolution" (estimated resolution in nm), "images"
+        (2 grayscale images rendered and masked), "lp" (nm, the
+        localization precision that set the bin size), "bin_size" (nm,
+        the pixel size of the images, ``lp / 2``) and "nena" (nm,
+        the NeNA calculated here; None if ``lp`` was given, the
+        localizations were already linked or the NeNA fit failed and
+        ``lp`` is the median of ``lpx`` and ``lpy``).
 
     Raises
     ------
+    FRCImageTooLargeError
+        If the rendered images would be larger than ``max_image_size``
+        pixels on a side.
     ValueError
-        If the rendered images would be larger than
-        ``max_image_size`` pixels on a side.
+        If a valid localization precision cannot be determined.
+
+    References
+    ----------
+    Nieuwenhuizen, R. P. J. et al. Measuring image resolution in optical
+    nanoscopy. Nat Methods 10, 557-562 (2013).
+    https://doi.org/10.1038/nmeth.2448
     """
-    if lp is None:
-        lp = nena(locs, info)[1]
-    # correct for the viewport to be square
-    viewport_width = viewport[1][1] - viewport[0][1]
-    viewport_height = viewport[1][0] - viewport[0][0]
-    if viewport_width < viewport_height:
-        y_center = 0.5 * (viewport[0][0] + viewport[1][0])
-        y_min = y_center - viewport_width / 2
-        y_max = y_center + viewport_width / 2
-        viewport = ((y_min, viewport[0][1]), (y_max, viewport[1][1]))
-    elif viewport_height < viewport_width:
-        x_center = 0.5 * (viewport[0][1] + viewport[1][1])
-        x_min = x_center - viewport_height / 2
-        x_max = x_center + viewport_height / 2
-        viewport = ((viewport[0][0], x_min), (viewport[1][0], x_max))
+    lp = _frc_lp_from_bin_size(lp, bin_size)
+    already_linked = _is_linked(locs)
+    to_link = _to_link(locs)
+    if lp is None and not already_linked:
+        first_phase = "Calculating NeNA"
+    elif to_link:
+        first_phase = "Linking localizations"
+    else:
+        first_phase = "Calculating FRC"
 
-    # select the locs within the viewport
-    (y_min, x_min), (y_max, x_max) = viewport
-    image_size = (x_max - x_min) / (lp / 2)
-    if max_image_size is not None and image_size > max_image_size:
-        raise ValueError(
-            f"The FRC images would be {image_size:,.0f} x "
-            f"{image_size:,.0f} pixels (bin size {lp / 2:.2f} nm, half "
-            f"the localization precision), more than max_image_size = "
-            f"{max_image_size:,} pixels on a side, and may not fit into "
-            "memory. Use a smaller viewport (e.g., frc_rois for the whole "
-            "field of view) or raise max_image_size."
+    with lib.tracked_progress(progress, first_phase, unit="loc") as progress:
+        lp, found_nena, median_lp = _frc_precision(
+            locs, info, lp, already_linked, progress=progress
         )
-    in_view = (
-        (locs["x"] > x_min)
-        & (locs["y"] > y_min)
-        & (locs["x"] < x_max)
-        & (locs["y"] < y_max)
-    )
-    locs = locs.loc[in_view]
 
-    np.random.seed(random_seed)
-    # split locs randomly into two halves
-    r_idx = np.random.permutation(len(locs))
-    locs1 = locs.iloc[r_idx[: len(r_idx) // 2]]
-    locs2 = locs.iloc[r_idx[len(r_idx) // 2 :]]
-    # run FRC
-    frc_curve, frc_curve_smooth, frequencies, resolution, images = _frc(
-        locs1, locs2, info, lp, viewport
-    )
-    # smooth the FRC curve and summarize findings
-    frc_result = {
+        # Correct the viewport to be square before selecting
+        # localizations.
+        viewport_width = viewport[1][1] - viewport[0][1]
+        viewport_height = viewport[1][0] - viewport[0][0]
+
+        if viewport_width < viewport_height:
+            y_center = 0.5 * (viewport[0][0] + viewport[1][0])
+            y_min = y_center - viewport_width / 2
+            y_max = y_center + viewport_width / 2
+            viewport = ((y_min, viewport[0][1]), (y_max, viewport[1][1]))
+
+        elif viewport_height < viewport_width:
+            x_center = 0.5 * (viewport[0][1] + viewport[1][1])
+            x_min = x_center - viewport_height / 2
+            x_max = x_center + viewport_height / 2
+            viewport = ((viewport[0][0], x_min), (viewport[1][0], x_max))
+
+        (y_min, x_min), (y_max, x_max) = viewport
+
+        # Validate image size before linking to fail early.
+        _check_frc_image_size(x_max - x_min, lp, max_image_size)
+
+        # Link only localizations near the requested viewport.
+        if to_link:
+            locs = _link_near(
+                locs,
+                info,
+                viewport,
+                _link_r_max(r_max, median_lp),
+                max_dark_time,
+                progress,
+            )
+
+        lib.start_phase(progress, "Calculating FRC", 1, unit="image pair")
+        progress.set_value(0)
+
+        # Keep only localizations within the original square viewport.
+        in_view = (
+            (locs["x"] > x_min)
+            & (locs["y"] > y_min)
+            & (locs["x"] < x_max)
+            & (locs["y"] < y_max)
+        )
+        locs = locs.loc[in_view]
+
+        # Split locs randomly into two halves using a local RNG.
+        rng = np.random.default_rng(random_seed)
+        r_idx = rng.permutation(len(locs))
+        locs1 = locs.iloc[r_idx[: len(r_idx) // 2]]
+        locs2 = locs.iloc[r_idx[len(r_idx) // 2 :]]
+
+        # Run FRC.
+        frc_curve, frc_curve_smooth, frequencies, resolution, images = _frc(
+            locs1, locs2, info, lp, viewport
+        )
+        progress.set_value(1)
+
+    return {
         "frc_curve": frc_curve,
         "frc_curve_smooth": frc_curve_smooth,
         "frequencies": frequencies,
         "resolution": resolution,
         "images": images,
+        "lp": lp,
+        "bin_size": lp / 2,
+        "nena": found_nena,
     }
-    return frc_result
 
 
 def frc_rois(
@@ -3317,16 +3641,28 @@ def frc_rois(
     min_locs: int = 1000,
     random_seed: int = 42,
     lp: float | None = None,
+    bin_size: float | None = None,
+    r_max: float | Literal["auto"] = "auto",
+    max_dark_time: int = 3,
+    max_image_size: int | None = FRC_MAX_IMAGE_SIZE,
     progress: lib.Progress | Literal["console"] | None = None,
 ) -> dict:
     """Calculate the FRC resolution in several random ROIs.
 
     Places up to ``n_rois`` non-overlapping square ROIs in ``viewport``
-    (see ``lib.select_frc_rois``) and runs ``frc`` in each of them. The
-    image bin size is set by the NeNA of all ``locs``, computed once
-    (unless given as ``lp``), so that the ROIs are comparable. The
-    spread of the resolutions across ROIs estimates the uncertainty of
-    the FRC resolution.
+    (see ``lib.select_frc_rois``) and runs ``frc`` in each of them.
+
+    Localization precision is estimated once from the full dataset.
+    NeNA is used for unlinked localizations, with the median of ``lpx``
+    and ``lpy`` as a fallback. For already-linked localizations, the
+    median of ``lpx`` and ``lpy`` is used instead.
+
+    If linking is required, the full localization dataset is linked
+    once before selecting and analyzing the ROIs. This ensures that
+    each ROI uses the same linked localization list.
+
+    The spread of the resolutions across ROIs estimates the
+    uncertainty of the FRC resolution.
 
     Parameters
     ----------
@@ -3344,30 +3680,64 @@ def frc_rois(
     min_locs : int, optional
         Minimum number of localizations per ROI. Default is 1000.
     random_seed : int, optional
-        Random seed for the ROI placement and the splitting into
-        halves. Default is 42.
+        Random seed for the ROI placement and splitting into halves.
+        Default is 42.
     lp : float or None, optional
         Localization precision (nm) that sets the bin size of the
-        rendered images (``lp / 2``), e.g. a NeNA calculated before. If
-        None (default), NeNA of ``locs`` is calculated.
+        rendered images (``lp / 2``). If None (default), NeNA of
+        ``locs`` is used; the median of ``lpx`` and ``lpy`` if the NeNA
+        fit fails or ``locs`` are already linked.
+    bin_size : float or None, optional
+        Pixel size (nm) of the rendered images, in place of ``lp / 2``
+        (NeNA is then not calculated). Pass either ``lp`` or
+        ``bin_size``. Default is None.
+    r_max : float or {'auto'}, optional
+        Maximum distance (nm) for linking unlinked localizations across
+        frames. If ``'auto'``, set to ``3.0 * median_lp`` calculated
+        from ``lpx`` and ``lpy``. An explicit value overrides this
+        default. A UserWarning is issued if the explicit value is
+        smaller than median lp. Default is ``'auto'``.
+    max_dark_time : int, optional
+        Maximum number of dark frames bridged when linking
+        localizations. Default is 3.
+    max_image_size : int or None, optional
+        Largest side length (pixels) of the images rendered in each ROI
+        (``roi_size / (lp / 2)``), checked once before linking and the
+        FRC. None renders any size. Default is ``FRC_MAX_IMAGE_SIZE``
+        (16384).
     progress : lib.Progress, "console" or None, optional
-        Progress tracker, see ``picasso.lib.Progress``: e.g. a
-        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
-        or None for no reporting. Reports "Calculating NeNA" over the
-        localizations (unless ``lp`` is given), then "Calculating FRC"
-        over the ROIs. Default is None.
+        Progress tracker. Reports "Calculating NeNA" when required,
+        "Linking localizations" when linking is required, and
+        "Calculating FRC" over the ROIs. Default is None.
 
     Returns
     -------
     result : dict
-        Dictionary with keys "rois" (viewports of the ROIs in nm),
-        "n_locs" (localizations per ROI), "frc_results" (list of
-        ``frc`` results, one per ROI), "resolutions" (in nm, NaN where
-        the FRC curve does not cross the 1/7 threshold) and "lp" (NeNA
-        in nm, or ``lp`` if given).
+        Dictionary with keys "rois", "n_locs", "frc_results",
+        "resolutions", "lp" (nm, the localization precision that set the
+        bin size), "bin_size" (nm, the pixel size of the images,
+        ``lp / 2``) and "nena" (nm, the NeNA calculated here; None if
+        ``lp`` was given, the localizations were already linked or the
+        NeNA fit failed and ``lp`` is the median of ``lpx`` and
+        ``lpy``).
+
+    Raises
+    ------
+    FRCImageTooLargeError
+        If the images of an ROI would be larger than ``max_image_size``
+        pixels on a side.
+    ValueError
+        If a valid localization precision cannot be determined.
     """
+    lp = _frc_lp_from_bin_size(lp, bin_size)
+    already_linked = _is_linked(locs)
+    to_link = _to_link(locs)
+
+    # Keep the original dataset for ROI selection.
+    original_locs = locs
+
     rois = lib.select_frc_rois(
-        locs,
+        original_locs,
         info,
         viewport,
         n_rois=n_rois,
@@ -3375,46 +3745,90 @@ def frc_rois(
         min_locs=min_locs,
         random_seed=random_seed,
     )
+
     with lib.tracked_progress(
         progress,
         "Calculating NeNA" if lp is None else "Calculating FRC",
         unit="loc",
     ) as progress:
-        if lp is None:
-            lp = nena(locs, info, progress=progress)[1]
+        # Estimate localization precision from the full dataset.
+        lp, found_nena, median_lp = _frc_precision(
+            original_locs, info, lp, already_linked, progress=progress
+        )
+
+        # All ROIs have the same size: check it once, before linking.
+        _check_frc_image_size(roi_size, lp, max_image_size)
+
+        # Link the full dataset once, if needed, so n_locs is correct
+        if to_link:
+            resolved_r_max = _link_r_max(r_max, median_lp)
+
+            lib.start_phase(
+                progress,
+                "Linking localizations",
+                len(original_locs),
+                unit="loc",
+            )
+            progress.set_value(0)
+            locs, _ = link(
+                original_locs,
+                info,
+                r_max=resolved_r_max,
+                max_dark_time=max_dark_time,
+                remove_ambiguous_lengths=False,
+            )
+            progress.set_value(len(original_locs))
+        else:
+            locs = original_locs
+
+        # Coordinates of the linked localizations are used for ROI counts.
         x = locs["x"].to_numpy()
         y = locs["y"].to_numpy()
+
         n_locs = []
         frc_results = []
+
         lib.start_phase(progress, "Calculating FRC", len(rois), unit="ROI")
         progress.set_value(0)
+
         for k, ((y0, x0), (y1, x1)) in enumerate(rois):
+            # Count linked localizations inside the ROI.
             in_roi = (x > x0) & (y > y0) & (x < x1) & (y < y1)
             n_locs.append(int(in_roi.sum()))
+
+            # Pass the already-linked dataset to frc().
             frc_result = frc(
-                locs.loc[in_roi],
+                locs,
                 info,
                 viewport=((y0, x0), (y1, x1)),
                 random_seed=random_seed,
                 lp=lp,
+                max_image_size=max_image_size,
             )
-            # drop the rendered images: tens of ROIs would hold GBs
+
+            # Drop rendered images to avoid retaining large arrays.
             del frc_result["images"]
+
             frc_results.append(frc_result)
             progress.set_value(k + 1)
+
         progress.set_value(len(rois))
+
     resolutions = np.array(
         [
-            np.nan if _["resolution"] is None else _["resolution"]
-            for _ in frc_results
+            np.nan if result["resolution"] is None else result["resolution"]
+            for result in frc_results
         ]
     )
+
     return {
         "rois": rois,
         "n_locs": np.array(n_locs, dtype=int),
         "frc_results": frc_results,
         "resolutions": resolutions,
         "lp": lp,
+        "bin_size": lp / 2,
+        "nena": found_nena,
     }
 
 
@@ -3467,6 +3881,12 @@ def _frc(
         resolution could not be determined.
     images : tuple of 2 lib.FloatArray2D
         2 grayscale images used for calculating FRC. Already masked.
+
+    References
+    ----------
+    Nieuwenhuizen, R. P. J. et al. Measuring image resolution in optical
+    nanoscopy. Nat Methods 10, 557-562 (2013).
+    https://doi.org/10.1038/nmeth.2448
     """
     # render images
     disp_px_size = lp / 2  # nm
@@ -3581,7 +4001,15 @@ def _render_bilinear(
     """Bilinear histogram of the points ``(x, y)`` (nm) on an image of
     ``shape`` (rows, columns) whose corner is at ``(x_min, y_min)``:
     each point is spread on its four nearest pixels (Descloux et al.,
-    2021), which avoids the rounding of a plain histogram."""
+    2021), which avoids the rounding of a plain histogram.
+
+    References
+    ----------
+    Descloux, A., Grussmayer, K. S., Radenovic, A. Parameter-free
+    rendering of single-molecule localization microscopy data for
+    parameter-free resolution estimation. Commun Biol 4, 550 (2021).
+    https://doi.org/10.1038/s42003-021-02086-1
+    """
     n_rows, n_columns = shape
     image = np.zeros(n_rows * n_columns)
     for column, row, weight in _bilinear_weights(
@@ -3601,7 +4029,15 @@ def _render_bilinear(
 def _sample_area(x: lib.FloatArray1D, y: lib.FloatArray1D) -> float:
     """Area (nm^2) covered by the points ``(x, y)`` (nm): the pixels of
     their bilinear histogram with 5 nm pixels that exceed 0.5 (Descloux
-    et al., 2021). Only the occupied pixels are stored."""
+    et al., 2021). Only the occupied pixels are stored.
+
+    References
+    ----------
+    Descloux, A., Grussmayer, K. S., Radenovic, A. Parameter-free
+    rendering of single-molecule localization microscopy data for
+    parameter-free resolution estimation. Commun Biol 4, 550 (2021).
+    https://doi.org/10.1038/s42003-021-02086-1
+    """
     if not len(x):
         return 0.0
     pixel_size = _SAMPLE_AREA_PIXEL_SIZE
@@ -3626,6 +4062,8 @@ def decorrelation(
     n_radii: int = 50,
     n_filters: int = 10,
     max_image_size: int | None = 8192,
+    r_max: float | Literal["auto"] = "auto",
+    max_dark_time: int = 3,
     progress: lib.Progress | Literal["console"] | None = None,
 ) -> dict:
     """Resolution of localizations by decorrelation analysis (Descloux
@@ -3646,10 +4084,15 @@ def decorrelation(
     below about 1-4 x 10^4 localizations per um^2 of sample, it improves
     with more localizations (Descloux et al., 2021). The density is
     reported over the area covered by the sample: the pixels of a
-    bilinear histogram with 5 nm pixels above 0.5, as in that paper. As
-    for the FRC, repeated localizations of the same molecule (e.g.,
-    blinking or rebinding) correlate and may make the resolution
-    appear better than it is.
+    bilinear histogram with 5 nm pixels above 0.5, as in that paper.
+
+    As for the FRC, the localizations of one binding event correlate
+    and may make the resolution appear better than it is, so unlinked
+    localizations are linked into binding events first (see ``link``);
+    already linked localizations (with the columns ``len`` and ``n``)
+    are used as they are, as are, with a warning, localizations without
+    ``frame``, ``lpx`` or ``lpy``. Repeated binding events of the same molecule
+    (e.g., blinking or rebinding) are not corrected for.
 
     Parameters
     ----------
@@ -3678,11 +4121,20 @@ def decorrelation(
         Largest side length (pixels) of the rendered images; smaller
         pixel sizes are skipped, since the memory grows with the square
         of the side length. None renders any size. Default is 8192.
+    r_max : float or {'auto'}, optional
+        Maximum distance (nm) for linking unlinked localizations. If
+        'auto', 3 x the median localization precision (``lpx``,
+        ``lpy``). A UserWarning is issued if an explicit value is
+        smaller than the median precision. Default is 'auto'.
+    max_dark_time : int, optional
+        Maximum number of dark frames bridged when linking
+        localizations. Default is 3.
     progress : lib.Progress, "console" or None, optional
         Progress tracker, see ``picasso.lib.Progress``: e.g. a
         ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
-        or None for no reporting. Reports "Calculating decorrelation"
-        over the pixel sizes. Default is None.
+        or None for no reporting. Reports "Linking localizations" when
+        linking is required, then "Calculating decorrelation" over the
+        pixel sizes. Default is None.
 
     Returns
     -------
@@ -3704,7 +4156,9 @@ def decorrelation(
           pixel size (curves, peaks, etc.).
         - "skipped_pixel_sizes": pixel sizes skipped for the size of
           their image, in nm.
-        - "n_locs": number of localizations in the viewport.
+        - "n_locs": number of localizations in the viewport, after
+          linking.
+        - "linked": whether the localizations were linked here.
         - "sample_area": area covered by the localizations in nm^2, and
           "density": localizations per um^2 of it.
         - "viewport".
@@ -3712,9 +4166,10 @@ def decorrelation(
     Raises
     ------
     ValueError
-        If the viewport is empty, a pixel size is not positive or no
+        If the viewport is empty, a pixel size is not positive, no
         pixel size gives an image of 32 to ``max_image_size`` pixels on
-        a side.
+        a side, or ``r_max`` is invalid (or "auto" without a median
+        localization precision).
 
     See Also
     --------
@@ -3747,14 +4202,26 @@ def decorrelation(
     used, skipped = _decorrelation_pixel_sizes(
         viewport, pixel_size, max_image_size
     )
-    x = locs["x"].to_numpy(dtype=np.float64)
-    y = locs["y"].to_numpy(dtype=np.float64)
-    in_view = (x >= x_min) & (x < x_max) & (y >= y_min) & (y < y_max)
-    x, y = x[in_view], y[in_view]
+    to_link = _to_link(locs)
+    if to_link:  # check before any work
+        resolved_r_max = _link_r_max(r_max, _median_lp(locs))
 
     results = []
     phase = "Calculating decorrelation"
-    with lib.tracked_progress(progress, phase, unit="pixel size") as progress:
+    with lib.tracked_progress(
+        progress,
+        "Linking localizations" if to_link else phase,
+        unit="loc" if to_link else "pixel size",
+    ) as progress:
+        if to_link:
+            locs = _link_near(
+                locs, info, viewport, resolved_r_max, max_dark_time, progress
+            )
+        x = locs["x"].to_numpy(dtype=np.float64)
+        y = locs["y"].to_numpy(dtype=np.float64)
+        in_view = (x >= x_min) & (x < x_max) & (y >= y_min) & (y < y_max)
+        x, y = x[in_view], y[in_view]
+
         lib.start_phase(progress, phase, len(used), unit="pixel size")
         progress.set_value(0)
         for i, (size, shape) in enumerate(used):
@@ -3783,6 +4250,7 @@ def decorrelation(
         "results": results,
         "skipped_pixel_sizes": np.array(skipped),
         "n_locs": int(len(x)),
+        "linked": to_link,
         "sample_area": area,
         "density": len(x) / (area / 1e6) if area > 0 else np.nan,
         "viewport": viewport,
@@ -3983,8 +4451,9 @@ def plot_decorrelation(
         title += " (limited by the pixel size)"
     if in_nm:
         title += (
-            f"\n{result['n_locs']:,} localizations, "
-            f"{result['density']:,.0f} per µm² of sample"
+            f"\n{result['n_locs']:,} "
+            f"{'binding events' if result.get('linked') else 'localizations'}"
+            f", {result['density']:,.0f} per µm² of sample"
         )
     fig.suptitle(title)
     return fig
@@ -4737,6 +5206,13 @@ def select_binding_event_cores(
     info : list of dicts
         Metadata of ``out_locs``: ``info`` with an entry recording the
         selection appended, see ``lib.append_metadata``.
+
+    References
+    ----------
+    Steen, P. R. et al. The DNA-PAINT palette: a comprehensive
+    performance analysis of fluorescent dyes. Nat Methods 21, 1755-1762
+    (2024).
+    https://doi.org/10.1038/s41592-024-02374-8
     """
     entry = lib.step_info(
         "Binding event cores",
@@ -5159,7 +5635,15 @@ def _exponential_cdf_mean(times: lib.FloatArray1D) -> float:
     ``times`` best (least squares at the fractions 0, 1 / (n - 1), ...,
     1 of the n sorted times; Steen et al., 2024). Negative times
     (missing dark times, see ``dark_times``) are ignored; NaN for fewer
-    than two times or a failed fit."""
+    than two times or a failed fit.
+
+    References
+    ----------
+    Steen, P. R. et al. The DNA-PAINT palette: a comprehensive
+    performance analysis of fluorescent dyes. Nat Methods 21, 1755-1762
+    (2024).
+    https://doi.org/10.1038/s41592-024-02374-8
+    """
     times = np.sort(times[times >= 0])
     n = len(times)
     if n < 2:
@@ -5307,8 +5791,7 @@ def localization_rate_drop(
     n_last = int(np.count_nonzero(frame >= (1 - fraction) * n_frames))
     if not n_first:
         raise ValueError(
-            f"No localizations in the first {100 * fraction:g}% of the "
-            "frames."
+            f"No localizations in the first {100 * fraction:g}% of the frames."
         )
     return 1.0 - n_last / n_first
 
@@ -6005,6 +6488,13 @@ def undrift(
     ValueError
         If the segmentation is not positive or divides the movie into
         fewer than 4 segments, the fewest the drift interpolation needs.
+
+    References
+    ----------
+    Wang, Y. et al. Localization events-based sample drift correction
+    for localization microscopy with redundant cross-correlation
+    algorithm. Opt Express 22, 15982 (2014).
+    https://doi.org/10.1364/OE.22.015982
     """
     n_frames = lib.get_from_metadata(info, "Frames", raise_error=True)
     if not segmentation > 0:
@@ -6399,9 +6889,9 @@ def apply_drift(
         ``"Drift file"`` of a drift loaded with ``io.load_drift``
         (``drift.attrs["Path"]``).
     """
-    assert isinstance(
-        drift, (pd.DataFrame, np.ndarray)
-    ), "Drift must be a DataFrame or numpy array"
+    assert isinstance(drift, (pd.DataFrame, np.ndarray)), (
+        "Drift must be a DataFrame or numpy array"
+    )
     n_frames = lib.get_from_metadata(info, "Frames", raise_error=True)
     if isinstance(drift, pd.DataFrame):
         required_columns = {"x", "y"}
@@ -6446,9 +6936,9 @@ def plot_drift(
         The figure containing the plot.
     """
     assert isinstance(drift, pd.DataFrame), "Drift must be a DataFrame."
-    assert (
-        "x" in drift.columns and "y" in drift.columns
-    ), "Drift must have 'x' and 'y' columns."
+    assert "x" in drift.columns and "y" in drift.columns, (
+        "Drift must have 'x' and 'y' columns."
+    )
     if fig is None:
         fig = plt.Figure(figsize=(10, 6), constrained_layout=True)
     else:
@@ -7455,8 +7945,7 @@ def remove_non_overlapping_locs(
     region = overlap_region(locs)
     if region is None:
         raise ValueError(
-            "The channels do not overlap, so no localizations would be"
-            " kept."
+            "The channels do not overlap, so no localizations would be kept."
         )
     (x_min, x_max), (y_min, y_max) = region
     return [
@@ -8899,7 +9388,15 @@ def _pair_statistic_region(
     the region then extends over ``z_range`` (nm), which contains all
     ``z``. With ``partner`` points ``(x, y, z)``, the cross function
     between both sets of points, combining both directions (Lotwick
-    and Silverman, 1982); otherwise at least two points are needed."""
+    and Silverman, 1982); otherwise at least two points are needed.
+
+    References
+    ----------
+    Lotwick, H. W. & Silverman, B. W. Methods for analysing spatial
+    processes of several types of points. J R Stat Soc Series B 44,
+    406-413 (1982).
+    https://doi.org/10.1111/j.2517-6161.1982.tb01221.x
+    """
     use_z = z is not None
     z_range = tuple(z_range) if use_z else None
     first = _grid_points(x, y, z, region, z_range, r_max)
@@ -9266,8 +9763,7 @@ def _check_pair_statistic_arguments(
         raise ValueError("n_simulations must not be negative.")
     if cross and cross_null not in ("shift", "labels"):
         raise ValueError(
-            f"Invalid cross_null: {cross_null!r}; choose 'shift' or "
-            "'labels'."
+            f"Invalid cross_null: {cross_null!r}; choose 'shift' or 'labels'."
         )
     if not use_z:
         return
@@ -10401,8 +10897,7 @@ def _checked_nnd_arguments(
         raise ValueError("n_simulations must not be negative.")
     if n_channels > 1 and cross_null not in ("shift", "labels"):
         raise ValueError(
-            f"Invalid cross_null: {cross_null!r}; choose 'shift' or "
-            "'labels'."
+            f"Invalid cross_null: {cross_null!r}; choose 'shift' or 'labels'."
         )
     if not use_z:
         return names
@@ -10973,8 +11468,8 @@ def _fit_knn_density(
     # only lies above it
     start = np.log(n_events / exposure)
     result = minimize_scalar(
-        lambda log_rate: -_knn_log_likelihood(
-            np.exp(log_rate), samples, dim, r_min
+        lambda log_rate: (
+            -_knn_log_likelihood(np.exp(log_rate), samples, dim, r_min)
         ),
         bounds=(start - 1.0, start + 10.0),
         method="bounded",
@@ -10989,7 +11484,15 @@ def _knn_kaplan_meier(
     """Kaplan-Meier estimate of the distribution of the distances of a
     sample, given that they are at least ``r_min``: the exact distances
     in ascending order and the probability that a distance is longer
-    than each (Baddeley and Gill, 1997)."""
+    than each (Baddeley and Gill, 1997).
+
+    References
+    ----------
+    Baddeley, A. & Gill, R. D. Kaplan-Meier estimators of distance
+    distributions for spatial point processes. Ann Stat 25, 263-292
+    (1997).
+    https://doi.org/10.1214/aos/1034276629
+    """
     times = np.concatenate([sample.exact, sample.censored])
     is_exact = np.arange(len(times)) < len(sample.exact)
     order = np.lexsort((~is_exact, times))  # exact first at ties

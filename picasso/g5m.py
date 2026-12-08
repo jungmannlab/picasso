@@ -3,8 +3,7 @@ picasso.g5m
 ~~~~~~~~~~~
 
 Gaussian Mixture Modeling with Modifications for Molecular Mapping
-(G5M). Published in: Kowalewski, Reinhardt, et al. Nature Comms, 2026.
-DOI: https://doi.org/10.1038/s41467-026-70198-5.
+(G5M). Published in Kowalewski et al. (2026).
 
 G5M is based on the sklearn implementation of Gaussian Mixture Modeling
 (GMM) with numba optimizations for fitting, as well as for kmeans++
@@ -12,6 +11,12 @@ initialization. Several modifications for molecular mapping in DNA-PAINT
 are added, for example, localization cloud shape modeling. License of
 the parts adapted from scikit-learn (BSD-3-Clause):
 ``LICENSES/scikit-learn-LICENSE.txt``.
+
+References
+----------
+Kowalewski, R. et al. Molecular mapping in DNA-PAINT via modified
+Gaussian Mixture Modeling. Nat Commun 17, 2315 (2026).
+https://doi.org/10.1038/s41467-026-70198-5
 
 :authors: Rafal Kowalewski
 :copyright: Copyright (c) 2023-2026 Jungmann Lab, MPI of Biochemistry
@@ -1211,9 +1216,9 @@ def _run_g5m_group_2D(
         "local",
         "abs",
     ], "loc_prec_handle must be 'local'  or 'abs'."
-    assert (
-        len(sigma_bounds) == 2
-    ), "sigma_bounds must be a tuple of two values."
+    assert len(sigma_bounds) == 2, (
+        "sigma_bounds must be a tuple of two values."
+    )
 
     # check that the number of localizations is within the limits
     n_locs = len(locs_group)
@@ -2133,9 +2138,9 @@ def _run_g5m_group_3D(
         "local",
         "abs",
     ], "loc_prec_handle must be 'local' or 'abs'."
-    assert (
-        len(sigma_bounds) == 2
-    ), "sigma_bounds must be a tuple of two values."
+    assert len(sigma_bounds) == 2, (
+        "sigma_bounds must be a tuple of two values."
+    )
     # make sure lpz is available. For astigmatism (assume gauss
     # least-squares used for localization) it can be derived from the
     # calibration; spline fitting already provides lpz directly.
@@ -2250,9 +2255,9 @@ class G5M_3D(G5M):
         ), "covariance_type must be 'diagonal' or 'rotated' for 3D data."
         # the rotated model couples the two principal axes via the
         # calibration, so it is only defined in astigmatism mode
-        assert not (
-            covariance_type == "rotated" and mode == "spline"
-        ), "covariance_type='rotated' requires mode='astigmatism'."
+        assert not (covariance_type == "rotated" and mode == "spline"), (
+            "covariance_type='rotated' requires mode='astigmatism'."
+        )
         if mode == "astigmatism":
             for key in [
                 "X Coefficients",
@@ -3505,12 +3510,12 @@ def _validate_g5m_args(
         "local",
         "abs",
     ], "loc_prec_handle must be 'local' or 'abs'."
-    assert (
-        len(sigma_bounds) == 2
-    ), "sigma_bounds must be a tuple of two values."
-    assert (
-        sigma_bounds[0] <= sigma_bounds[1]
-    ), "sigma_bounds[0] must not be larger than sigma_bounds[1]."
+    assert len(sigma_bounds) == 2, (
+        "sigma_bounds must be a tuple of two values."
+    )
+    assert sigma_bounds[0] <= sigma_bounds[1], (
+        "sigma_bounds[0] must not be larger than sigma_bounds[1]."
+    )
     assert group_column in [
         "group",
         "group_input",

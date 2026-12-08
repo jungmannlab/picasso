@@ -1159,10 +1159,15 @@ def _decorrelation(
     n_radii: int,
     n_filters: int,
     max_image_size: int,
+    distance: float | None = None,
+    tolerance: int = 3,
 ) -> None:
     """Decorrelation resolution of the localizations in each of
     ``files`` over the whole field of view, at ``pixel_sizes`` (nm;
-    None scans the default pixel sizes). Prints the resolution at each
+    None scans the default pixel sizes). Unlinked localizations are
+    linked first with ``distance`` (nm; None: 3 x the median
+    localization precision) and ``tolerance`` (dark frames). Prints the
+    resolution at each
     pixel size and saves them (``<file>_decorrelation.csv``), the
     decorrelation functions (``..._curves.csv``) and a plot (``.png``)
     next to each file. See ``postprocess.decorrelation`` for
@@ -1186,6 +1191,8 @@ def _decorrelation(
                 n_radii=n_radii,
                 n_filters=n_filters,
                 max_image_size=max_image_size or None,
+                r_max="auto" if distance is None else distance,
+                max_dark_time=tolerance,
                 progress="console",
             )
         except ValueError as e:
@@ -1218,7 +1225,8 @@ def _decorrelation(
         else:
             print("  no resolution: no decorrelation function has a peak")
         print(
-            f"  {result['n_locs']:,} localizations,"
+            f"  {result['n_locs']:,}"
+            f" {'binding events' if result['linked'] else 'localizations'},"
             f" {result['density']:,.0f} per um^2 of sample"
         )
         base = os.path.splitext(path)[0] + "_decorrelation"
@@ -1245,7 +1253,15 @@ def _dye_performance_cli(
     drop and the destroyed docking sites and saves the summary
     (``<file>_dye_performance.csv``), the values of each site
     (``..._sites.csv``) and a plot (``.png``) next to each file. See
-    ``postprocess.dye_performance`` for details."""
+    ``postprocess.dye_performance`` for details.
+
+    References
+    ----------
+    Steen, P. R. et al. The DNA-PAINT palette: a comprehensive
+    performance analysis of fluorescent dyes. Nat Methods 21, 1755-1762
+    (2024).
+    https://doi.org/10.1038/s41592-024-02374-8
+    """
     import pandas as pd
     from . import io, postprocess
 
@@ -1362,8 +1378,7 @@ def _dye_performance_summary(
         )
     else:
         print(
-            "  localization drop not available:"
-            f" {errors['localization_drop']}"
+            f"  localization drop not available: {errors['localization_drop']}"
         )
     if damage is not None:
         summary |= {
@@ -2430,8 +2445,7 @@ def _localize_load_3d_calibration(
 
     if not os.path.isfile(args.zc):
         print(
-            "Given path for calibration file not found."
-            " Please enter manually:"
+            "Given path for calibration file not found. Please enter manually:"
         )
         zpath = input("Path to *.yaml calibration file: ")
     else:
@@ -2797,13 +2811,16 @@ def _identification_parameters_from_args(
 ) -> IdentificationParameters:
     """The identification settings given on the command line, see
     ``_identification_method_from_args``."""
-    from .localize import IdentificationParameters
+    from .localize import IdentificationParameters, PSFFilter
 
+    psf_path = getattr(args, "psf_filter", None)
     return IdentificationParameters(
         method=_identification_method_from_args(args, min_net_gradient),
         box=box,
         temporal_median_window=args.temporal_median or 0,
         gaussian_filter_sigma=args.gaussian_filter or 0.0,
+        edge_spots=not getattr(args, "no_edge_spots", False),
+        psf_filter=PSFFilter.from_file(psf_path) if psf_path else None,
     )
 
 
@@ -4095,7 +4112,7 @@ def _camera_calibrate(args: argparse.Namespace) -> None:
         print(f"Maps and histograms: {plot_path}")
     except Exception as error:
         print(f"The diagnostic plot could not be saved: {error}")
-    print("Use it with: picasso localize <movie> -cm " f"{out_path} -a mle")
+    print(f"Use it with: picasso localize <movie> -cm {out_path} -a mle")
 
 
 def _camera_validate(args: argparse.Namespace) -> None:
@@ -4960,9 +4977,9 @@ def _print_deprecation(notice: deprecation.Deprecation) -> None:
     print(f"Warning: {notice.text()}", file=sys.stderr)
 
 
-def _build_parser() -> (
-    tuple[argparse.ArgumentParser, argparse._SubParsersAction]
-):
+def _build_parser() -> tuple[
+    argparse.ArgumentParser, argparse._SubParsersAction
+]:
     """The parser of the ``picasso`` command line and its subcommands
     (the action plugins add their commands to, see ``main``).
 
@@ -5039,7 +5056,9 @@ def _build_parser() -> (
             "computed from the optics (see the --vf-* options) with the "
             "optional VectorFit library (pip install picassosr[vectorfit]), "
             "'vectorfit-gpu' does the same on the GPU with VectorFit's GPU "
-            "build (pip install vectorfit-py-cu12, CUDA 12). 'phasor' "
+            "build (pip install picassosr[vectorfit-gpu]; CUDA 12, NVIDIA "
+            "driver 525 or newer, compute capability 6.0 or higher). "
+            "'phasor' "
             "localizes by phasors (Martens et al. 2018; non-iterative, CPU; "
             "its lpx/lpy are Picasso's error-propagation estimate, not part "
             "of the published method), 'phasor-3d' adds z from an "
@@ -5148,6 +5167,31 @@ def _build_parser() -> (
             " spot is easier to identify. 0 (the default) disables it. "
             "Fitting always uses the raw movie, so the minimum net gradient "
             "needs re-tuning when this is changed"
+        ),
+    )
+    localize_parser.add_argument(
+        "--psf-filter",
+        metavar="CALIBRATION",
+        default=None,
+        help=(
+            "spline calibration (.hdf5) whose PSF, averaged over z, filters"
+            " every frame before spot identification (a matched filter): a"
+            " spot then shows as one maximum at the center of the PSF, also"
+            " when it has several lobes, e.g. a double helix. Fitting always"
+            " uses the raw movie, so the minimum net gradient needs re-tuning"
+            " when this is switched on"
+        ),
+    )
+    localize_parser.add_argument(
+        "--no-edge-spots",
+        action="store_true",
+        help=(
+            "identify only spots whose whole box lies inside the frame. By"
+            " default, spots closer to the frame edge than half a box are"
+            " identified, too, and fitted in a box shifted into the frame:"
+            " by the Gaussian fits, and by the spline fits as far as the"
+            " calibration reaches beyond the box; the phasor and Vectorfit"
+            " fits leave them out"
         ),
     )
     _add_identification_method_args(localize_parser)
@@ -5305,9 +5349,7 @@ def _build_parser() -> (
         "-zg",
         "--fit-z-gpu",
         action="store_true",
-        help=(
-            "fit z coordinates on a CUDA-capable GPU (numba.cuda);" " 3D only"
-        ),
+        help=("fit z coordinates on a CUDA-capable GPU (numba.cuda); 3D only"),
     )
 
     localize_parser.add_argument(
@@ -5481,8 +5523,7 @@ def _build_parser() -> (
         type=str,
         default="",
         help=(
-            "output calibration path (.hdf5); default alongside the dark "
-            "movie"
+            "output calibration path (.hdf5); default alongside the dark movie"
         ),
     )
 
@@ -6389,6 +6430,27 @@ def _build_parser() -> (
             " pixel sizes are skipped, 0 for no limit (default=8192)"
         ),
     )
+    decorrelation_parser.add_argument(
+        "-d",
+        "--distance",
+        type=float,
+        default=None,
+        help=(
+            "maximum distance in nm for linking unlinked localizations into"
+            " binding events first (default: 3 x the median localization"
+            " precision); linked files are used as they are"
+        ),
+    )
+    decorrelation_parser.add_argument(
+        "-t",
+        "--tolerance",
+        type=int,
+        default=3,
+        help=(
+            "maximum dark time in frames for linking unlinked localizations"
+            " (default=3)"
+        ),
+    )
 
     # dye performance of picked docking sites
     dye_parser = subparsers.add_parser(
@@ -7038,8 +7100,7 @@ def _build_parser() -> (
     groupprops_parser = subparsers.add_parser(
         "group-properties",
         help=(
-            "calculate kinetics "
-            "and various properties of localization groups"
+            "calculate kinetics and various properties of localization groups"
         ),
     )
     groupprops_parser.add_argument(
@@ -7553,6 +7614,8 @@ def main():  # noqa: C901
                 args.n_radii,
                 args.n_filters,
                 args.max_image_size,
+                args.distance,
+                args.tolerance,
             )
         elif args.command == "dye-performance":
             _dye_performance_cli(

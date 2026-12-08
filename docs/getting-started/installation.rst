@@ -24,8 +24,9 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
       - The **default** build.
       - The **CUDA12** build, which also bundles the CUDA 12 runtime so
         that CUDA-accelerated (``numba.cuda``) code runs, for example
-        localization fitting on the GPU. It is larger and needs an NVIDIA
-        (CUDA-capable) GPU.
+        localization fitting on the GPU, including vectorial PSFs
+        (VectorFit, ``vectorfit-gpu``, on GPUs of compute capability 6.0 or
+        higher). It is larger and needs an NVIDIA (CUDA-capable) GPU.
       - The **CUDA13** build, the same with the CUDA 13 runtime. It needs
         an NVIDIA GPU of the Turing generation or newer (compute capability
         7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
@@ -205,8 +206,8 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
          * - ``pip install picassosr[vectorfit-gpu]``
            - The same on an NVIDIA GPU, with VectorFit's GPU build. Install
              it instead of ``[vectorfit]``, not alongside it. Needs CUDA 12
-             (NVIDIA driver 525 or newer) and a GPU of compute capability
-             6.0 or higher, see
+             or newer (NVIDIA driver 525 or newer) and a GPU of compute
+             capability 6.0 or higher, see
              :ref:`VectorFit on the GPU <localize-vectorfit-gpu>`. Windows
              and Linux only.
          * - ``pip install picassosr[gpu]``

@@ -739,8 +739,9 @@ class TestMultiFovBeads:
 
     def test_a_single_frame_movie_is_unaffected(self):
         movie = self._movie(1)
-        assert self._register(movie, multi_fov=True)["n_pairs"] == (
-            self._register(movie, multi_fov=False)["n_pairs"]
+        assert (
+            self._register(movie, multi_fov=True)["n_pairs"]
+            == (self._register(movie, multi_fov=False)["n_pairs"])
         )
 
 
@@ -769,7 +770,9 @@ class TestWaveletDetection:
         assert identification["Identification Method"] == "wavelet"
         assert localize.IdentificationParameters.from_info(
             identification
-        ) == localize.IdentificationParameters(method=self.WAVELET, box=BOX)
+        ) == localize.IdentificationParameters(
+            method=self.WAVELET, box=BOX, edge_spots=False
+        )
         assert "Min. Net Gradient" not in identification
 
     def test_signal(self):
@@ -818,7 +821,9 @@ class TestWaveletDetection:
         loaded = io.load_any_calibration(path)["Identification"]
         assert localize.IdentificationParameters.from_info(
             loaded
-        ) == localize.IdentificationParameters(method=self.WAVELET, box=BOX)
+        ) == localize.IdentificationParameters(
+            method=self.WAVELET, box=BOX, edge_spots=False
+        )
 
     def test_detections_by_frame(self):
         truth = _rotation(0.0, 0.0, 0.0)

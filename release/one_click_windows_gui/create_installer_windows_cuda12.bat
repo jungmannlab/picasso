@@ -1,11 +1,13 @@
 REM CUDA 12 edition: the CPU installer plus the CUDA 12 runtime for GPU
-REM (numba.cuda) fitting, and VectorFit's GPU build ('vectorfit-gpu' fit
-REM method, compute capability >= 6.0) instead of its CPU build. Runs on any
+REM (numba.cuda) fitting, with VectorFit's GPU build ('vectorfit-gpu' fit
+REM method, compute capability >= 6.0) in place of its CPU build. Runs on any
 REM CUDA-capable NVIDIA GPU with a driver for CUDA 12 (R525+).
 REM create_installer_windows_cuda13.bat builds the CUDA 13 edition; keep the
 REM two scripts in step. The edition's name (-CUDA12) is how the in-app
-REM updater (picasso/updater.py, find_installer) tells the two
-REM apart in a release, so keep "CUDA12" in the file names.
+REM updater (picasso/updater.py, find_installer) tells the two apart in a
+REM release, so keep "CUDA12" in the file names. The smoke test does not use
+REM the GPU: check the GPU (numba.cuda and VectorFit GPU) fitting on a PC
+REM with an NVIDIA GPU before releasing.
 call DEL /F/Q/S build_cuda12 > NUL
 call DEL /F/Q/S dist_cuda12 > NUL
 call RMDIR /Q/S build_cuda12
@@ -22,7 +24,8 @@ REM (..\install_picasso.py): a build in the repository itself writes build\,
 REM dist\ and picassosr.egg-info there, which create_installer_windows.bat, if
 REM it runs at the same time, would overwrite.
 REM installer_cuda12 adds numba-cuda[cu12], which pulls the nvidia-*-cu12 CUDA
-REM runtime wheels needed to run numba.cuda (GPU-accelerated) code.
+REM runtime wheels needed to run numba.cuda (GPU-accelerated) code, and
+REM vectorfit-py-cu12, VectorFit's GPU build (with its own CUDA 12 runtime).
 call python release\install_picasso.py installer_cuda12
 if errorlevel 1 exit /b 1
 call cd release/one_click_windows_gui

@@ -51,7 +51,7 @@ VectorFit runs on the CPU and is an optional dependency:
 
    pip install picassosr[vectorfit]
 
-VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, so nothing needs to be installed there: the CUDA editions its GPU build, the default edition its CPU build.
+VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
 
 .. _localize-vectorfit-gpu:
 
@@ -61,6 +61,7 @@ VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. T
 
    pip install picassosr[vectorfit-gpu]
 
+The GPU build (vectorfit-py-cu12) is built with CUDA 12 and brings its own CUDA runtime, so it needs an NVIDIA driver of version **525 or newer** (any driver that supports CUDA 12 or 13) and a GPU of compute capability **6.0** (Pascal, e.g., GTX 10xx) or higher. On GPUs newer than the Ampere and Ada generations (compute capability 9.0 and higher: Hopper, Blackwell), the driver compiles VectorFit's GPU code for the GPU, which needs a driver that supports CUDA 12.5 or newer (version 555 or newer). ``nvidia-smi`` shows the driver version, the highest CUDA version it supports and the compute capability, see :ref:`installation-check-cuda`.
 Both builds install the same Python module, so install **one or the other**: with both installed, the one installed last is used, and uninstalling either one removes the other's files too. To switch from the CPU build to the GPU build, uninstall both, then install the GPU build:
 
 .. code-block:: bash
@@ -68,7 +69,7 @@ Both builds install the same Python module, so install **one or the other**: wit
    pip uninstall vectorfit-py vectorfit-py-cu12
    pip install vectorfit-py-cu12
 
-The GPU build (vectorfit-py-cu12) needs an NVIDIA driver that supports CUDA 12 (version 525 or newer) and a GPU of compute capability 6.0 (Pascal, e.g. GTX 10xx) or higher. Picasso checks both before fitting, because VectorFit's GPU build crashes Picasso, rather than reporting an error, when they are not met. If a requirement is not met, **Use GPU** stays disabled for VectorFit and its tooltip says why, and ``--fit-method vectorfit-gpu`` and ``fitting_method="vectorfit-gpu"`` stop with an error; the CPU fit still works with the GPU build installed. ``nvidia-smi`` shows the driver version and the highest CUDA version it supports, see :ref:`installation-check-cuda`. If you have no such GPU or driver, install the CPU build (``picassosr[vectorfit]``) instead: it is a much smaller download (2–3 MB instead of 15–21 MB). The GPU fit runs VectorFit's ``gpu-lowaccuracy`` mode, with the Fourier transforms of the PSF model in single precision, as VectorFit's authors recommend. The device is saved in the metadata as ``VectorFit device``.
+Picasso checks the driver and the GPU before fitting, because VectorFit's GPU build crashes Picasso, rather than reporting an error, when they do not suit it. If a requirement is not met, **Use GPU** stays disabled for VectorFit (its tooltip says why), and ``--fit-method vectorfit-gpu`` and ``fitting_method="vectorfit-gpu"`` stop with an error. The CPU fit still works with the GPU build installed, but only with an NVIDIA driver: without one, the GPU build cannot be loaded at all. If you have no NVIDIA GPU, install the CPU build (``picassosr[vectorfit]``) instead: it is also a much smaller download (about 3 MB instead of 25–55 MB). The GPU fit runs VectorFit's ``gpu-lowaccuracy`` mode, with the Fourier transforms of the PSF model in single precision, as VectorFit's authors recommend. The device is saved in the metadata as ``VectorFit device``.
 
 1. Identify the spots as usual (see :ref:`localize-identification`). The **box size** must be one VectorFit supports: an odd size from 5 to 21, or 27.
 2. Make sure the **pixel size** of the camera is right: the model is computed in nm.

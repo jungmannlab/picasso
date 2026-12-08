@@ -603,7 +603,8 @@ def test_decorrelation_saves_tables_and_a_plot(locs_path, monkeypatch, capsys):
     assert len(pd.read_csv(base + "_curves.csv")) == 50
     assert os.path.getsize(base + ".png") > 0
     out = capsys.readouterr().out
-    assert "localizations" in out and "per um^2 of sample" in out
+    # linked into binding events first
+    assert "binding events" in out and "per um^2 of sample" in out
     assert "WARNING" not in out
     # 32 nm pixels limit the resolution of the bundled data
     _picasso(monkeypatch, "decorrelation", locs_path, "-px", 32)
@@ -2166,6 +2167,26 @@ class TestLocalizeAutoGradient:
         )  # fmt: skip
         assert fake.calls == []
         assert os.path.exists(_out(path, "_locs.hdf5"))
+
+
+class TestLocalizeEdgeSpots:
+    @pytest.mark.parametrize(
+        "flag, expected", [((), True), (("--no-edge-spots",), False)]
+    )
+    def test_edge_spots_option(self, tmp_path, monkeypatch, flag, expected):
+        path = _copy_testdata(tmp_path)
+        _picasso(
+            monkeypatch,
+            "localize",
+            path,
+            "-g", 5000,
+            "-d", 0,
+            "-px", 160,
+            *flag,
+        )  # fmt: skip
+        _, info = io.load_locs(_out(path, "_locs.hdf5"))
+        identify = next(entry for entry in info if "Edge Spots" in entry)
+        assert identify["Edge Spots"] is expected
 
 
 # ---------------------------------------------------------------------------

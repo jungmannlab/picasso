@@ -85,8 +85,8 @@ server = [
 ]
 dev = [
     "build",
-    "black",
     "pre-commit",
+    "ruff",
     "twine",
 ]
 # Optional movie-format readers (czifile, liffile and ptufile require
@@ -166,10 +166,10 @@ installer = [
     "vectorfit-py==0.4.0; sys_platform=='win32' or sys_platform=='linux'",
 ]
 # CUDA 12 build (create_installer_windows_cuda12.bat): the CPU installer
-# plus the CUDA 12 runtime (GPU rendering via wgpu is in all builds; this one
-# adds CUDA fitting), and VectorFit's GPU build instead of its CPU build.
-# Reuse picassosr[installer_base] so the pinned versions never drift apart.
-# Windows only.
+# plus the CUDA 12 runtime (GPU rendering via wgpu is in all builds; this
+# one adds CUDA fitting), with VectorFit's GPU build (vectorfit-py-cu12,
+# built with CUDA 12 and bundling its own CUDA 12 runtime) in place of its
+# CPU build. Windows only.
 installer_cuda12 = [
     "picassosr[installer_base]",
     "numba-cuda[cu12]==0.30.2",
@@ -181,11 +181,11 @@ installer_cuda12 = [
     "cuda-pathfinder==1.8.2",
     "vectorfit-py-cu12==0.4.0; sys_platform=='win32'",
 ]
-# CUDA 13 build: CUDA fitting with the CUDA 13 runtime, plus VectorFit's GPU
-# build as in installer_cuda12 (built with CUDA 12, which the CUDA 13 driver
-# runs too). Needs an NVIDIA driver R580+ and a Turing or newer GPU (compute
-# capability >= 7.5); installer_cuda12 covers older drivers and GPUs.
-# Windows only (create_installer_windows_cuda13.bat).
+# CUDA 13 build: CUDA fitting with the CUDA 13 runtime, plus VectorFit's
+# GPU build as in installer_cuda12 (its own CUDA 12 runtime runs on CUDA 13
+# drivers too). Needs an NVIDIA driver R580+ and a Turing or newer GPU
+# (compute capability >= 7.5); installer_cuda12 covers older drivers and
+# GPUs. Windows only (create_installer_windows_cuda13.bat).
 installer_cuda13 = [
     "picassosr[installer_base]",
     "numba-cuda[cu13]==0.30.2",
@@ -222,6 +222,7 @@ picasso = [
     "gui/icons/*.png",
     "gui/icons/*.svg",
     "config_template.yaml",
+    "column_tables/*.csv",
 ]
 
 [tool.pytest.ini_options]
@@ -252,19 +253,13 @@ exclude_also = [
     "@cuda\\.jit\\b",
 ]
 
-[tool.black]
+[tool.ruff]
 line-length = 79
-include = "\\.pyi?$"
-exclude = '''
-(
-    \.git
-  | \.hg
-  | \.mypy_cache
-  | \.tox
-  | \.venv
-  | _build
-  | buck-out
-  | build
-  | dist
-)
-'''
+# the sample notebooks are not formatted
+extend-exclude = ["*.ipynb"]
+
+[tool.ruff.lint]
+# syntax errors, undefined names and comparisons that are always true or
+# false; the CI fails on these
+select = ["E9", "F63", "F7", "F82"]
+exclude = ["tests", "picasso/ext", "dist", "release"]
