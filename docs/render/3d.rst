@@ -220,7 +220,7 @@ As in the main window, a contrast slider with an ``Auto`` button can be shown
 below the 3D view, in the background color of the image; it moves the 3D view's
 ``Min. density`` and ``Max. density``. It is shown together with the main
 window's slider, by ``contrast_slider`` in the ``Render`` section of the user
-settings, see :ref:`render-contrast-slider`.
+settings, see :ref:`Contrast slider <render-contrast-slider>`.
 
 .. _render-3d-grid:
 
