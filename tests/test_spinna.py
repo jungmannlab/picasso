@@ -2263,8 +2263,22 @@ def test_fit_le_reports_phases(mols_real):
     _assert_phases_end_at_maximum(recorder)
 
 
-def test_fit_le_bootstrap_std(mols_real):
+def test_fit_le_bootstrap_std(mols_real, monkeypatch):
     coords = mols_real[["x", "y"]].to_numpy()
+    # whether the refits find another candidate than the best fit is
+    # down to floating-point details that differ between platforms, so
+    # compare against the refits actually found
+    samples = []
+    bootstrap_samples = spinna.SPINNA._bootstrap_samples
+
+    def recording_bootstrap_samples(self, *args, **kwargs):
+        result = bootstrap_samples(self, *args, **kwargs)
+        samples.append((self.mixer, result[0]))
+        return result
+
+    monkeypatch.setattr(
+        spinna.SPINNA, "_bootstrap_samples", recording_bootstrap_samples
+    )
 
     def fit_le(**kwargs):
         # compare_models replaces the lists of label_unc by the fit
@@ -2289,7 +2303,16 @@ def test_fit_le_bootstrap_std(mols_real):
     assert len(result) == 7
     le_values, le_std = result[0], result[6]
     assert set(le_std) == set(le_values) == {"A", "B"}
-    assert all(np.isfinite(v) and v > 0 for v in le_std.values())
+    assert all(np.isfinite(v) and v >= 0 for v in le_std.values())
+    # the spread of the LE values of the refits, from their proportions
+    (mixer, boot_props), *_ = samples
+    assert len(samples) == 1 and len(boot_props) == spinna.N_BOOTSTRAPS
+    le_samples = [
+        spinna.get_le_from_props(mixer.structures, props)
+        for props in boot_props
+    ]
+    for target, std in le_std.items():
+        assert std == pytest.approx(np.std([le[target] for le in le_samples]))
     # the refits around the best fit come after the fit itself
     labels = recorder.labels()
     assert labels[0].startswith("[Round 1/1] Final comparison")

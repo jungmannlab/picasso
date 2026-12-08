@@ -2,7 +2,7 @@
 
 Help buttons and error messages open ``picasso.docs_url("page.html#anchor")``.
 Each such link must name a page in ``docs/`` and an anchor on it, either an
-explicit label (``.. _anchor:``) or the id of a section heading. Renaming a
+explicit label (``.. _anchor:`` or a directive's ``:name:``) or the id of a section heading. Renaming a
 heading or moving a section to another page otherwise breaks the help
 buttons silently.
 
@@ -29,6 +29,8 @@ FULL_URL_RE = re.compile(
     r"picassosr\.readthedocs\.io/en/[\w.]+/([\w/-]+\.html(?:#[\w-]+)?)"
 )
 LABEL_RE = re.compile(r"^\.\. _([\w-]+):\s*$", re.MULTILINE)
+#: ``:name:`` option of a directive (tables, figures, code blocks)
+NAME_OPTION_RE = re.compile(r"^\s+:name:\s*([\w-]+)\s*$", re.MULTILINE)
 UNDERLINE_RE = re.compile(r"""^([=\-~^"+`#*])\1{2,}\s*$""")
 
 
@@ -43,7 +45,7 @@ def section_id(title: str) -> str:
 def anchors(page: Path) -> set[str]:
     """Return the explicit labels and section ids of a docs page."""
     text = page.read_text(encoding="utf-8")
-    result = set(LABEL_RE.findall(text))
+    result = set(LABEL_RE.findall(text)) | set(NAME_OPTION_RE.findall(text))
     lines = text.splitlines()
     for title, underline in zip(lines, lines[1:]):
         title = title.strip()

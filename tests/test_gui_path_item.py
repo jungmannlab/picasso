@@ -112,7 +112,13 @@ def test_get_path_item(qt_offscreen, monkeypatch, accept):
 def test_check_box_elides_long_names_in_the_middle(qt_offscreen):
     box = lib_qt.ElidedCheckBox("start_" + "x" * 200 + "_end")
     box.setToolTip("Click to show.")
-    box.resize(box.minimumSizeHint())
+    # about 20 average characters: room for both ends on any font, yet
+    # far narrower than the label
+    minimum = box.minimumSizeHint()
+    box.resize(
+        minimum.width() + 10 * box.fontMetrics().averageCharWidth(),
+        minimum.height(),
+    )
     shown = box.displayed_text()
     assert box.is_elided()
     assert shown.startswith("start") and shown.endswith("_end")

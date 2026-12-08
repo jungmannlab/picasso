@@ -3708,8 +3708,10 @@ def frc_rois(
         FRC. None renders any size. Default is ``FRC_MAX_IMAGE_SIZE``
         (16384).
     progress : lib.Progress, "console" or None, optional
-        Progress tracker. Reports "Calculating NeNA" when required,
-        "Linking localizations" when linking is required, and
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Calculating NeNA" when
+        required, "Linking localizations" when linking is required, and
         "Calculating FRC" over the ROIs. Default is None.
 
     Returns
