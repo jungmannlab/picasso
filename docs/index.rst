@@ -72,12 +72,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/design.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Design**
-      ^^^
+         .. image:: _static/icons/design.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Design**
+
       Design rectangular DNA origami with DNA-PAINT docking sites and get
       the staple plates and pipetting schemes.
 
@@ -86,12 +88,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/simulate.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Simulate**
-      ^^^
+         .. image:: _static/icons/simulate.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Simulate**
+
       Simulate DNA-PAINT acquisitions to evaluate experimental conditions
       and generate ground-truth data.
 
@@ -100,12 +104,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/localize.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Localize**
-      ^^^
+         .. image:: _static/icons/localize.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Localize**
+
       Identify and fit single-molecule spots in raw movies, in 2D or 3D,
       with Gaussian or experimental PSF models, on the CPU or GPU.
 
@@ -114,12 +120,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/filter.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Filter**
-      ^^^
+         .. image:: _static/icons/filter.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Filter**
+
       Inspect localization properties in tables and histograms and filter
       out unwanted localizations.
 
@@ -128,12 +136,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/render.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Render**
-      ^^^
+         .. image:: _static/icons/render.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Render**
+
       Render, explore and analyze super-resolution images: drift
       correction, picking, 3D views, clustering, RESI and more.
 
@@ -142,12 +152,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/average.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Average**
-      ^^^
+         .. image:: _static/icons/average.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Average**
+
       Align picked structures by cross-correlation and average them into
       one particle.
 
@@ -156,12 +168,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/spinna.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **SPINNA**
-      ^^^
+         .. image:: _static/icons/spinna.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **SPINNA**
+
       Analyze protein oligomerization by comparing nearest-neighbor
       distances with simulations.
 
@@ -170,12 +184,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/nanotron.png
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **nanoTRON**
-      ^^^
+         .. image:: _static/icons/nanotron.png
+            :class: module-icon dark-light
+            :alt:
+
+         **nanoTRON**
+
       Classify nanostructures in localization data with a trained neural
       network.
 
@@ -184,12 +200,14 @@ Each module opens as its own window, either from its shortcut or with
       :link-type: doc
       :class-card: sd-card-hover
 
-      .. image:: _static/icons/server.svg
-         :class: module-icon dark-light
-         :alt:
+      .. card-header::
 
-      **Server**
-      ^^^
+         .. image:: _static/icons/server.svg
+            :class: module-icon dark-light
+            :alt:
+
+         **Server**
+
       Track the quality metrics of your experiments in a local database and
       process new files automatically.
 
@@ -240,9 +258,10 @@ Citing Picasso
    Protocols* 12, 1198–1228 (2017). DOI: `10.1038/nprot.2017.024
    <https://doi.org/10.1038/nprot.2017.024>`__
 
-   +++
-   Many features are based on further publications, see
-   :doc:`getting-started/citing` for the full list.
+   .. card-footer::
+
+      Many features are based on further publications, see
+      :doc:`getting-started/citing` for the full list.
 
 .. toctree::
    :hidden:
