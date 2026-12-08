@@ -224,3 +224,54 @@ def test_render_finished_after_remove_locs_is_ignored(qt_offscreen, tmp_path):
         np.zeros((1, 8, 8), dtype=np.float32),
     )
     window.view.stop_render_worker()
+
+
+def test_remove_locs_while_loading_cancels_the_load(
+    qt_offscreen, tmp_path, monkeypatch
+):
+    # closing the last channel while another file was still being read
+    # aborted Picasso: the old view received the file once read and
+    # rendered it with the rebuilt, empty Files dialog (IndexError in
+    # a slot); its load thread, a child of the old view, could also be
+    # destroyed while running
+    import threading
+    import time
+
+    info = [{"Frames": 100, "Width": 32, "Height": 32, "Pixelsize": 130.0}]
+    paths = [str(tmp_path / f"{name}.hdf5") for name in ("a", "b")]
+    for path in paths:
+        io.save_locs(path, _locs(), info)
+    release = threading.Event()
+    read = gui_render._read_locs_channels
+
+    def read_slowly(path, *args, **kwargs):
+        if path == paths[1]:  # a big file, read until released
+            release.wait(30)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(gui_render, "_read_locs_channels", read_slowly)
+
+    def wait_until(condition):
+        start = time.monotonic()
+        while not condition():
+            qt_offscreen.processEvents()
+            time.sleep(0.005)
+            assert time.monotonic() - start < 30
+
+    window = gui_render.Window(plugins_loaded=True)
+    window.view.add_multiple(paths)
+    wait_until(lambda: len(window.view.locs) == 1)
+    old_view = weakref.ref(window.view)
+    window.dataset_dialog.close_file(0)  # the last channel
+    assert window.view._load_thread is None
+    assert len(gui_render._abandoned_loads) == 1
+    release.set()
+    gui_render._wait_for_abandoned_loads()
+    _delete_scheduled()
+    assert window.view.locs == []
+    assert old_view() is None
+    # the window loads files again
+    window.view.add_multiple(paths[:1])
+    wait_until(lambda: window.view._load_thread is None)
+    assert len(window.view.locs) == 1
+    window.view.stop_render_worker()

@@ -13842,6 +13842,32 @@ class LocsLoadWorker(QtCore.QObject):
         self.finished.emit()
 
 
+#: canceled loads of replaced views whose worker thread has not stopped
+#: yet (see ``View.abandon_load``), kept alive here until it does, as
+#: destroying a running QThread aborts the process
+_abandoned_loads: list[tuple[QtCore.QThread, LocsLoadWorker]] = []
+
+
+def _keep_until_finished(
+    thread: QtCore.QThread, worker: LocsLoadWorker
+) -> None:
+    """Hold a canceled load's thread and worker until the thread has
+    stopped, independent of the view that started them."""
+    _abandoned_loads[:] = [
+        load for load in _abandoned_loads if not load[0].isFinished()
+    ]
+    thread.setParent(None)  # outlive the view
+    thread.quit()  # once the worker's run() returns
+    _abandoned_loads.append((thread, worker))
+
+
+def _wait_for_abandoned_loads() -> None:
+    """Block until the threads of all canceled loads have stopped."""
+    for thread, _ in _abandoned_loads:
+        thread.wait()
+    _abandoned_loads.clear()
+
+
 #: ``auto`` interactive previews render at least this many
 #: localizations of the visible population...
 INTERACTION_SUBSAMPLE_AUTO = 500_000
@@ -14957,6 +14983,49 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         if self._load_thread is not None:
             self._load_thread.quit()
             self._load_thread.wait()
+
+    def abandon_load(self) -> None:
+        """Cancel any load in progress without waiting for the worker
+        thread to stop, and ignore whatever it reports from now on.
+
+        Called before the view is replaced (``Window.remove_locs``):
+        the replaced view must not receive the files still being read,
+        and the worker may stay busy for many seconds (e.g., building a
+        spatial index, which it cannot interrupt), during which Picasso
+        Render should not freeze. The thread is kept alive until it
+        stops (``_wait_for_abandoned_loads``)."""
+        self._load_queue = []
+        self._load_precision_needed = []
+        self._load_callback = None
+        thread, worker = self._load_thread, self._load_worker
+        self._load_thread = None
+        self._load_worker = None
+        if self._load_progress is not None:
+            # disconnect first: closing a QProgressDialog cancels it
+            try:
+                self._load_progress.canceled.disconnect()
+            except TypeError:  # nothing connected
+                pass
+            self._load_progress.close()
+            self._load_progress = None
+        if worker is None:
+            return
+        worker.cancel()
+        for signal in (
+            worker.progress,
+            worker.subprogress,
+            worker.indexing,
+            worker.loaded,
+            worker.failed,
+            worker.warned,
+            worker.precision_needed,
+            worker.finished,
+        ):
+            try:
+                signal.disconnect()
+            except TypeError:  # nothing connected
+                pass
+        _keep_until_finished(thread, worker)
 
     @property
     def _picks(self) -> list:
@@ -23344,6 +23413,7 @@ class Window(QtWidgets.QMainWindow):
         opened from another window closes only itself."""
         # destroying a running QThread aborts the process
         self.view.stop_load()
+        _wait_for_abandoned_loads()
         self.view.stop_render_worker()
         self.window_rot.view_rot.stop_render_worker()
         if self._is_secondary:
@@ -24860,7 +24930,9 @@ class Window(QtWidgets.QMainWindow):
         """Remove all localizations and reset the window to its initial
         state by rebuilding the view, dialogs and menu bar."""
         # the rebuilt UI replaces the views; their worker threads must
-        # stop first, or their eventual destruction aborts the process
+        # stop first, or their eventual destruction aborts the process.
+        # A load in progress is canceled without waiting for it
+        self.view.abandon_load()
         self.view.stop_render_worker()
         self.window_rot.view_rot.stop_render_worker()
         render.backend.release_uploads()  # GPU memory of the datasets
