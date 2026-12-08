@@ -193,6 +193,22 @@ together, each in its own color.
 - ``Bin width`` in the toolbar sets the histogram bin width.
 - ``Export (*.csv)`` saves the positions (nm), one column per channel.
 
+.. figure:: /images/render-pick-profile.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Picasso Render window with a rectangular pick across a nuclear pore complex, next to the Pick profile window with a histogram of positions along the pick showing two peaks
+
+   A rectangular pick across a nuclear pore complex and its profile: the two
+   peaks are the opposite sides of the ring.
+
+.. figure:: /images/render-pick-profile-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Picasso Render window with a rectangular pick across a nuclear pore complex, next to the Pick profile window with a histogram of positions along the pick showing two peaks
+
+   A rectangular pick across a nuclear pore complex and its profile: the two
+   peaks are the opposite sides of the ring.
+
 .. _render-show-trace:
 
 Show trace
@@ -214,6 +230,22 @@ has four panels, all over the frames of the movie:
 
 ``Export (*.csv)`` in the toolbar saves the trace as ``<name>.trace.csv`` with
 three columns: frame, on/off (1 or 0) and photons (as integers).
+
+.. figure:: /images/render-trace.png
+   :width: 560px
+   :class: screenshot only-light
+   :alt: Trace window with four panels over the frames of the movie: x position, y position, localizations (on/off) and photons
+
+   The trace of one DNA origami: repeated binding events over the whole
+   movie.
+
+.. figure:: /images/render-trace-dark.png
+   :width: 560px
+   :class: screenshot only-dark
+   :alt: Trace window with four panels over the frames of the movie: x position, y position, localizations (on/off) and photons
+
+   The trace of one DNA origami: repeated binding events over the whole
+   movie.
 
 .. dropdown:: Python
    :icon: code

@@ -160,6 +160,22 @@ localizations.
 - Opening the dialog without a loaded image asks for one right away; an image
   can also be dropped onto the Render window.
 
+.. figure:: /images/render-overlay-image.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Picasso Render window showing DNA origami localizations over a pixelated gray mean image of the raw movie, next to the Overlay image dialog with the scaling, placement and display settings
+
+   The mean image of the raw movie, overlaid behind the localizations of the
+   DNA origami it was localized from.
+
+.. figure:: /images/render-overlay-image-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing DNA origami localizations over a pixelated gray mean image of the raw movie, next to the Overlay image dialog with the scaling, placement and display settings
+
+   The mean image of the raw movie, overlaid behind the localizations of the
+   DNA origami it was localized from.
+
 .. _render-overlay-placement:
 
 Placement
@@ -242,6 +258,24 @@ that the preview is on. The 3D window (see :ref:`render-3d`) follows the same
 setting, which can be changed from its ``View`` menu, too. The preview is not
 saved: saved and exported images keep their colors, and Render starts with
 normal vision.
+
+.. figure:: /images/render-color-vision.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Four Render windows showing the same nuclear pore complexes colored by z: with normal vision and with the deuteranopia, protanopia and tritanopia previews, each labeled at the top
+
+   Nuclear pore complexes colored by z with normal vision (top left) and the
+   deuteranopia (top right), protanopia (bottom left) and tritanopia (bottom
+   right) previews.
+
+.. figure:: /images/render-color-vision-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Four Render windows showing the same nuclear pore complexes colored by z: with normal vision and with the deuteranopia, protanopia and tritanopia previews, each labeled at the top
+
+   Nuclear pore complexes colored by z with normal vision (top left) and the
+   deuteranopia (top right), protanopia (bottom left) and tritanopia (bottom
+   right) previews.
 
 The simulation shows the complete forms of these deficiencies (Machado,
 Oliveira & Fernandes, *IEEE Trans. Vis. Comput. Graph.* 2009), so it marks the
@@ -331,6 +365,22 @@ Until ``Apply`` is clicked, slicing only changes what is rendered; picking,
 saving and the analyses use all localizations. Linked windows can share the sliced property and range,
 see :ref:`render-link-settings`.
 
+.. figure:: /images/render-slice.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Picasso Render window showing a slice of 3D nuclear pore complexes next to the Slicer dialog with the z histogram and the selected range shaded
+
+   A slice in z of 3D nuclear pore complexes; the histogram shows the
+   distribution of z with the selected range shaded.
+
+.. figure:: /images/render-slice-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing a slice of 3D nuclear pore complexes next to the Slicer dialog with the z histogram and the selected range shaded
+
+   A slice in z of 3D nuclear pore complexes; the histogram shows the
+   distribution of z with the selected range shaded.
+
 .. _render-3d-view:
 
 3D view
@@ -374,6 +424,22 @@ compare channels side by side.
   sizes show the same center at the same scale.
 - Closing a linked window leaves the others open; closing the first window
   closes all of them.
+
+.. figure:: /images/render-linked.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Two linked Picasso Render windows showing the same nuclear pore complexes, the left one in the default colormap, the right one colored by z
+
+   Two linked windows show the same channel: the first one in the default
+   colormap, the second one colored by z. They pan and zoom together.
+
+.. figure:: /images/render-linked-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Two linked Picasso Render windows showing the same nuclear pore complexes, the left one in the default colormap, the right one colored by z
+
+   Two linked windows show the same channel: the first one in the default
+   colormap, the second one colored by z. They pan and zoom together.
 
 .. _render-link-settings:
 

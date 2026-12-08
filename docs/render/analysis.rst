@@ -470,6 +470,22 @@ parameters on a small region before the whole dataset is clustered:
    compare. The pick may be moved or replaced in the main window between
    tests; the view then resets to the new pick.
 
+.. figure:: /images/render-test-smlm.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Test Clustering dialog with the SMLM clusterer selected and its parameters, and the view of one picked DNA origami with each cluster in its own color
+
+   The SMLM clusterer tested on one DNA origami: each cluster, i.e., each
+   binding site, in its own color.
+
+.. figure:: /images/render-test-smlm-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Test Clustering dialog with the SMLM clusterer selected and its parameters, and the view of one picked DNA origami with each cluster in its own color
+
+   The SMLM clusterer tested on one DNA origami: each cluster, i.e., each
+   binding site, in its own color.
+
 The display:
 
 - By default, the clustered localizations are colored by cluster and the
@@ -702,6 +718,22 @@ the picks) and, as ``<name>_regions.csv``, the number of localizations, area,
 density, maximum of ``H`` and its radius of every region (in 3D also its z
 range and volume, with the density per volume).
 
+.. figure:: /images/render-stat-ripley_h.png
+   :width: 480px
+   :class: screenshot only-light
+   :alt: Plot of Ripley's H function of Nup96 molecules against the radius, far above the shaded CSR envelope around zero
+
+   Ripley's H function of Nup96 molecules in nuclear pore complexes, far
+   above the CSR envelope: the molecules are clustered.
+
+.. figure:: /images/render-stat-ripley_h-dark.png
+   :width: 480px
+   :class: screenshot only-dark
+   :alt: Plot of Ripley's H function of Nup96 molecules against the radius, far above the shaded CSR envelope around zero
+
+   Ripley's H function of Nup96 molecules in nuclear pore complexes, far
+   above the CSR envelope: the molecules are clustered.
+
 .. _render-ripley-h-3d:
 
 3D
@@ -811,6 +843,24 @@ correction, 3D option (:ref:`render-ripley-h-3d`) and CSR envelope, and the
 same note on molecules applies. Open ``Postprocess > Spatial statistics >
 Radial distribution function (RDF)...``; the dialog is the same as for Ripley's
 H function, with rings of 10 nm (50 ``Radius steps`` up to 500 nm) by default.
+
+.. figure:: /images/render-stat-rdf.png
+   :width: 480px
+   :class: screenshot only-light
+   :alt: Plot of the radial distribution function g(r) of Nup96 molecules with the shaded CSR envelope around one
+
+   The radial distribution function of the same Nup96 molecules: g(r) is far
+   above 1 at the distances within a pore and close to 1 beyond the size of
+   a pore.
+
+.. figure:: /images/render-stat-rdf-dark.png
+   :width: 480px
+   :class: screenshot only-dark
+   :alt: Plot of the radial distribution function g(r) of Nup96 molecules with the shaded CSR envelope around one
+
+   The radial distribution function of the same Nup96 molecules: g(r) is far
+   above 1 at the distances within a pore and close to 1 beyond the size of
+   a pore.
 
 The plot shows the mean ``g(r)`` at the ring centers with the CSR envelope
 and, for several picks, the function of each pick. ``Save data`` saves the
@@ -975,6 +1025,24 @@ longer NNDs near the edges of a region, whose neighbors outside of it are not
 seen, are expected as well; no edge correction is applied. NNDs shorter than
 expected indicate clustering within a channel or colocalization between
 channels, longer ones dispersion or segregation.
+
+.. figure:: /images/render-stat-nnd.png
+   :width: 480px
+   :class: screenshot only-light
+   :alt: Plot of the first nearest neighbor distances of Nup96 molecules, a histogram of the data and the mean and range of 99 random simulations
+
+   First nearest neighbor distances of Nup96 molecules in nuclear pore
+   complexes. The distances are shorter than for random positions: the
+   nearest neighbors are in the same pore.
+
+.. figure:: /images/render-stat-nnd-dark.png
+   :width: 480px
+   :class: screenshot only-dark
+   :alt: Plot of the first nearest neighbor distances of Nup96 molecules, a histogram of the data and the mean and range of 99 random simulations
+
+   First nearest neighbor distances of Nup96 molecules in nuclear pore
+   complexes. The distances are shorter than for random positions: the
+   nearest neighbors are in the same pore.
 
 To use it, open ``Postprocess > Spatial statistics > Nearest neighbor
 distances (all channels)...``:

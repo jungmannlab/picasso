@@ -341,6 +341,34 @@ Each frame is decomposed with the undecimated wavelet transform, using a third-o
 
 The spots are then localized by the selected fit, exactly as after the net gradient identification.
 
+.. figure:: /images/localize-wavelet.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Two Picasso Localize windows showing the same frame of a noisy simulated movie with dense emitters, the identified spots boxed in red; left net gradient, right B-spline wavelet identification, which also boxes spots next to brighter ones
+
+   The same frame identified by net gradient (left) and by B-spline wavelet
+   identification with its default settings (right), from the noisy
+   high-density 2D movie of the `SMLM Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Where two spots are
+   close together, the net gradient finds one of them, the wavelet
+   segmentation both.
+
+.. figure:: /images/localize-wavelet-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Two Picasso Localize windows showing the same frame of a noisy simulated movie with dense emitters, the identified spots boxed in red; left net gradient, right B-spline wavelet identification, which also boxes spots next to brighter ones
+
+   The same frame identified by net gradient (left) and by B-spline wavelet
+   identification with its default settings (right), from the noisy
+   high-density 2D movie of the `SMLM Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Where two spots are
+   close together, the net gradient finds one of them, the wavelet
+   segmentation both.
+
 The settings are:
 
 ``Wavelet threshold``
@@ -407,6 +435,20 @@ By default, Picasso analyzes the whole frame. If you are only interested in cert
   Click ``Edit ROIs...`` to open a small dialog where you can add, edit, remove, or clear all ROIs in a table.
 
 To go back to analyzing the whole frame, simply remove all ROIs (double-click them, empty the single-ROI field, or use ``Clear`` in the ``Edit ROIs...`` dialog).
+
+.. figure:: /images/localize-roi.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Localize window with two rectangular ROIs outlined in blue; only spots inside them are boxed in red
+
+   Two ROIs: only the spots inside them are identified.
+
+.. figure:: /images/localize-roi-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Localize window with two rectangular ROIs outlined in blue; only spots inside them are boxed in red
+
+   Two ROIs: only the spots inside them are identified.
 
 If ROIs overlap, Picasso automatically trims them so that no spot is detected twice, so you do not need to draw them precisely. As with the rest of the identification settings, turn on ``Preview`` to check which spots fall inside your ROIs before running the full analysis.
 
@@ -551,6 +593,20 @@ Batch localize
 Each movie is opened, identified, fitted and saved next to it (``_locs.hdf5``), exactly as ``Localize (Identify & Fit)`` does, with the settings of step 1. The status bar shows the movie the batch is at. A movie without metadata (e.g., ``.raw`` without its ``.yaml``) asks for it when it is opened.
 
 A movie that cannot be opened, has no spots or whose fit fails is skipped and the batch goes on. ``Analyze`` > ``Abort``, or canceling a movie while it opens, stops the batch, as does a fit that cannot start (e.g., a missing calibration), since it would not start for the other movies either. At the end, a summary lists the outcome of each movie.
+
+.. figure:: /images/localize-batch-dialog.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Batch localize dialog with a list of three movies and the Add movies, Add folder, Remove and Clear buttons
+
+   The ``Batch localize`` dialog with three movies added.
+
+.. figure:: /images/localize-batch-dialog-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Batch localize dialog with a list of three movies and the Add movies, Add folder, Remove and Clear buttons
+
+   The ``Batch localize`` dialog with three movies added.
 
 .. dropdown:: Python
    :icon: code

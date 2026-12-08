@@ -56,6 +56,24 @@ Removing picks:
   Select another shape to remove picks by clicking them.
 - ``Tools > Clear picks`` (:kbd:`Ctrl+C`) removes all of them.
 
+.. figure:: /images/render-pick-shapes.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Render window showing nuclear pore complexes with one pick of each of the six shapes: a circle, a square, a rectangle, a hexagonal polygon, a box and a ring painted with the brush
+
+   One pick of each shape on nuclear pore complexes: brush (top left),
+   square (top right), rectangle (middle), box (right), circle (below the
+   rectangle) and polygon (bottom).
+
+.. figure:: /images/render-pick-shapes-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing nuclear pore complexes with one pick of each of the six shapes: a circle, a square, a rectangle, a hexagonal polygon, a box and a ring painted with the brush
+
+   One pick of each shape on nuclear pore complexes: brush (top left),
+   square (top right), rectangle (middle), box (right), circle (below the
+   rectangle) and polygon (bottom).
+
 .. _render-pick-sizes:
 
 Pick sizes and mixed shapes

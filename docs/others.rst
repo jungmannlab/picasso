@@ -82,6 +82,20 @@ Changes apply immediately to the module that is open and are saved in the
 :ref:`user-settings-file`); other modules take them on when they are started
 next.
 
+.. figure:: /images/appearance-dialog.png
+   :width: 260px
+   :class: screenshot only-light
+   :alt: Appearance dialog with the Theme, Contrast, Accent color, Font size, Density, Toolbar and Menus settings
+
+   The ``Appearance`` dialog.
+
+.. figure:: /images/appearance-dialog-dark.png
+   :width: 260px
+   :class: screenshot only-dark
+   :alt: Appearance dialog with the Theme, Contrast, Accent color, Font size, Density, Toolbar and Menus settings
+
+   The ``Appearance`` dialog.
+
 The theme does not change the colors of the image content (rendered
 localizations, picks); the background and labels of Design's canvas follow
 it. Charts (e.g., Filter's histograms, Render's plot windows, Simulate's
@@ -141,6 +155,20 @@ The dialog lists the actions grouped by menu, with their shortcuts; shortcuts
 that differ from the defaults are in bold. Besides the menus, **Keyboard
 only** lists the actions without a menu entry, i.e., moving and zooming the
 view in Render, rotating and zooming in its 3D view and zooming in Localize.
+
+.. figure:: /images/shortcuts-dialog.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Keyboard shortcuts dialog of Localize listing the actions of the File menu with their shortcuts, a search field and the editor of the selected action's shortcuts
+
+   The keyboard shortcuts of ``Picasso: Localize``.
+
+.. figure:: /images/shortcuts-dialog-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Keyboard shortcuts dialog of Localize listing the actions of the File menu with their shortcuts, a search field and the editor of the selected action's shortcuts
+
+   The keyboard shortcuts of ``Picasso: Localize``.
 
 The search field finds actions by name or by shortcut, e.g., ``ctrl+e``.
 

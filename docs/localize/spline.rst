@@ -171,6 +171,13 @@ Reading the calibration plot
 
 The diagnostic ``.png`` summarizes the averaged PSF and lets you judge the calibration at a glance. Its title reports the number of beads, the z range, the box and pixel size, and — when available — the model-vs-data agreement (median R² and NRMSE). Every image panel shares one intensity scale, and one camera pixel is drawn at the same physical size in all panels.
 
+.. figure:: /images/calibration-spline.png
+   :width: 100%
+   :alt: Spline calibration plot of an astigmatic PSF; rows of xy slices, xz and yz cross-sections, and four plots of the axial intensity profile, estimated z against stage position, axial bias and axial precision
+
+   The diagnostic plot of a 3D spline calibration built from the bead z-stack of the astigmatic 3D dataset of the `SMLM Challenge 2016 <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__ (`Sage et al., Nature Methods, 2019 <https://doi.org/10.1038/s41592-019-0364-4>`__). The
+   PSF is elongated along x below focus and along y above it.
+
 **xy slices (across z)**
    The PSF seen face-on at evenly spaced z-planes; the in-focus (sharpest) slice is outlined.
 
@@ -201,6 +208,14 @@ Not every detected bead is averaged into the PSF. While registering the beads, P
 This aims to remove doublets, aggregates, and beads sitting at a different height, but it is worth looking at: if many beads are dropped, the PSF may genuinely vary across the field of view, and the calibration is then built from a biased subset.
 
 To look at the filtering, click ``Inspect beads...`` in the message shown when a calibration finishes, or use ``Calibration`` > ``Inspect calibration beads``; the same gallery is written next to the calibration as ``<base>_beads.png``.
+
+.. figure:: /images/calibration-spline-beads.png
+   :width: 480px
+   :alt: Bead gallery of a spline calibration; the averaged PSF and each bead's xy, xz and yz views with its correlation and mean-square error to the average, and a scatter of the beads' dissimilarity with the rejection thresholds as dashed lines
+
+   The bead gallery of the calibration above. All beads agree with the
+   average and none were rejected: their points lie inside the dashed
+   rejection thresholds.
 
 For multichannel data (see :ref:`localize-multichannel-spline` below), each channel (or split-FOV) calibration builds its own PSF model from its own beads and therefore filters independently: the inspector has a channel selector, and one gallery per channel is saved as ``<base>_ch{c}_beads.png``.
 

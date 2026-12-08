@@ -114,6 +114,20 @@ each other. Picks are used unless every channel is grouped; grouped channels
 must give the same structure the same group index in every channel (see also
 :ref:`Synchronize groups <render-sync-groups>`).
 
+.. figure:: /images/render-unfold.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Render window showing DNA origami structures arranged on a square grid, each in its own color
+
+   Picked DNA origami structures unfolded on a square grid.
+
+.. figure:: /images/render-unfold-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing DNA origami structures arranged on a square grid, each in its own color
+
+   Picked DNA origami structures unfolded on a square grid.
+
 .. dropdown:: Python
    :icon: code
    :class-container: api-example
