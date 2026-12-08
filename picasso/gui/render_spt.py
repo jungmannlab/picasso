@@ -772,6 +772,9 @@ class TracksGroupBox(lib.CollapsibleGroupBox):
         self.style_widget.changed.connect(self.changed)
         grid.addWidget(self.style_widget, 2, 0, 1, 2)
         self.toggled.connect(self.changed)
+        # shown once a tracked channel is open, see
+        # ``SPTController.update_box``
+        self.setVisible(False)
 
     def style(self) -> render.OverlayStyle:
         """The look of the lines; the color is None for "Auto"."""
@@ -827,6 +830,9 @@ class SPTController:
         # channel -> (weak reference to its localizations, their
         # ``spt.track_segments`` or None if they are not tracked)
         self._segments = {}
+        # channel -> (weak reference to its localizations, whether they
+        # are tracked)
+        self._tracked = {}
         self.analysis_windows = []
 
     def invalidate(self, channel: int | None = None) -> None:
@@ -840,8 +846,33 @@ class SPTController:
         """
         if channel is None:
             self._segments.clear()
+            self._tracked.clear()
         else:
             self._segments.pop(channel, None)
+            self._tracked.pop(channel, None)
+
+    def _is_tracked(self, channel: int) -> bool:
+        """Whether a channel is tracked (``picasso.spt.is_tracked``).
+        Cached until the channel's localizations change."""
+        locs = self.view.locs[channel]
+        cached = self._tracked.get(channel)
+        if cached is not None and cached[0]() is locs:
+            return cached[1]
+        tracked = spt.is_tracked(locs, self.view.infos[channel])
+        self._tracked[channel] = (weakref.ref(locs), tracked)
+        return tracked
+
+    def update_box(self) -> None:
+        """Show the Tracks box in the Display Settings only while a
+        tracked channel is open. Keeps it as is while the channels are
+        moved to disk, which it does not read back."""
+        view = self.view
+        if view.has_spilled_locs:
+            return
+        box = view.window.display_settings_dlg.tracks_box
+        visible = any(self._is_tracked(c) for c in range(len(view.locs_paths)))
+        if visible == box.isHidden():
+            box.setVisible(visible)
 
     def _channel_segments(self, channel: int) -> tuple | None:
         """Track segments, track ids and start rows of a tracked
@@ -852,7 +883,7 @@ class SPTController:
         cached = self._segments.get(channel)
         if cached is not None and cached[0]() is locs:
             return cached[1]
-        if spt.is_tracked(locs, self.view.infos[channel]):
+        if self._is_tracked(channel):
             data = spt.track_segments(locs)
         else:
             data = None
@@ -866,7 +897,8 @@ class SPTController:
         channels: list[int] | None = None,
     ) -> QtGui.QImage:
         """Draw the tracks of the shown, tracked channels, if the
-        Tracks box in the Display Settings is checked.
+        Tracks box in the Display Settings is checked. Shows or hides
+        the box first, see ``update_box``.
 
         Parameters
         ----------
@@ -885,7 +917,8 @@ class SPTController:
         """
         view = self.view
         box = view.window.display_settings_dlg.tracks_box
-        if not box.isChecked() or not view.n_channels:
+        self.update_box()
+        if box.isHidden() or not box.isChecked() or not view.n_channels:
             return image
         viewport = view.viewport if viewport is None else viewport
         dataset_dialog = view.window.dataset_dialog

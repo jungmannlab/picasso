@@ -37,9 +37,9 @@ Which installer should I use?
   ``vectorfit-gpu``) and support plugins that rely on CUDA, and need an
   NVIDIA graphics card. *CUDA13* needs a Turing or newer GPU and a driver
   of version 580 or newer; otherwise, use *CUDA12*.
-  :ref:`installation-check-cuda` shows how to check your GPU and
-  driver. GPU
-  rendering in Render works with all editions. The editions install to
+  :ref:`Which CUDA build does my PC support? <installation-check-cuda>`
+  shows how to check your GPU and driver. GPU rendering in Render works
+  with all editions. The editions install to
   ``C:\Picasso``, ``C:\Picasso-CUDA12`` and ``C:\Picasso-CUDA13`` and can be
   installed side by side.
 - **macOS:** the one-click installer runs on Apple Silicon (M1 and later)
@@ -49,6 +49,8 @@ Which installer should I use?
   :ref:`faq-python-315`).
 
 See :doc:`getting-started/installation`.
+
+.. _faq-macos-warning:
 
 macOS says it cannot check Picasso for malicious software
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -214,7 +216,12 @@ How do I open localizations from other software?
 Render's ``File > Open`` imports ThunderSTORM ``.csv``, SMAP ``_sml.mat``,
 PyME ``.h5r`` and ``.hdf`` and pyMINFLUX (MINFLUX) ``.pmx`` and ``.csv`` files,
 see :ref:`render-open`; on the command line, ``picasso csv2hdf``,
-``smap2hdf``, ``pyme2hdf`` and ``minflux2hdf`` convert them. To write files
+``smap2hdf``, ``pyme2hdf`` and ``minflux2hdf`` convert them.
+Bruker Vutara (SRX) and Abbelight NEO ``.csv`` files open in Render, too, and
+``picasso vutara2hdf`` and ``abbelight2hdf`` convert them (experimental). Text tables of
+any other software (``.csv``, ``.tsv``, ``.txt``, ...) open with a dialog
+that maps their columns onto Picasso's (:ref:`text tables <render-open-text>`), or convert
+with ``picasso text2hdf`` (:ref:`cmd-text2hdf`). To write files
 for Picasso from your own code, see :ref:`files-minimum-requirements`: they
 need the columns ``frame``, ``x``, ``y``, ``lpx`` and ``lpy`` (in nm), the
 metadata keys ``Width``, ``Height``, ``Frames`` and ``Pixelsize``, and the

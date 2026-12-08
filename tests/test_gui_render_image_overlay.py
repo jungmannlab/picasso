@@ -395,8 +395,12 @@ def test_window_shows_overlay_and_sizes(window, tmp_path):
 def test_window_behind_localizations(window, tmp_path):
     view = window.view
     dialog = window.image_overlay_dialog
+    # saturate the localizations: dimmer pixels are see-through
+    maximum = window.display_settings_dlg.maximum
+    maximum.setValue(maximum.value() / 10)
     locs_only = _qimage_rgb(view.qimage)
     brightest = np.unravel_index(locs_only.sum(axis=2).argmax(), (128, 256))
+    assert tuple(locs_only[brightest]) == tuple(view._color_range[1])
     dialog.load_image(
         _save_png(tmp_path / "wf.png", np.full((16, 32), 128, np.uint8))
     )

@@ -4,6 +4,14 @@ Localize
 .. figure:: /images/localize.png
    :width: 560px
    :alt: Picasso Localize main window showing a single-molecule movie frame with identified spots marked by boxes
+   :class: screenshot only-light
+
+   Picasso Localize with identified spots in a movie frame.
+
+.. figure:: /images/localize-dark.png
+   :width: 560px
+   :alt: Picasso Localize main window showing a single-molecule movie frame with identified spots marked by boxes
+   :class: screenshot only-dark
 
    Picasso Localize with identified spots in a movie frame.
 

@@ -198,3 +198,153 @@ class TestPersistRenderDefaults:
             "adapter": "high-performance",
             "vram_budget_bytes": lib.RENDER_VRAM_BUDGET_MB_DEFAULT * 2**20,
         }
+
+
+class TestSettingsDialogNavigation:
+    """The section of the lines in view stays visible in the settings
+    editor: parent lines are pinned to its top and the full key of the
+    line with the cursor is shown below it."""
+
+    YAML = (
+        "Appearance:\n"
+        "  mode: System\n"
+        "Localize:\n"
+        "  Columns to save:\n"
+        + "".join(f"    column_{i}: true\n" for i in range(200))
+        + "Render:\n"
+        "  items:\n"
+        "  - a: 1\n"
+        "    b: 2\n"
+    )
+
+    @staticmethod
+    def _parents(document, line):
+        from picasso import lib_qt
+
+        block = document.findBlockByNumber(line)
+        return [b.text() for b in lib_qt.yaml_parent_blocks(block)]
+
+    def test_parents_by_indentation(self):
+        from PyQt6 import QtGui
+
+        document = QtGui.QTextDocument(
+            "a:\n- x\nb:\n  - k: 1\n    m: 2\n\n  # note\n  n: 3\n"
+        )
+        assert self._parents(document, 0) == []
+        # a list item is nested under a key with the same indentation
+        assert self._parents(document, 1) == ["a:"]
+        assert self._parents(document, 4) == ["b:", "  - k: 1"]
+        # blank and comment lines belong to the next line
+        assert self._parents(document, 5) == ["b:"]
+        assert self._parents(document, 6) == ["b:"]
+        assert self._parents(document, 7) == ["b:"]
+
+    def test_yaml_key(self):
+        from picasso import lib_qt
+
+        assert lib_qt.yaml_key("    pixel_size: 130") == "pixel_size"
+        assert lib_qt.yaml_key("  - a: 1") == "a"
+        assert lib_qt.yaml_key("  - item") == "item"
+        assert lib_qt.yaml_key("'Columns to save':") == "Columns to save"
+
+    def test_parents_pinned_when_scrolled(self, qt_offscreen, settings_path):
+        settings_path.write_text(self.YAML)
+        dialog = lib.UserSettingsDialog()
+        dialog.show()
+        qt_offscreen.processEvents()
+        sticky = dialog.sticky_lines
+        assert not sticky.isVisible()
+
+        dialog.editor.verticalScrollBar().setValue(50)
+        qt_offscreen.processEvents()
+        assert [b.text() for b in sticky.blocks] == [
+            "Localize:",
+            "  Columns to save:",
+        ]
+        assert sticky.isVisible()
+
+        dialog.editor.verticalScrollBar().setValue(0)
+        qt_offscreen.processEvents()
+        assert not sticky.isVisible()
+
+    def test_click_on_pinned_line_jumps_to_it(
+        self, qt_offscreen, settings_path
+    ):
+        from PyQt6 import QtCore, QtGui
+
+        settings_path.write_text(self.YAML)
+        dialog = lib.UserSettingsDialog()
+        dialog.show()
+        qt_offscreen.processEvents()
+        dialog.editor.verticalScrollBar().setValue(100)
+        qt_offscreen.processEvents()
+        sticky = dialog.sticky_lines
+        y = int(sticky._line_height() * 1.5)  # "  Columns to save:"
+        event = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonPress,
+            QtCore.QPointF(5, y),
+            QtCore.QPointF(5, y),
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        sticky.mousePressEvent(event)
+        qt_offscreen.processEvents()
+        assert dialog.editor.textCursor().block().blockNumber() == 3
+        assert dialog.path_label.text() == "Localize > Columns to save"
+        # scrolled so that its parent is the top line, so nothing is
+        # hidden and nothing pinned
+        assert dialog.editor.verticalScrollBar().value() == 2
+        assert sticky.blocks == []
+
+    def test_path_label_follows_the_cursor(self, qt_offscreen, settings_path):
+        from PyQt6 import QtGui
+
+        settings_path.write_text(self.YAML)
+        dialog = lib.UserSettingsDialog()
+        dialog.show()
+        document = dialog.editor.document()
+        dialog.editor.setTextCursor(document.find("column_7:"))
+        assert dialog.path_label.text() == (
+            "Localize > Columns to save > column_7"
+        )
+        dialog.editor.setTextCursor(document.find("b: 2"))
+        assert dialog.path_label.text() == "Render > items > a > b"
+        dialog.editor.setTextCursor(QtGui.QTextCursor(document))
+        assert dialog.path_label.text() == "Appearance"
+
+    def test_pinned_lines_stay_put_and_pass_the_wheel_on(
+        self, qt_offscreen, settings_path
+    ):
+        from PyQt6 import QtCore, QtGui, QtWidgets
+
+        settings_path.write_text(self.YAML)
+        dialog = lib.UserSettingsDialog()
+        dialog.show()
+        qt_offscreen.processEvents()
+        scroll_bar = dialog.editor.verticalScrollBar()
+        sticky = dialog.sticky_lines
+        scroll_bar.setValue(50)
+        qt_offscreen.processEvents()
+        top = sticky.geometry().top()
+        # updated at once, not after the event loop ran
+        scroll_bar.setValue(60)
+        assert sticky.geometry().top() == top
+        assert [b.text() for b in sticky.blocks] == [
+            "Localize:",
+            "  Columns to save:",
+        ]
+        # the wheel over the pinned lines scrolls the editor
+        position = QtCore.QPointF(5, 5)
+        event = QtGui.QWheelEvent(
+            position,
+            sticky.mapToGlobal(position),
+            QtCore.QPoint(),
+            QtCore.QPoint(0, -120),
+            QtCore.Qt.MouseButton.NoButton,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+            QtCore.Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QtWidgets.QApplication.sendEvent(sticky, event)
+        assert scroll_bar.value() > 60

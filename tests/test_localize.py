@@ -16,6 +16,7 @@ import inspect
 import os
 import sys
 import time
+import types
 import warnings
 
 import h5py
@@ -9546,6 +9547,88 @@ class TestFitAffineTransform:
                 pixelsize=PIXELSIZE,
             )
 
+    @staticmethod
+    def _scattered_beads(n: int = 30, seed: int = 0) -> np.ndarray:
+        """Irregular bead positions in the 256 px frame: unlike a grid, they
+        do not look the same mirrored, so the orientation is unambiguous."""
+        rng = np.random.RandomState(seed)
+        points = []
+        while len(points) < n:
+            p = rng.uniform(20, 236, 2)
+            if all(np.hypot(*(p - q)) > 12 for q in points):
+                points.append(p)
+        return np.array(points)
+
+    # target -> reference, the direction that is fitted
+    REORIENTED = {
+        "flip-x": [[-1.0, 0.0, 258.0], [0.0, 1.0, -2.5], [0.0, 0.0, 1.0]],
+        "flip-y": [[1.0, 0.0, 4.0], [0.0, -1.0, 253.0], [0.0, 0.0, 1.0]],
+        "flip-xy": [[-1.0, 0.0, 258.0], [0.0, -1.0, 253.0], [0.0, 0.0, 1.0]],
+        "far shift": [[1.0, 0.0, 70.0], [0.0, 1.0, -55.0], [0.0, 0.0, 1.0]],
+    }
+
+    @pytest.mark.parametrize("case", sorted(REORIENTED))
+    def test_a_mirrored_or_far_shifted_channel_is_paired(self, case):
+        """A second camera mirrors its color channel, and a channel may sit
+        further off than the pairing radius: the orientation search must
+        pair the beads anyway, where nearest-neighbor matching of the raw
+        positions pairs none correctly."""
+        truth = np.array(self.REORIENTED[case])
+        ref_xy = self._scattered_beads()
+        target_xy = _apply_homogeneous(np.linalg.inv(truth), ref_xy)
+        inside = np.all((target_xy > 10) & (target_xy < 246), axis=1)
+        ref_xy, target_xy = ref_xy[inside], target_xy[inside]
+        calibration, qc = localize.fit_lateral_transform(
+            _affine_bead_image(ref_xy),
+            _affine_bead_image(target_xy),
+            calibration={},
+            box=BOX,
+            identification_method=LATERAL_NG,
+            pixelsize=PIXELSIZE,
+            transform_type="chromatic",
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        assert qc["n_pairs"] == len(ref_xy)
+        mapped = transforms.from_dict(entry["Transform"]).apply(
+            target_xy * PIXELSIZE
+        )
+        assert np.allclose(mapped, ref_xy * PIXELSIZE, atol=0.2 * PIXELSIZE)
+        mirrored = np.linalg.det(truth[:2, :2]) < 0
+        assert entry["Decomposition"]["mirror"] == mirrored
+
+    def test_overlapping_images_stay_unmirrored_on_a_symmetric_grid(
+        self, bead_movies
+    ):
+        """A regular grid looks the same mirrored; the identity is tried
+        first and wins the tie, so overlapping images are never flipped."""
+        movie_ref, movie_cyl, _ = bead_movies
+        calibration, _ = localize.fit_lateral_transform(
+            movie_ref,
+            movie_cyl,
+            calibration={},
+            box=BOX,
+            identification_method=LATERAL_NG,
+            pixelsize=PIXELSIZE,
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        assert not entry["Decomposition"]["mirror"]
+
+    @pytest.mark.parametrize("model", ["translation", "rigid"])
+    def test_a_mirrored_channel_needs_a_model_that_can_mirror(self, model):
+        truth = np.array(self.REORIENTED["flip-x"])
+        ref_xy = self._scattered_beads()
+        target_xy = _apply_homogeneous(np.linalg.inv(truth), ref_xy)
+        with pytest.raises(ValueError, match="mirrored"):
+            localize.fit_lateral_transform(
+                _affine_bead_image(ref_xy),
+                _affine_bead_image(target_xy),
+                calibration={},
+                box=BOX,
+                identification_method=LATERAL_NG,
+                pixelsize=PIXELSIZE,
+                model=model,
+            )
+
     def test_qc_carries_the_plot_inputs(self, bead_movies):
         movie_ref, movie_cyl, ref_xy = bead_movies
         _, qc = localize.fit_lateral_transform(
@@ -9712,6 +9795,158 @@ class TestShortMovieDisplayGUI:
         assert brightest == 0  # uniform data really is featureless
 
 
+class TestLateralTransformFromMatrix:
+    """A lateral correction entered as a matrix, in another program's
+    convention, ends up as the transform Picasso would have fitted."""
+
+    PIXELSIZE = 108.0
+    AFFINE = transforms.AffineTransform(
+        matrix=[[1.002, -0.01, 3.2], [0.008, 0.997, -2.1], [0.0, 0.0, 1.0]]
+    )
+    PROJECTIVE = transforms.ProjectiveTransform(
+        matrix=[[1.002, -0.01, 3.2], [0.008, 0.997, -2.1], [1e-5, -2e-5, 1.0]]
+    )
+
+    @pytest.mark.parametrize("model", ["affine", "projective"])
+    @pytest.mark.parametrize("first_pixel_center", [0.0, 0.5, 1.0])
+    @pytest.mark.parametrize(
+        "direction", ["target_to_reference", "reference_to_target"]
+    )
+    @pytest.mark.parametrize("layout", ["column", "row"])
+    @pytest.mark.parametrize("unit", ["nm", "px"])
+    def test_every_convention_converts_to_picasso(
+        self, model, first_pixel_center, direction, layout, unit
+    ):
+        """The truth is a Picasso transform (camera pixels, target ->
+        reference, first pixel center 0); written out the way the other
+        program holds it, it must convert back to the same map in nm."""
+        truth = self.AFFINE if model == "affine" else self.PROJECTIVE
+        c = first_pixel_center
+        other = truth.compose_translations(pre=(-c, -c), post=(c, c))
+        if direction == "reference_to_target":
+            other = other.inverse()
+        if unit == "nm":
+            other = other.rescaled(self.PIXELSIZE)
+        matrix = other.matrix.T if layout == "row" else other.matrix
+        calibration = localize.lateral_transform_from_matrix(
+            matrix,
+            calibration={},
+            unit=unit,
+            pixelsize=self.PIXELSIZE,
+            direction=direction,
+            layout=layout,
+            first_pixel_center=c,
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        got = transforms.from_dict(entry["Transform"])
+        assert got.model == model
+        xy = np.random.RandomState(0).uniform(0, 500, (20, 2))
+        want = truth.rescaled(self.PIXELSIZE)
+        assert np.allclose(
+            got.apply(xy * self.PIXELSIZE),
+            want.apply(xy * self.PIXELSIZE),
+            atol=1e-6,
+        )
+
+    @pytest.mark.parametrize(
+        "text, layout",
+        [
+            ("1 0 5\n0 1 -3", "column"),
+            ("[1 0 5; 0 1 -3; 0 0 1]", "column"),
+            ("[[1, 0, 5], [0, 1, -3]]", "column"),
+            ("1\t0\t5\n0\t1\t-3\n", "column"),
+            ("1 0 5 0 1 -3", "column"),
+            ("1 0; 0 1; 5 -3", "row"),
+            ("1 0 0 1 5 -3", "row"),
+        ],
+    )
+    def test_pasted_text_is_read(self, text, layout):
+        calibration = localize.lateral_transform_from_matrix(
+            text, calibration={}, layout=layout
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        assert np.allclose(
+            entry["Transform"]["matrix"], [[1, 0, 5], [0, 1, -3], [0, 0, 1]]
+        )
+
+    def test_the_entry_records_what_was_entered(self):
+        calibration = localize.lateral_transform_from_matrix(
+            "1 0 0; 0 1 0; 2 1 1",
+            calibration={},
+            transform_type="astigmatism",
+            unit="px",
+            pixelsize=100.0,
+            layout="row",
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        assert entry["Type"] == "astigmatism"
+        assert entry["Source"] == "manual"
+        assert entry["Entered matrix"] == [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 1.0, 1.0],
+        ]
+        assert entry["Entered as"]["unit"] == "px"
+        assert entry["Pixelsize (nm)"] == 100.0
+        assert entry["Decomposition"]["tx_nm"] == pytest.approx(200.0)
+        assert entry[io.FORMAT_VERSION_ATTR] == io.FORMAT_VERSION
+        assert lib.describe_lateral_transforms(calibration) == [
+            "astigmatism, affine (entered manually)"
+        ]
+
+    def test_it_replaces_an_entry_of_the_same_type_and_is_applied(self):
+        calibration = localize.lateral_transform_from_matrix(
+            "1 0 10; 0 1 0", calibration={}
+        )
+        calibration = localize.lateral_transform_from_matrix(
+            "1 0 0; 0 1 -5", calibration=calibration
+        )
+        (entry,) = lib.lateral_transforms(calibration)
+        locs = pd.DataFrame({"x": [100.0], "y": [200.0]})
+        moved = lib.apply_lateral_transforms(locs, calibration)
+        assert moved["x"].iloc[0] == pytest.approx(100.0)
+        assert moved["y"].iloc[0] == pytest.approx(195.0)
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            ({"matrix": "1 0; 0 1"}, "2 x 3 or 3 x 3"),
+            ({"matrix": "1 0 0; 0 0 0"}, "not invertible"),
+            ({"matrix": "1 0 x; 0 1 0"}, "only numbers"),
+            ({"matrix": [[1, 0, np.nan], [0, 1, 0]]}, "non-finite"),
+            ({"matrix": "1 0 0; 0 1 0", "unit": "px"}, "pixel size"),
+            (
+                {"matrix": "1 0 0; 0 1 0", "first_pixel_center": 1},
+                "pixel size",
+            ),
+            ({"matrix": "1 0 0; 0 1 0", "unit": "um"}, "Unknown unit"),
+            ({"matrix": "1 0 0; 0 1 0", "layout": "x"}, "Unknown layout"),
+            (
+                {"matrix": "1 0 0; 0 1 0", "transform_type": "drift"},
+                "Unknown lateral transform type",
+            ),
+        ],
+    )
+    def test_bad_input_is_rejected(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            localize.lateral_transform_from_matrix(calibration={}, **kwargs)
+
+    def test_a_multichannel_calibration_is_rejected(self):
+        with pytest.raises(ValueError, match="single-channel"):
+            localize.lateral_transform_from_matrix(
+                "1 0 0; 0 1 0",
+                calibration={"model": "spline-3d-multichannel"},
+            )
+
+    def test_an_implausible_scale_warns(self):
+        """A pixel-size-scaled matrix read as a plain transform is a typical
+        unit mix-up; the area change gives it away."""
+        with pytest.warns(UserWarning, match="scales areas"):
+            localize.lateral_transform_from_matrix(
+                "108 0 0; 0 108 0", calibration={}
+            )
+
+
 @pytest.mark.gui
 class TestAffinePairingOverlayGUI:
     """The bead pairing of an affine calibration, drawn in the Localize
@@ -9848,6 +10083,53 @@ class TestCalibrateAffineDialogGUI:
         dialog.calibrate_button.click()
         assert requested == [True]
         assert dialog.isVisible()
+
+    def test_matrix_source_shows_only_its_widgets(self):
+        dialog = self._dialog()
+        assert dialog.source == "fit"
+        assert dialog.matrix_box.isHidden() and not dialog.fit_box.isHidden()
+        dialog.source_combo.setCurrentIndex(1)
+        assert dialog.source == "matrix"
+        assert dialog.fit_box.isHidden() and not dialog.matrix_box.isHidden()
+        assert dialog.calibrate_button.text() == "Save"
+
+    def test_matrix_readout_describes_or_rejects_the_entry(self):
+        dialog = self._dialog()
+        dialog.source_combo.setCurrentIndex(1)
+        dialog.matrix_edit.setPlainText("[1 0 50; 0 1 -20]")
+        assert "shift x 50.0 / y -20.0 nm" in dialog.matrix_preview.text()
+        assert dialog.calibrate_button.isEnabled()
+        # in camera pixels the shift is converted with the pixel size
+        dialog.matrix_pixelsize_spin.setValue(100.0)
+        dialog.matrix_unit_combo.setCurrentIndex(
+            dialog.matrix_unit_combo.findData("px")
+        )
+        assert "shift x 5000.0" in dialog.matrix_preview.text()
+        dialog.matrix_edit.setPlainText("1 0; 0 1 2")
+        assert "same length" in dialog.matrix_preview.text()
+        assert not dialog.calibrate_button.isEnabled()
+
+    def test_saving_an_entered_matrix_appends_it(self, tmp_path):
+        """'Save' converts the matrix with the dialog's conventions and
+        appends it to the selected calibration file."""
+        dialog = self._dialog()
+        dialog.source_combo.setCurrentIndex(1)
+        dialog.type_combo.setCurrentIndex(1)  # chromatic
+        dialog.matrix_edit.setPlainText("1 0 0\n0 1 0\n2 -1 1")
+        dialog.matrix_layout_combo.setCurrentIndex(
+            dialog.matrix_layout_combo.findData("row")
+        )
+        path = str(tmp_path / "lateral.yaml")
+        dialog.calibration_edit.setText(path)
+        fake_window = types.SimpleNamespace(status_bar=QtWidgets.QStatusBar())
+        localize_gui.Window._save_lateral_matrix(fake_window, dialog)
+        (entry,) = lib.lateral_transforms(io.load_any_calibration(path))
+        assert entry["Type"] == "chromatic"
+        assert entry["Source"] == "manual"
+        assert entry["Entered as"]["layout"] == "row"
+        matrix = np.array(entry["Transform"]["matrix"])
+        assert np.allclose(matrix[:2, 2], [2.0, -1.0])
+        assert "appended" in fake_window.status_bar.currentMessage()
 
     def test_close_button_closes_it(self):
         dialog = self._dialog()

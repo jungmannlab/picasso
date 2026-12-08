@@ -238,6 +238,8 @@ _QT_NAMES = (
     "MetadataDialog",
     "ProgressDialog",
     "StatusDialog",
+    "ElidedStatusBar",
+    "use_elided_status_bar",
     "TaskProgressDialog",
     "TaskProgress",
     "Task",
@@ -254,6 +256,7 @@ _QT_NAMES = (
     "RangeSlider",
     "SpinBoxRangeSlider",
     "DensityContrastSlider",
+    "ContrastBar",
     "GenericPlotWindow",
     "RemoveColumnsDialog",
     "HelpButton",
@@ -4715,21 +4718,31 @@ def plot_rel_sigma_check(
 
 
 def unfold_localizations_square(
-    locs: pd.DataFrame,
-    info: list[dict],
+    locs: pd.DataFrame | list[pd.DataFrame],
+    info: list[dict] | list[list[dict]],
     *,
     n_square: int = 10,
     spacing: int | float = 250.0,
-) -> tuple[pd.DataFrame, list[dict]]:
+) -> (
+    tuple[pd.DataFrame, list[dict]]
+    | tuple[list[pd.DataFrame], list[list[dict]]]
+):
     """Shift localizations onto a square grid (tile) based on their
     group indices. The localizations must contain a 'group' column.
 
+    Several channels can be unfolded together: each group then gets the
+    same tile in every channel, and the channels keep their positions
+    relative to each other within a tile. The group indices must
+    therefore refer to the same structures in all channels, e.g., the
+    picks the localizations were taken from (see ``sync_groups``).
+
     Parameters
     ----------
-    locs : pd.DataFrame
-        Localizations to be unfolded. Must contain a 'group' column.
-    info : list of dicts
-        Localization metadata.
+    locs : pd.DataFrame or list of pd.DataFrame
+        Localizations to be unfolded, or one DataFrame per channel.
+        Each must contain a 'group' column.
+    info : list of dicts or list of lists of dicts
+        Localization metadata, or the metadata of each channel.
     n_square : int, optional
         Number of groups per square side. Default is 10.
     spacing : int or float, optional
@@ -4737,58 +4750,87 @@ def unfold_localizations_square(
 
     Returns
     -------
-    shifted_locs : pd.DataFrame
+    shifted_locs : pd.DataFrame or list of pd.DataFrame
         Localizations shifted onto a square grid based on their group
-        indices.
-    info : list of dicts
-        Metadata of ``shifted_locs``: ``info`` with the new field of
-        view (``Width`` and ``Height``) and an entry recording the
-        unfolding appended, see ``lib.append_metadata``.
+        indices; one DataFrame per channel if a list was given. The
+        groups are renumbered consecutively from 0 (in the order of
+        the original indices, across all channels).
+    info : list of dicts or list of lists of dicts
+        Metadata of ``shifted_locs`` (of each channel): ``info`` with
+        the new field of view (``Width`` and ``Height``, the same in all
+        channels) and an entry recording the unfolding appended, see
+        ``lib.append_metadata``.
     """
-    assert "group" in locs.columns, (
-        "Localizations must contain a 'group' column."
+    single = isinstance(locs, pd.DataFrame)
+    channels = [locs] if single else list(locs)
+    infos = [info] if single else list(info)
+    if len(channels) != len(infos):
+        raise ValueError(
+            f"Got {len(channels)} localization lists but {len(infos)}"
+            " metadata lists."
+        )
+    for channel in channels:
+        assert "group" in channel.columns, (
+            "Localizations must contain a 'group' column."
+        )
+    channels = [channel.copy() for channel in channels]  # pandas warning
+
+    # number the groups consecutively from 0, across all channels, so
+    # that a group takes the same tile in each of them
+    unique_groups = np.unique(
+        np.concatenate([channel["group"].to_numpy() for channel in channels])
     )
-    # ensure groups are consecutive integers starting from 0
-    locs = locs.copy()  # pandas SettingWithCopyWarning
-    updated_info = deepcopy(info)
-    unique_groups = np.unique(locs["group"])
-    group_mapping = {old: new for new, old in enumerate(unique_groups)}
-    locs["group"] = locs["group"].map(group_mapping)
+    for channel in channels:
+        channel["group"] = np.searchsorted(
+            unique_groups, channel["group"].to_numpy()
+        )
 
-    # shift localizations to the middle of the FOV and by the COM
-    # of each group
-    width, height = field_of_view(updated_info)
-    cx = width / 2
-    cy = height / 2
-    for group_id in np.unique(locs["group"]):
-        mask = locs["group"] == group_id
-        mean_x = locs.loc[mask, "x"].mean()
-        mean_y = locs.loc[mask, "y"].mean()
-        locs.loc[mask, "x"] += cx - mean_x
-        locs.loc[mask, "y"] += cy - mean_y
-
-    # unfold onto grid
-    locs["x"] += np.mod(locs["group"], n_square) * spacing
-    locs["y"] += np.floor(locs["group"] / n_square) * spacing
-
-    locs["x"] -= locs["x"].mean()
-    locs["y"] -= locs["y"].mean()
-    locs["x"] += np.absolute(locs["x"].min())
-    locs["y"] += np.absolute(locs["y"].min())
-
-    # Update FOV (camera pixels) and clean up
-    pixelsize = float(get_from_metadata(updated_info, "Pixelsize"))
-    updated_info = overwrite_metadata(
-        updated_info, "Width", int(np.floor(locs["x"].max() / pixelsize)) + 1
+    # center each group on its center of mass, pooled over the channels
+    # so that their registration is kept, and move it onto its tile
+    pooled = pd.concat(
+        [channel[["group", "x", "y"]] for channel in channels],
+        ignore_index=True,
     )
-    updated_info = overwrite_metadata(
-        updated_info, "Height", int(np.floor(locs["y"].max() / pixelsize)) + 1
-    )
+    com = pooled.groupby("group")[["x", "y"]].mean()
+    for channel in channels:
+        group = channel["group"].to_numpy()
+        channel["x"] += (
+            np.mod(group, n_square) * spacing
+            - com["x"].reindex(group).to_numpy()
+        )
+        channel["y"] += (
+            np.floor_divide(group, n_square) * spacing
+            - com["y"].reindex(group).to_numpy()
+        )
+
+    # move the grid to the origin
+    x_min = min(channel["x"].min() for channel in channels if len(channel))
+    y_min = min(channel["y"].min() for channel in channels if len(channel))
+    for channel in channels:
+        channel["x"] -= x_min
+        channel["y"] -= y_min
+    x_max = max(channel["x"].max() for channel in channels if len(channel))
+    y_max = max(channel["y"].max() for channel in channels if len(channel))
+
+    # update the FOV (camera pixels) and record the step
     entry = step_info(
         "Unfold groups",
         **{"Groups per row": n_square, "Spacing (nm)": spacing},
     )
-    return locs, append_metadata(updated_info, entry)
+    updated_infos = []
+    for channel_info in infos:
+        updated_info = deepcopy(channel_info)
+        pixelsize = float(get_from_metadata(updated_info, "Pixelsize"))
+        updated_info = overwrite_metadata(
+            updated_info, "Width", int(np.floor(x_max / pixelsize)) + 1
+        )
+        updated_info = overwrite_metadata(
+            updated_info, "Height", int(np.floor(y_max / pixelsize)) + 1
+        )
+        updated_infos.append(append_metadata(updated_info, entry))
+    if single:
+        return channels[0], updated_infos[0]
+    return channels, updated_infos
 
 
 def sync_groups(locs: list[pd.DataFrame]) -> list[pd.DataFrame]:
@@ -5113,5 +5155,9 @@ def describe_lateral_transforms(calibration: dict | list | None) -> list[str]:
         model = (transform.get("Transform") or {}).get("model")
         pairs = transform.get("Bead pairs")
         label = f"{purpose}, {model}" if model else str(purpose)
-        described.append(f"{label} ({pairs} bead pairs)" if pairs else label)
+        if pairs:
+            label += f" ({pairs} bead pairs)"
+        elif transform.get("Source") == "manual":
+            label += " (entered manually)"
+        described.append(label)
     return described

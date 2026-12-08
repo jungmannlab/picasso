@@ -319,7 +319,6 @@ def test_render_drops_its_caches_and_redraws_the_same(render_window):
         render_window.display_settings_dlg.contrast_slider,
     ):
         slider._last_image = view.image
-    render_window.slicer_dialog.slicer_cache = {0: QtGui.QPixmap(4, 4)}
 
     assert render_window.release_idle_memory()
 
@@ -330,7 +329,6 @@ def test_render_drops_its_caches_and_redraws_the_same(render_window):
     assert render_window.display_settings_dlg.contrast_slider._last_image is (
         None
     )
-    assert render_window.slicer_dialog.slicer_cache == {}
     assert len(view.locs) == 2  # the data stays
     # a contrast change renders again, the same
     view.update_scene(use_cache=True)
@@ -494,7 +492,7 @@ def test_render_dialogs_follow_the_channels(render_window, spilling):
     assert render_window.mask_settings_dialog.locs is view.locs
     assert not view.has_spilled_locs  # read back by the dialog
     render_window.release_idle_memory()
-    zcoord = render_window.slicer_dialog.zcoord
+    zcoord = render_window.slicer_dialog.channel_values("z")
     assert [len(z) for z in zcoord] == [len(locs) for locs in view.locs]
 
 

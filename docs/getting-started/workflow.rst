@@ -13,7 +13,7 @@ their shortcuts or from a terminal with ``picasso <module>`` (for example
 
 .. tip::
 
-   We provide an example dataset showing 20 nm grid DNA origami. It's a cropped movie from `Strauss and Jungmann. Nature Methods, 2020 <https://doi.org/10.1038/s41592-020-0869-x>`_ (Fig 2b, R6). You can practice all the steps listed below on this experimental dataset. Download ``example_movie.tif`` from this `Zenodo record <https://doi.org/10.5281/zenodo.23669134>`_ (the record holds other files as well; only ``example_movie.tif`` is needed here). Use ``EM Gain = 1``, ``Sensitivity = 0.53``, ``Baseline = 100`` and ``Pixel size = 130``.
+   We provide an example dataset showing 20 nm grid DNA origami. It's a cropped movie from `Strauss and Jungmann. Nature Methods, 2020 <https://doi.org/10.1038/s41592-020-0869-x>`_ (Fig 2b, R6). You can practice all the steps listed below on this experimental dataset. Download ``picasso.rar`` from this `Zenodo record <https://doi.org/10.5281/zenodo.23669134>`_ and extract it, e.g., with 7-Zip (Windows) or The Unarchiver (macOS). The archive holds other files as well; only ``example_movie.tif`` is needed here. Use ``EM Gain = 1``, ``Sensitivity = 0.53``, ``Baseline = 100`` and ``Pixel size = 130``.
 
 .. rubric:: Key words used on this page
 
@@ -160,6 +160,24 @@ Set the identification parameters
 Open ``Analyze > Parameters...``. Two settings in the ``Identification`` group
 decide which spots are fitted.
 
+.. figure:: /images/localize-parameters.png
+   :width: 360px
+   :class: screenshot only-light
+   :alt: The Parameters dialog of Picasso Localize with the Identification group (box side length 7, min. net gradient 5000, Preview ticked) and the Photon Conversion group (EM gain 1, baseline 100, sensitivity 0.53, pixel size 130 nm); the other groups are collapsed
+
+   The ``Parameters`` dialog with the values used for the example data. Only
+   the ``Identification`` and ``Photon Conversion`` groups are needed on this
+   page; click the header of a group to collapse or expand it.
+
+.. figure:: /images/localize-parameters-dark.png
+   :width: 360px
+   :class: screenshot only-dark
+   :alt: The Parameters dialog of Picasso Localize with the Identification group (box side length 7, min. net gradient 5000, Preview ticked) and the Photon Conversion group (EM gain 1, baseline 100, sensitivity 0.53, pixel size 130 nm); the other groups are collapsed
+
+   The ``Parameters`` dialog with the values used for the example data. Only
+   the ``Identification`` and ``Photon Conversion`` groups are needed on this
+   page; click the header of a group to collapse or expand it.
+
 **Box side length**
    The size, in camera pixels (a count of pixels on the detector grid, not a
    length in nm), of the box cut out around each spot. Only the pixels inside
@@ -189,12 +207,25 @@ decide which spots are fitted.
 
 .. figure:: /images/first-steps-net-gradient.png
    :width: 100%
-   :alt: Two Localize windows showing the same frame with Preview on; left, 32 red boxes, many of them on empty background; right, 14 red boxes, each on a spot
+   :alt: Two Localize windows showing the same frame with Preview on; left, 32 red boxes, many of them on empty background; right, 19 red boxes, each on a spot
+   :class: screenshot only-light
 
    The same frame with ``Preview`` on. **Left:** ``Min. net gradient`` is too
-   low, and many boxes sit on background noise (32 spots found). **Right:** a
-   good value (here: 5,000), with a box on every spot (14 spots found). Spots at the very
-   edge of the frame get no box, because the box would not fit into the frame.
+   low (here: 1,500), and many boxes sit on background noise (32 spots
+   found). **Right:** a good value (here: 5,000), with a box on every spot
+   (19 spots found). A spot at the edge of the frame gets a box, too, shifted
+   to lie inside the frame.
+
+.. figure:: /images/first-steps-net-gradient-dark.png
+   :width: 100%
+   :alt: Two Localize windows showing the same frame with Preview on; left, 32 red boxes, many of them on empty background; right, 19 red boxes, each on a spot
+   :class: screenshot only-dark
+
+   The same frame with ``Preview`` on. **Left:** ``Min. net gradient`` is too
+   low (here: 1,500), and many boxes sit on background noise (32 spots
+   found). **Right:** a good value (here: 5,000), with a box on every spot
+   (19 spots found). A spot at the edge of the frame gets a box, too, shifted
+   to lie inside the frame.
 
 Set the camera parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -349,13 +380,24 @@ Two filters that are often useful:
   which come from dim spots.
 
 .. figure:: /images/first-steps-filter.png
-   :width: 520px
+   :width: 540px
    :alt: Picasso Filter histogram of the sx column after filtering, a single peak around 113 nm with the values kept between 100 and 130 nm
+   :class: screenshot only-light
 
    The ``sx`` histogram of the example data after keeping the values between
    100 and 130 nm (the peak lies at about 113 nm): the main peak stays, the
    widest and narrowest spots are removed. The title shows how many
-   localizations are left (here 35,413).
+   localizations are left (here 43,630).
+
+.. figure:: /images/first-steps-filter-dark.png
+   :width: 540px
+   :alt: Picasso Filter histogram of the sx column after filtering, a single peak around 113 nm with the values kept between 100 and 130 nm
+   :class: screenshot only-dark
+
+   The ``sx`` histogram of the example data after keeping the values between
+   100 and 130 nm (the peak lies at about 113 nm): the main peak stays, the
+   widest and narrowest spots are removed. The title shows how many
+   localizations are left (here 43,630).
 
 More: :doc:`/filter`.
 
@@ -378,8 +420,19 @@ Open and explore the image
    ``Max. density`` in ``View > Display settings...``.
 
 .. figure:: /images/first-steps-render.png
-   :width: 520px
+   :width: 540px
    :alt: Picasso Render window zoomed in on one structure of the example data; its binding sites appear as separate bright clusters, with a 20 nm scale bar
+   :class: screenshot only-light
+
+   The example data in Render, zoomed in on a single 20 nm grid DNA origami, whose binding
+   sites appear as separate clusters. The localizations shown here are already
+   drift-corrected (see below); before the correction, each structure looks
+   smeared.
+
+.. figure:: /images/first-steps-render-dark.png
+   :width: 540px
+   :alt: Picasso Render window zoomed in on one structure of the example data; its binding sites appear as separate bright clusters, with a 20 nm scale bar
+   :class: screenshot only-dark
 
    The example data in Render, zoomed in on a single 20 nm grid DNA origami, whose binding
    sites appear as separate clusters. The localizations shown here are already
@@ -393,10 +446,39 @@ A DNA-PAINT acquisition takes minutes to hours, and during that time the
 sample slowly moves (drifts) up to thousands of nanometers. Without correction, each
 structure is smeared along the path of the drift.
 
-1. Select ``Postprocess > Undrift by AIM...`` and keep the default settings.
+1. Select ``Postprocess > Undrift by AIM...``, set ``Segmentation`` to 10
+   frames and keep the other default settings. The example data drift fast,
+   and the shorter the segments, the faster the drift that AIM can follow.
+
+   .. warning::
+
+      A segmentation of 10 suits the example data, but it may be too low for
+      your own data: if a segment holds too few localizations of the same
+      binding sites as the next one, AIM diverges and the drift curves jump
+      or run away. In that case, increase ``Segmentation`` (the default is
+      100). See :ref:`render-aim`.
 2. When the calculation is done, the estimated drift is plotted and the image
-   is updated. The drift curves should be smooth; tens of nanometers over
+   is updated. The drift curves should follow a steady course, with only
+   small jitter from segment to segment; tens to hundreds of nanometers over
    the movie are common.
+
+   .. figure:: /images/drift-aim.png
+      :width: 580px
+      :class: screenshot only-light
+      :alt: Drift Plot window: left, the drift in x and y in nm against the frame number, two curves with small jitter; right, the path of the drift in the x-y plane
+
+      The drift of the example data estimated by AIM with a segmentation of
+      10 frames: x and y against the frame (left) and the path of the sample
+      in the x-y plane (right).
+
+   .. figure:: /images/drift-aim-dark.png
+      :width: 580px
+      :class: screenshot only-dark
+      :alt: Drift Plot window: left, the drift in x and y in nm against the frame number, two curves with small jitter; right, the path of the drift in the x-y plane
+
+      The drift of the example data estimated by AIM with a segmentation of
+      10 frames: x and y against the frame (left) and the path of the sample
+      in the x-y plane (right).
 3. Save the corrected localizations with ``File > Save localizations...``
    (``<file>_render.hdf5``). Use this file for all further analysis.
 
@@ -426,8 +508,18 @@ DNA origami, or single binding sites, for closer inspection and further analysis
    localization gets a ``group`` column with the number of its pick.
 
 .. figure:: /images/first-steps-render-pick.png
-   :width: 520px
-   :alt: Picasso Render window showing the structure from above with a yellow circular pick around each of its ten binding sites
+   :width: 540px
+   :alt: Picasso Render window showing the structure from above with a yellow circular pick around each of its binding sites
+   :class: screenshot only-light
+
+   Circular picks (yellow) on the binding sites of the structure shown above.
+   The pick diameter was set smaller than the default, so that each pick
+   covers a single binding site.
+
+.. figure:: /images/first-steps-render-pick-dark.png
+   :width: 540px
+   :alt: Picasso Render window showing the structure from above with a yellow circular pick around each of its binding sites
+   :class: screenshot only-dark
 
    Circular picks (yellow) on the binding sites of the structure shown above.
    The pick diameter was set smaller than the default, so that each pick

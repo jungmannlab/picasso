@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 from PyQt6 import QtWidgets
 
+from picasso import lib_qt
 from picasso.gui import render as gui_render
 from tests.test_gui_render_analysis import (
     APPLY_TO_ALL,
@@ -2040,6 +2041,32 @@ def test_channel_title_of_a_short_path_is_reset(
     window.close()
 
 
+def test_long_file_name_does_not_widen_the_files_dialog(
+    qt_offscreen, tmp_path
+):
+    """The file names are elided, so a long one barely widens the
+    channel table, and the table shrinks again once it is closed."""
+    from tests.test_gui_render_tasks import _info, _locs
+
+    window = _window(tmp_path)
+    dataset = window.dataset_dialog
+    one_channel = dataset.table.minimumWidth()
+    long_name = "a_very_long_experiment_name_" * 6 + "R2.hdf5"
+    window.view.add(long_name, _locs(), _info(), render_=False)
+    check = dataset.checks[1]
+    assert isinstance(check, lib_qt.ElidedCheckBox)
+    assert check.text().startswith("a_very_long")  # titles stay whole
+    name_width = check.fontMetrics().horizontalAdvance(check.text())
+    assert dataset.table.minimumWidth() < one_channel + name_width / 4
+    dataset.show()
+    QtWidgets.QApplication.processEvents()
+    assert check.is_elided()
+    assert check.displayed_text().endswith("R2")
+    dataset.close_file(dataset.closebuttons[1].objectName(), True)
+    assert dataset.table.minimumWidth() == one_channel
+    window.close()
+
+
 def test_channel_color_from_the_color_picker(window, answers, monkeypatch):
     from PyQt6 import QtGui
 
@@ -2109,12 +2136,53 @@ def test_unfold_clusters_onto_a_grid(window, answers):
     assert locs["group"].nunique() == N_CLUSTERS
 
 
-def test_unfold_needs_groups_and_one_channel(window, window2, answers):
+def test_unfold_needs_groups(window, answers):
     answers.record_messages()
     window.view.unfold_groups_square()
-    window2.view.unfold_groups_square()
     assert "need to be grouped" in answers.messages[0]
-    assert answers.messages[1] == "Please load only one channel."
+
+
+def _second_channel_shifted(window, dx: float = 30.0) -> None:
+    """Make channel 1 a copy of channel 0, ``dx`` nm to the right."""
+    locs = window.view.locs[0].copy()
+    locs["x"] += dx
+    window.view.locs[1] = locs
+
+
+def test_unfold_picks_of_several_channels(window2, answers):
+    view = window2.view
+    _second_channel_shifted(window2)
+    _circle_picks(window2, n=4)
+    view.locs[1]["group"] = np.int32(7)  # kept, the picks are used
+    answers.integer(2, 1000)
+    view.unfold_groups_square()
+    assert view._picks == []
+    assert "group" not in view.locs[0].columns
+    assert (view.locs[1]["group"] == 7).all()
+    # both channels on the same 2 x 2 grid, still 30 nm apart
+    for locs in view.locs:
+        assert np.ptp(locs["x"]) > 1000 and np.ptp(locs["y"]) > 1000
+    np.testing.assert_allclose(
+        view.locs[1]["x"].mean() - view.locs[0]["x"].mean(), 30.0
+    )
+    assert view.infos[0][-1]["Step"] == view.infos[1][-1]["Step"]
+
+
+def test_unfold_clusters_of_several_channels(window2, answers):
+    from tests.test_gui_render_tasks import N_CLUSTERS
+
+    _second_channel_shifted(window2)
+    _group(window2)
+    n_locs = [len(locs) for locs in window2.view.locs]
+    answers.integer(5, 500)
+    window2.view.unfold_groups_square()
+    for locs, n in zip(window2.view.locs, n_locs):
+        assert len(locs) == n
+        assert locs["group"].nunique() == N_CLUSTERS
+    np.testing.assert_allclose(
+        window2.view.locs[1]["x"].mean() - window2.view.locs[0]["x"].mean(),
+        30.0,
+    )
 
 
 def _window_with_a_fiducial(tmp_path) -> gui_render.Window:
@@ -2722,12 +2790,24 @@ def test_dropped_drift_of_another_movie_is_refused(
     np.testing.assert_array_equal(_xy(window2.view), before)
 
 
-def test_dropped_text_that_is_no_drift_or_fov(window, tmp_path):
+def test_dropped_text_that_is_no_drift_or_fov(window, tmp_path, monkeypatch):
+    """Such a .txt is offered as a table of localizations (see
+    ``TextImportDialog``); canceling it leaves the loaded data."""
+    asked = []
+
+    def get_options(cls, path, pixelsize, parent=None):
+        asked.append(os.path.basename(path))
+        return None  # canceled
+
+    monkeypatch.setattr(
+        gui_render.TextImportDialog, "get_options", classmethod(get_options)
+    )
     (tmp_path / "words.txt").write_text("not numbers\n")
     (tmp_path / "three.txt").write_text("1 2 3\n")
     before = _xy(window.view)
     _drop(window, tmp_path / "words.txt")
     _drop(window, tmp_path / "three.txt")
+    assert asked == ["words.txt", "three.txt"]
     np.testing.assert_array_equal(_xy(window.view), before)
 
 

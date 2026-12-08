@@ -1526,6 +1526,186 @@ def _wait_for_load(window):
     raise AssertionError("the movie load did not finish")
 
 
+def _wait_for_batch(window, timeout=30.0):
+    """Serve the batch localization's steps until it is done."""
+    deadline = time.monotonic() + timeout
+    while window._batch is not None:
+        QtWidgets.QApplication.processEvents()
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                "the batch localization did not finish: "
+                f"{window._batch}, load={window._load_thread}, "
+                f"worker={window._active_worker}, "
+                f"multi={window._multi_fit, window._multi_identify}, "
+                f"modal={QtWidgets.QApplication.activeModalWidget()}, "
+                f"status={window.status_bar.currentMessage()!r}"
+            )
+        QtCore.QThread.msleep(5)
+    _wait(window)
+
+
+@pytest.fixture
+def batch_movies(window, tmp_path, monkeypatch):
+    """Two movies with spots, answering their metadata prompts."""
+    asked = _describe_raw(monkeypatch)
+    window.parameters_dialog.mng_slider.setValue(2000)
+    paths = [
+        _raw(tmp_path / "a.raw"),
+        _raw(tmp_path / "b.raw", _spot_movie(seed=1)),
+    ]
+    return paths, asked
+
+
+class TestBatchLocalize:
+    def test_every_movie_is_localized_and_saved(
+        self, window, batch_movies, tmp_path, monkeypatch
+    ):
+        paths, asked = batch_movies
+        empty = _raw(
+            tmp_path / "empty.raw", np.full((FRAMES, SIZE, SIZE), 100)
+        )
+        broken = tmp_path / "broken.tif"
+        broken.write_bytes(b"not a tif")
+        messages = _Messages(monkeypatch)
+
+        window.start_batch_localize([paths[0], empty, str(broken), paths[1]])
+        _wait_for_batch(window)
+
+        for name in ("a", "b"):
+            locs, info = io.load_locs(str(tmp_path / f"{name}_locs.hdf5"))
+            assert len(locs) == 2 * FRAMES
+        assert not (tmp_path / "empty_locs.hdf5").exists()
+        assert len(asked) == 3  # the raw movies asked for their info
+        # no warning per movie, one summary at the end
+        assert messages.kinds == ["information"]
+        summary = messages.text("information")
+        assert "Localized 2 of 4 movie(s)." in summary
+        assert f"a.raw: {2 * FRAMES} localizations" in summary
+        assert "empty.raw: no spots identified" in summary
+        assert "broken.tif: could not be opened" in summary
+        assert not window.batch_label.isVisible()
+        assert window._batch is None
+
+    def test_a_failed_fit_skips_the_movie(
+        self, window, batch_movies, tmp_path, monkeypatch
+    ):
+        paths, _ = batch_movies
+        messages = _Messages(monkeypatch)
+
+        def fail(*args, **kwargs):
+            raise ValueError("no luck")
+
+        monkeypatch.setattr(gui_localize.localize, "fit", fail)
+        window.start_batch_localize(paths)
+        _wait_for_batch(window)
+
+        summary = messages.text("information")
+        assert "Localized 0 of 2 movie(s)." in summary
+        assert summary.count("fit failed: no luck") == 2
+        assert "warning" not in messages.kinds
+
+    def test_a_refused_fit_stops_the_batch(
+        self, window, batch_movies, tmp_path, monkeypatch
+    ):
+        paths, _ = batch_movies
+        messages = _Messages(monkeypatch)
+
+        def refuse(calibrate_z=False):
+            window.status_bar.showMessage("Load a calibration first.")
+
+        monkeypatch.setattr(window, "fit", refuse)
+        window.start_batch_localize(paths)
+        _wait_for_batch(window)
+
+        summary = messages.text("information")
+        assert "a.raw: Load a calibration first." in summary
+        assert "1 movie(s) were not opened" in summary
+        assert window.movie_path == paths[0]
+
+    def test_an_abort_stops_the_batch(
+        self, window, batch_movies, tmp_path, monkeypatch
+    ):
+        paths, _ = batch_movies
+        messages = _Messages(monkeypatch)
+        monkeypatch.setattr(
+            window, "fit", lambda calibrate_z=False: window.on_worker_aborted()
+        )
+        window.start_batch_localize(paths)
+        _wait_for_batch(window)
+
+        summary = messages.text("information")
+        assert "a.raw: aborted" in summary
+        assert "b.raw" not in summary.split("\n\n")[1]
+
+    def test_a_running_task_blocks_a_new_batch(self, window, monkeypatch):
+        messages = _Messages(monkeypatch)
+        window._active_worker = object()
+        try:
+            window.batch_localize_dialog()
+        finally:
+            window._active_worker = None
+        assert "Wait for the running task" in messages.text("information")
+
+
+class TestBatchLocalizeDialog:
+    def test_a_folder_adds_its_movies_once(
+        self, window, tmp_path, monkeypatch
+    ):
+        for name in ("m.raw", "s.ome.tif", "s_1.ome.tif", "notes.txt"):
+            (tmp_path / name).write_bytes(b"")
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getExistingDirectory",
+            lambda *a, **k: str(tmp_path),
+        )
+        dialog = gui_localize.BatchLocalizeDialog(window)
+        ok = dialog.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        )
+        assert not ok.isEnabled()
+
+        dialog.add_folder()
+        dialog.add_folder()
+
+        names = [os.path.basename(p) for p in dialog.paths()]
+        assert sorted(names) == ["m.raw", "s.ome.tif"]
+        assert ok.isEnabled()
+        assert dialog.count_label.text() == "2 movie(s)"
+
+    def test_an_empty_folder_says_so(self, window, tmp_path, monkeypatch):
+        messages = _Messages(monkeypatch)
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getExistingDirectory",
+            lambda *a, **k: str(tmp_path),
+        )
+        dialog = gui_localize.BatchLocalizeDialog(window)
+        dialog.add_folder()
+        assert dialog.paths() == []
+        assert "No movies were found" in messages.text("information")
+
+    def test_accepting_starts_the_batch(self, window, monkeypatch, tmp_path):
+        started = []
+        monkeypatch.setattr(window, "start_batch_localize", started.append)
+
+        def choose(dialog):
+            dialog.add_paths(
+                [str(tmp_path / "a.raw"), str(tmp_path / "a.raw")]
+            )
+
+        _answer(
+            monkeypatch, gui_localize.BatchLocalizeDialog, ACCEPTED, choose
+        )
+        window.batch_localize_dialog()
+        assert started == [[str(tmp_path / "a.raw")]]
+
+        _answer(
+            monkeypatch, gui_localize.BatchLocalizeDialog, REJECTED, choose
+        )
+        window.batch_localize_dialog()
+        assert len(started) == 1
+
+
 class TestLoadingMovies:
     def test_a_raw_movie_asks_for_its_info(
         self, window, tmp_path, monkeypatch

@@ -67,6 +67,259 @@ class Dialog(QtWidgets.QDialog):
             button.setAutoDefault(False)
 
 
+def _yaml_indent(text: str) -> float | None:
+    """Nesting depth of a YAML line from its leading spaces, or None
+    for blank and comment lines.
+
+    A list item ("- ...") counts as half a level deeper than its
+    leading spaces, so that it is nested under a key with the same
+    indentation (``key:`` followed by ``- item``) while its own
+    mapping keys (``  - a: 1`` followed by ``    b: 2``) are nested
+    under it.
+    """
+    stripped = text.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        return None
+    indent = float(len(text) - len(stripped))
+    if stripped == "-" or stripped.startswith("- "):
+        indent += 0.5
+    return indent
+
+
+def yaml_parent_blocks(block: QtGui.QTextBlock) -> list[QtGui.QTextBlock]:
+    """Lines that ``block`` is nested under in a YAML document, from
+    the outermost (a top-level key) to the innermost.
+
+    Parents are found by indentation. Blank and comment lines belong
+    to the next content line.
+
+    Parameters
+    ----------
+    block : QtGui.QTextBlock
+        A line of the YAML document.
+
+    Returns
+    -------
+    parents : list of QtGui.QTextBlock
+        The parent lines, outermost first; empty for top-level lines.
+    """
+    current = block
+    indent = _yaml_indent(current.text())
+    while indent is None:
+        current = current.next()
+        if not current.isValid():
+            return []
+        indent = _yaml_indent(current.text())
+    parents = []
+    previous = block.previous()
+    while previous.isValid() and indent > 0:
+        previous_indent = _yaml_indent(previous.text())
+        if previous_indent is not None and previous_indent < indent:
+            parents.append(previous)
+            indent = previous_indent
+        previous = previous.previous()
+    return parents[::-1]
+
+
+def yaml_key(text: str) -> str:
+    """Key of a YAML line (``"  pixel_size: 130"`` -> ``"pixel_size"``),
+    or the item itself for a list item without a key."""
+    stripped = text.strip()
+    if stripped.startswith("- "):
+        stripped = stripped[2:].lstrip()
+    key, separator, _ = stripped.partition(":")
+    return key.strip().strip("'\"") if separator else stripped
+
+
+class StickyParentLines(QtWidgets.QWidget):
+    """Overlay that pins the parent lines of the topmost visible line
+    of a YAML editor to its top, so that one can see which section
+    is shown after scrolling down (like "sticky scroll" in code
+    editors). Clicking a pinned line jumps to it.
+
+    Parameters
+    ----------
+    editor : QtWidgets.QPlainTextEdit
+        The YAML editor; the overlay is placed over its viewport.
+    max_lines : int, optional
+        Maximum number of pinned lines; the innermost ones are kept.
+        Default is 5.
+    """
+
+    def __init__(
+        self, editor: QtWidgets.QPlainTextEdit, max_lines: int = 5
+    ) -> None:
+        # a child of the editor, not of its viewport: scrolling moves
+        # the viewport's children with the text, which made the pinned
+        # lines jump with every scroll step
+        super().__init__(editor)
+        self.editor = editor
+        self.max_lines = max_lines
+        #: the pinned lines, outermost first
+        self.blocks: list[QtGui.QTextBlock] = []
+        #: what is drawn, to repaint only when it changes
+        self._drawn: tuple = ()
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Parent settings - click to jump to one")
+        self.hide()
+        # scrolling updates at once, in step with the text; edits and
+        # resizing once the editor has laid out its text
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.timeout.connect(self.refresh)
+        editor.verticalScrollBar().valueChanged.connect(
+            lambda _: self.refresh()
+        )
+        editor.horizontalScrollBar().valueChanged.connect(
+            lambda _: self.refresh()
+        )
+        editor.textChanged.connect(lambda: self._timer.start())
+        editor.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Update when the editor's viewport is resized (re-wrapping
+        the lines) or moved.
+
+        Parameters
+        ----------
+        obj : QtCore.QObject
+            The watched object (the editor's viewport).
+        event : QtCore.QEvent
+            The event.
+
+        Returns
+        -------
+        bool
+            Always False: the event is not consumed.
+        """
+        if event.type() in (
+            QtCore.QEvent.Type.Resize,
+            QtCore.QEvent.Type.Move,
+        ):
+            self._timer.start()
+        return False
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Scroll the editor when the wheel turns over the overlay.
+
+        Parameters
+        ----------
+        event : QtGui.QWheelEvent
+            The Qt wheel event.
+        """
+        QtWidgets.QApplication.sendEvent(self.editor.viewport(), event)
+
+    def _line_height(self) -> int:
+        return self.editor.fontMetrics().lineSpacing()
+
+    def refresh(self) -> None:
+        """Find the parent lines of the first line below the overlay
+        and show them, or hide the overlay if there are none."""
+        line_height = self._line_height()
+        blocks: list[QtGui.QTextBlock] = []
+        # the overlay hides the top lines, so the line whose parents
+        # are shown is the one just below it, which depends on how
+        # many lines are pinned; a few rounds settle it
+        for _ in range(self.max_lines + 1):
+            y = len(blocks) * line_height + 1
+            top = self.editor.cursorForPosition(QtCore.QPoint(0, y)).block()
+            new_blocks = yaml_parent_blocks(top)[-self.max_lines :]
+            if [b.blockNumber() for b in new_blocks] == [
+                b.blockNumber() for b in blocks
+            ]:
+                break
+            blocks = new_blocks
+        self.blocks = blocks
+        if not blocks:
+            self._drawn = ()
+            self.hide()
+            return
+        viewport = self.editor.viewport().geometry()
+        geometry = QtCore.QRect(
+            viewport.x(),
+            viewport.y(),
+            viewport.width(),
+            len(blocks) * line_height + 1,
+        )
+        drawn = (
+            tuple(b.blockNumber() for b in blocks),
+            tuple(b.text() for b in blocks),
+            self.editor.horizontalScrollBar().value(),
+            geometry,
+        )
+        if drawn == self._drawn and self.isVisible():
+            return
+        self._drawn = drawn
+        self.setGeometry(geometry)
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Draw the pinned lines on a shaded background with a line
+        below them.
+
+        Parameters
+        ----------
+        event : QtGui.QPaintEvent
+            The Qt paint event.
+        """
+        palette = self.editor.palette()
+        painter = QtGui.QPainter(self)
+        background = palette.color(QtGui.QPalette.ColorRole.Base)
+        background = (
+            background.darker(106)
+            if background.lightness() > 128
+            else background.lighter(130)
+        )
+        painter.fillRect(self.rect(), background)
+        painter.setFont(self.editor.font())
+        painter.setPen(palette.color(QtGui.QPalette.ColorRole.Text))
+        line_height = self._line_height()
+        x = int(
+            self.editor.contentOffset().x()
+            + self.editor.document().documentMargin()
+        )
+        for i, block in enumerate(self.blocks):
+            rect = QtCore.QRect(x, i * line_height, self.width(), line_height)
+            painter.drawText(
+                rect,
+                QtCore.Qt.AlignmentFlag.AlignLeft
+                | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                block.text(),
+            )
+        painter.setPen(palette.color(QtGui.QPalette.ColorRole.Mid))
+        bottom = self.height() - 1
+        painter.drawLine(0, bottom, self.width(), bottom)
+        painter.end()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        """Move the editor's cursor to the clicked line and scroll it
+        into view below the pinned lines.
+
+        Parameters
+        ----------
+        event : QtGui.QMouseEvent
+            The Qt mouse event.
+        """
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        index = int(event.position().y()) // self._line_height()
+        if not 0 <= index < len(self.blocks):
+            return
+        block = self.blocks[index]
+        cursor = QtGui.QTextCursor(block)
+        self.editor.setTextCursor(cursor)
+        # the line's own parents are pinned above it once scrolled
+        self.editor.verticalScrollBar().setValue(
+            max(0, block.firstLineNumber() - index)
+        )
+        self.editor.setFocus()
+
+
 class UserSettingsDialog(Dialog):
     """Dialog for inspecting and editing the user settings YAML file.
 
@@ -161,6 +414,16 @@ class UserSettingsDialog(Dialog):
         # clicking elsewhere ends the current match
         self.editor.cursorPositionChanged.connect(self._sync_current_match)
         layout.addWidget(self.editor)
+        # the sections of the lines scrolled out of view stay visible
+        self.sticky_lines = StickyParentLines(self.editor)
+        # full key of the line with the cursor, e.g., Render > Display
+        self.path_label = QtWidgets.QLabel()
+        self.path_label.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.path_label.setToolTip("Setting at the cursor")
+        self.editor.cursorPositionChanged.connect(self._update_path_label)
+        layout.addWidget(self.path_label)
 
         button_layout = QtWidgets.QHBoxLayout()
         # imported here: picasso.gui.theme imports picasso.lib
@@ -219,6 +482,15 @@ class UserSettingsDialog(Dialog):
             if reply != QtWidgets.QMessageBox.StandardButton.Discard:
                 return
         self.load_settings()
+
+    def _update_path_label(self) -> None:
+        """Show the full key of the line with the cursor, e.g.,
+        "Localize > Columns to save > photons"."""
+        block = self.editor.textCursor().block()
+        keys = [yaml_key(b.text()) for b in yaml_parent_blocks(block)]
+        if _yaml_indent(block.text()) is not None:
+            keys.append(yaml_key(block.text()))
+        self.path_label.setText(" > ".join(keys))
 
     def _focus_search(self) -> None:
         """Move the focus to the search field, its text selected."""
@@ -477,17 +749,42 @@ def contrast_slider_setting(section: str, default: bool) -> bool:
     return default
 
 
+def picks_summary(regions: dict) -> str:
+    """Short description of pick regions recorded in the metadata (see
+    ``io.recorded_picks``), e.g., "1523 picks (Circle)", shown in place
+    of the (often long) list of picks."""
+    shape = regions.get("Shape", "Circle")
+    try:
+        # pixel size 1: the number of picks does not depend on it
+        picks = io._picks_from_regions_dict(regions, 1.0, "")[0]
+        n = f"{len(picks)} pick" + ("" if len(picks) == 1 else "s")
+    except Exception:
+        n = "pick regions"
+    if shape == io._MIXED_PICKS_SHAPE:
+        shape = "different shapes"
+    return f"{n} ({shape})"
+
+
 class MetadataDialog(Dialog):
     """Dialog for inspecting YAML metadata (list of lists of dicts).
 
     Can be used standalone with any ``infos`` data, making it reusable
     across Picasso modules.
 
+    Pick regions recorded in the metadata (see ``io.recorded_picks``)
+    are shown as one row with their number and shape. If
+    ``load_picks_requested`` is connected, the context menu of that row
+    offers to load them.
+
     Parameters
     ----------
     parent : QWidget or None
         Parent widget.
     """
+
+    #: (channel index, metadata entry index) of picks the user asked to
+    #: load from the context menu
+    load_picks_requested = QtCore.pyqtSignal(int, int)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -518,6 +815,10 @@ class MetadataDialog(Dialog):
         self.tree.setAlternatingRowColors(True)
         self.tree.header().setStretchLastSection(True)
         self.tree.setColumnWidth(0, 250)
+        self.tree.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         layout.addWidget(self.tree)
 
         self._infos: list[list[dict]] = []
@@ -570,6 +871,11 @@ class MetadataDialog(Dialog):
             font = section_item.font(0)
             font.setBold(True)
             section_item.setFont(0, font)
+            if io._is_regions(info_dict.get(io.PICKS_KEY)):
+                info_dict = {
+                    **info_dict,
+                    io.PICKS_KEY: _PicksRow(i, info_dict[io.PICKS_KEY]),
+                }
             self._add_dict_to_tree(section_item, info_dict)
             self.tree.addTopLevelItem(section_item)
         self.tree.expandAll()
@@ -586,6 +892,16 @@ class MetadataDialog(Dialog):
                     child = QtWidgets.QTreeWidgetItem([str(key), ""])
                     self._add_dict_to_tree(child, value)
                     parent.addChild(child)
+                elif isinstance(value, _PicksRow):
+                    child = QtWidgets.QTreeWidgetItem(
+                        [str(key), picks_summary(value.regions)]
+                    )
+                    child.setData(
+                        0, QtCore.Qt.ItemDataRole.UserRole, value.entry
+                    )
+                    if self._can_load_picks():
+                        child.setToolTip(1, "Right-click to load these picks.")
+                    parent.addChild(child)
                 else:
                     child = QtWidgets.QTreeWidgetItem([str(key), str(value)])
                     parent.addChild(child)
@@ -599,16 +915,673 @@ class MetadataDialog(Dialog):
                     child = QtWidgets.QTreeWidgetItem([f"[{i}]", str(value)])
                     parent.addChild(child)
 
+    def _can_load_picks(self) -> bool:
+        """Whether a receiver loads the picks the user asks for."""
+        return self.receivers(self.load_picks_requested) > 0
+
+    def _context_menu(self, position: QtCore.QPoint) -> None:
+        """Offer to load the picks of the row at ``position``."""
+        item = self.tree.itemAt(position)
+        if item is None or not self._can_load_picks():
+            return
+        entry = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        action = menu.addAction("Load these picks")
+        if menu.exec(self.tree.viewport().mapToGlobal(position)) is action:
+            self.load_picks_requested.emit(
+                self.channel_box.currentIndex(), int(entry)
+            )
+
     def _copy_to_clipboard(self) -> None:
-        """Copy the current channel's metadata to clipboard as YAML."""
+        """Copy the current channel's metadata to clipboard as YAML,
+        with recorded picks summarized as in the tree."""
 
         index = self.channel_box.currentIndex()
         if index < 0 or index >= len(self._infos):
             return
-        text = yaml.dump_all(
-            self._infos[index], default_flow_style=False, sort_keys=False
-        )
+        info = [
+            (
+                {**entry, io.PICKS_KEY: picks_summary(entry[io.PICKS_KEY])}
+                if isinstance(entry, dict)
+                and io._is_regions(entry.get(io.PICKS_KEY))
+                else entry
+            )
+            for entry in self._infos[index]
+        ]
+        text = yaml.dump_all(info, default_flow_style=False, sort_keys=False)
         QtWidgets.QApplication.clipboard().setText(text)
+
+
+class _PicksRow:
+    """Pick regions of metadata entry ``entry``, shown as one row of the
+    ``MetadataDialog``."""
+
+    __slots__ = ("entry", "regions")
+
+    def __init__(self, entry: int, regions: dict) -> None:
+        self.entry = entry
+        self.regions = regions
+
+
+def format_time_remaining(elapsed: float, value: int, maximum: int) -> str:
+    """Time left until ``maximum`` items are done, extrapolated from
+    ``value`` items done in ``elapsed`` seconds, e.g., "03m:12s" or
+    "01h:02m:03s" (at most 10 hours are shown).
+
+    Parameters
+    ----------
+    elapsed : float
+        Seconds since the first item was done.
+    value : int
+        Items done.
+    maximum : int
+        Number of items.
+
+    Returns
+    -------
+    remaining : str
+        The estimate.
+    """
+    remaining = int((maximum - value) * elapsed / (value + 1e-6))
+    hours, remainder = divmod(remaining, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours > 0:
+        hours = min(10, hours)  # limit hours to 10 for display
+        return f"{hours:02d}h:{minutes:02d}m:{seconds:02d}s"
+    return f"{minutes:02d}m:{seconds:02d}s"
+
+
+class ElidedStatusBar(QtWidgets.QStatusBar):
+    """Status bar that shortens a message too long for it with "...".
+
+    ``QStatusBar`` cuts a long message off mid-word wherever the
+    permanent widgets (a progress bar, a frame counter) begin. This one
+    ends it with an ellipsis instead and shows the whole message as the
+    tooltip of the message area. Otherwise it is a ``QStatusBar``;
+    install it with :func:`use_elided_status_bar`.
+
+    Parameters
+    ----------
+    parent : QtWidgets.QWidget, optional
+        The parent widget.
+    """
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # (widget, permanent) in the order of the status bar's layout:
+        # QStatusBar keeps its items private
+        self._items: list[tuple[QtWidgets.QWidget, bool]] = []
+        self._elided = False
+        self.messageChanged.connect(self._on_message_changed)
+
+    # -- items -------------------------------------------------------------
+
+    def addWidget(self, widget: QtWidgets.QWidget, stretch: int = 0) -> None:
+        """See ``QStatusBar.addWidget``."""
+        super().addWidget(widget, stretch)
+        normal = sum(1 for _, permanent in self._items if not permanent)
+        self._items.insert(normal, (widget, False))
+
+    def insertWidget(
+        self, index: int, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> int:
+        """See ``QStatusBar.insertWidget``."""
+        index = super().insertWidget(index, widget, stretch)
+        if index >= 0:
+            self._items.insert(index, (widget, False))
+        return index
+
+    def addPermanentWidget(
+        self, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> None:
+        """See ``QStatusBar.addPermanentWidget``."""
+        super().addPermanentWidget(widget, stretch)
+        self._items.append((widget, True))
+
+    def insertPermanentWidget(
+        self, index: int, widget: QtWidgets.QWidget, stretch: int = 0
+    ) -> int:
+        """See ``QStatusBar.insertPermanentWidget``."""
+        index = super().insertPermanentWidget(index, widget, stretch)
+        if index >= 0:
+            self._items.insert(index, (widget, True))
+        return index
+
+    def removeWidget(self, widget: QtWidgets.QWidget) -> None:
+        """See ``QStatusBar.removeWidget``."""
+        super().removeWidget(widget)
+        self._items = [item for item in self._items if item[0] is not widget]
+
+    # -- message -----------------------------------------------------------
+
+    def message_rect(self) -> QtCore.QRect:
+        """Where the message is drawn: from the left margin to the first
+        visible permanent widget (as in ``QStatusBar``)."""
+        rtl = self.layoutDirection() == QtCore.Qt.LayoutDirection.RightToLeft
+        left, right = 6, self.width() - 12
+        for widget, permanent in self._items:
+            if sip.isdeleted(widget):
+                continue
+            if permanent and widget.isVisible():
+                if rtl:
+                    left = max(left, widget.x() + widget.width() + 2)
+                else:
+                    right = min(right, widget.x() - 2)
+                break
+        return QtCore.QRect(left, 0, right - left, self.height())
+
+    def elided_message(self) -> str:
+        """The current message as drawn: on one line, ending with "..."
+        if it does not fit."""
+        message = " ".join(self.currentMessage().split())
+        return self.fontMetrics().elidedText(
+            message,
+            QtCore.Qt.TextElideMode.ElideRight,
+            max(self.message_rect().width(), 0),
+        )
+
+    def _on_message_changed(self, message: str) -> None:
+        if not message:
+            self._elided = False
+            QtWidgets.QToolTip.hideText()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Paint as ``QStatusBar`` does, with the message elided."""
+        message = self.currentMessage()
+        painter = QtGui.QPainter(self)
+        option = QtWidgets.QStyleOption()
+        option.initFrom(self)
+        style = self.style()
+        style.drawPrimitive(
+            QtWidgets.QStyle.PrimitiveElement.PE_PanelStatusBar,
+            option,
+            painter,
+            self,
+        )
+        for widget, permanent in self._items:
+            if sip.isdeleted(widget) or not widget.isVisible():
+                continue
+            if message and not permanent:
+                continue
+            rect = widget.geometry().adjusted(-2, -1, 2, 1)
+            if not event.rect().intersects(rect):
+                continue
+            item = QtWidgets.QStyleOption()
+            item.rect = rect
+            item.palette = self.palette()
+            item.state = QtWidgets.QStyle.StateFlag.State_None
+            style.drawPrimitive(
+                QtWidgets.QStyle.PrimitiveElement.PE_FrameStatusBarItem,
+                item,
+                painter,
+                widget,
+            )
+        if message:
+            text = self.elided_message()
+            self._elided = text != " ".join(message.split())
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(
+                self.message_rect(),
+                QtCore.Qt.AlignmentFlag.AlignLeading
+                | QtCore.Qt.AlignmentFlag.AlignVCenter
+                | QtCore.Qt.TextFlag.TextSingleLine,
+                text,
+            )
+        else:
+            self._elided = False
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Show the whole message as the tooltip if it was shortened."""
+        if event.type() == QtCore.QEvent.Type.ToolTip:
+            message = self.currentMessage()
+            if (
+                message
+                and self._elided
+                and self.message_rect().contains(event.pos())
+            ):
+                QtWidgets.QToolTip.showText(
+                    event.globalPos(), message, self, self.message_rect()
+                )
+                return True
+        return super().event(event)
+
+
+def use_elided_status_bar(
+    window: QtWidgets.QMainWindow,
+) -> ElidedStatusBar:
+    """Give ``window`` an :class:`ElidedStatusBar`, which ends messages
+    too long for it with "..." instead of cutting them off.
+
+    Call before the window's first ``statusBar()``.
+
+    Parameters
+    ----------
+    window : QtWidgets.QMainWindow
+        The window.
+
+    Returns
+    -------
+    ElidedStatusBar
+        The window's new status bar, also returned by
+        ``window.statusBar()``.
+    """
+    status_bar = ElidedStatusBar(window)
+    window.setStatusBar(status_bar)
+    return status_bar
+
+
+#: Top-level key of the user settings that puts a turtle on the
+#: progress bars (False by default, see :func:`progress_animal_shown`).
+PROGRESS_ANIMAL_SETTING = "Turtle on progress bars"
+
+
+def progress_animal_shown() -> bool:
+    """Whether the progress bars show a turtle (a rabbit when the task
+    goes fast), see :class:`AnimalProgressBar`.
+
+    Read anew for every progress display, so a change in the user
+    settings applies from the next one on. A missing setting is saved
+    as False (off by default).
+
+    Returns
+    -------
+    bool
+        The setting ``PROGRESS_ANIMAL_SETTING``.
+    """
+    settings = io.load_user_settings()
+    # AutoDict creates a (falsy) empty dict for a missing key
+    if PROGRESS_ANIMAL_SETTING not in settings:
+        settings[PROGRESS_ANIMAL_SETTING] = False
+        io.save_user_settings(settings)
+        return False
+    return settings[PROGRESS_ANIMAL_SETTING] is True
+
+
+class AnimalProgressBar(QtWidgets.QProgressBar):
+    """Progress bar with a turtle walking along on top of it, at the
+    front of the progress. When the task goes fast (the whole bar would
+    take less than ``RABBIT_ENTER`` s at the current pace), a rabbit
+    hops along instead. With a busy indicator (no progress known), the
+    turtle walks to and fro.
+
+    The animals are painted, so they look alike on every platform and
+    in every theme. Without the animal (``set_animal_shown(False)``)
+    the bar is a plain ``QProgressBar``.
+
+    Parameters
+    ----------
+    parent : QtWidgets.QWidget, optional
+        The parent widget.
+    animal_height : int, optional
+        Height of the strip above the bar where the animal walks, in
+        pixels. Default: a little more than the height of a line of
+        text.
+    bar_height : int, optional
+        Fixed height of the bar below the animal, in pixels; the style's
+        height if None (default).
+    """
+
+    #: The rabbit takes over when the whole bar would take less than
+    #: this many seconds at the current pace...
+    RABBIT_ENTER = 10.0
+    #: ...and hands back to the turtle above this many seconds.
+    RABBIT_LEAVE = 15.0
+    #: Pace measured over the last seconds.
+    PACE_WINDOW = 3.0
+    #: The animal keeps walking this long after the last progress, in s.
+    WALK_AFTER = 1.5
+    #: Frame interval of the animation, in ms.
+    FRAME_MS = 40
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        animal_height: int | None = None,
+        bar_height: int | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._animal_height = animal_height
+        self._bar_height = bar_height
+        self._shown = True
+        #: "turtle" or "rabbit"
+        self.animal = "turtle"
+        # (time, fraction) of the recent progress, for the pace
+        self._samples: list[tuple[float, float]] = []
+        self._last_progress = -math.inf
+        # left edge of the animal on screen (None: place it at once)
+        self._x: float | None = None
+        self._phase = 0.0  # of the steps or hops, in radians
+        self._facing = 1  # 1: right, -1: left (busy indicator)
+        self._last_frame: float | None = None
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(self.FRAME_MS)
+        self._timer.timeout.connect(self._animate)
+        self.valueChanged.connect(self._on_value_changed)
+
+    # -- public ------------------------------------------------------------
+
+    def set_animal_shown(self, shown: bool) -> None:
+        """Show or hide the animal.
+
+        Parameters
+        ----------
+        shown : bool
+            Whether the animal walks on the bar.
+        """
+        shown = bool(shown)
+        if shown == self._shown:
+            return
+        self._shown = shown
+        self._reset_pace()
+        self._x = None
+        if not shown:
+            self._timer.stop()
+        elif self.isVisible():
+            self._start()
+        self.updateGeometry()
+        self.update()
+
+    def animal_shown(self) -> bool:
+        """Whether the animal walks on the bar."""
+        return self._shown
+
+    def setRange(self, minimum: int, maximum: int) -> None:
+        """Set the range; a new range starts the pace anew."""
+        super().setRange(minimum, maximum)
+        self._reset_pace()
+
+    # -- sizes -------------------------------------------------------------
+
+    def _strip_height(self) -> int:
+        if self._animal_height is not None:
+            return int(self._animal_height)
+        return max(14, round(1.2 * self.fontMetrics().height()))
+
+    def _bar_rect(self) -> QtCore.QRect:
+        strip = self._strip_height()
+        height = self.height() - strip
+        if self._bar_height is not None:
+            height = min(height, int(self._bar_height))
+        return QtCore.QRect(0, self.height() - height, self.width(), height)
+
+    def _with_strip(self, hint: QtCore.QSize) -> QtCore.QSize:
+        if not self._shown:
+            return hint
+        height = hint.height()
+        if self._bar_height is not None:
+            height = int(self._bar_height)
+        return QtCore.QSize(hint.width(), height + self._strip_height())
+
+    def sizeHint(self) -> QtCore.QSize:
+        """The style's size, plus the strip for the animal."""
+        return self._with_strip(super().sizeHint())
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        """The style's minimum size, plus the strip for the animal."""
+        return self._with_strip(super().minimumSizeHint())
+
+    # -- pace --------------------------------------------------------------
+
+    def _fraction(self) -> float | None:
+        """Progress as a fraction of the bar; None for a busy
+        indicator."""
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return None
+        value = min(max(self.value(), self.minimum()), self.maximum())
+        return (value - self.minimum()) / span
+
+    def _reset_pace(self) -> None:
+        self._samples.clear()
+        self.animal = "turtle"
+
+    def _on_value_changed(self, value: int) -> None:
+        self._record(time.monotonic(), self._fraction())
+
+    def _record(self, now: float, fraction: float | None) -> None:
+        """Note the progress ``fraction`` at time ``now`` (s) and choose
+        the animal from the pace."""
+        if fraction is None:
+            self._reset_pace()
+            return
+        if self._samples and fraction < self._samples[-1][1]:
+            self._reset_pace()  # a new phase starts from the left
+        if self._samples and fraction > self._samples[-1][1]:
+            self._last_progress = now
+        self._samples.append((now, fraction))
+        while len(self._samples) > 2 and (
+            now - self._samples[1][0] >= self.PACE_WINDOW
+        ):
+            self._samples.pop(0)
+        self._choose_animal(now)
+
+    def _choose_animal(self, now: float) -> None:
+        if len(self._samples) < 2:
+            return
+        t0, f0 = self._samples[0]
+        # no progress since the last sample counts as slowing down
+        elapsed = now - t0
+        if elapsed < 0.5:  # too short to tell
+            return
+        rate = (self._samples[-1][1] - f0) / elapsed
+        whole_bar = math.inf if rate <= 0 else 1 / rate
+        if self.animal == "turtle" and whole_bar < self.RABBIT_ENTER:
+            self.animal = "rabbit"
+        elif self.animal == "rabbit" and whole_bar > self.RABBIT_LEAVE:
+            self.animal = "turtle"
+
+    # -- animation ---------------------------------------------------------
+
+    def _start(self) -> None:
+        self._last_frame = None
+        self._timer.start()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """Start the animation."""
+        super().showEvent(event)
+        if self._shown:
+            self._start()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        """Stop the animation, which costs nothing while hidden."""
+        super().hideEvent(event)
+        self._timer.stop()
+        self._x = None
+
+    def _animal_width(self) -> float:
+        return self._strip_height() * (1.6 if self.animal == "turtle" else 1.0)
+
+    def _animate(self) -> None:
+        now = time.monotonic()
+        dt = 0.0 if self._last_frame is None else now - self._last_frame
+        dt = min(dt, 0.2)  # a busy GUI thread: no leaps
+        self._last_frame = now
+        if self._samples:
+            self._choose_animal(now)  # a stall slows the rabbit down
+        width = self._animal_width()
+        room = max(self.width() - width, 0.0)
+        fraction = self._fraction()
+        walking = True
+        if fraction is None:  # busy indicator: to and fro
+            if self._x is None:
+                self._x = 0.0
+            self._x += self._facing * dt * max(0.12 * self.width(), 20.0)
+            if self._x >= room:
+                self._x, self._facing = room, -1
+            elif self._x <= 0:
+                self._x, self._facing = 0.0, 1
+        else:
+            self._facing = 1
+            target = min(max(fraction * self.width() - width, 0.0), room)
+            if self._x is None:
+                self._x = target
+            # stroll to the front of the progress
+            self._x += (target - self._x) * min(1.0, 4 * dt)
+            walking = (
+                abs(target - self._x) > 0.5
+                or now - self._last_progress < self.WALK_AFTER
+            )
+        if walking:
+            steps = 2.0 if self.animal == "turtle" else 2.5  # per s
+            self._phase = (self._phase + 2 * math.pi * steps * dt) % (
+                2 * math.pi
+            )
+        else:
+            self._phase = 0.0  # stands (sits) still
+        self.update()
+
+    # -- painting ----------------------------------------------------------
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Paint the bar below the strip and the animal on top of it."""
+        if not self._shown:
+            super().paintEvent(event)
+            return
+        painter = QtWidgets.QStylePainter(self)
+        option = QtWidgets.QStyleOptionProgressBar()
+        self.initStyleOption(option)
+        option.rect = self._bar_rect()
+        painter.drawControl(
+            QtWidgets.QStyle.ControlElement.CE_ProgressBar, option
+        )
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        width = self._animal_width()
+        x = self._x
+        if x is None:
+            fraction = self._fraction() or 0.0
+            x = fraction * self.width() - width
+        x = min(max(x, 0.0), max(self.width() - width, 0.0))
+        ground = float(self._bar_rect().top())
+        painter.save()
+        painter.translate(x + (width if self._facing < 0 else 0), ground)
+        painter.scale(self._facing, 1)
+        if self.animal == "rabbit":
+            self._paint_rabbit(painter, self._strip_height())
+        else:
+            self._paint_turtle(painter, self._strip_height())
+        painter.restore()
+
+    @staticmethod
+    def _outlined(
+        painter: QtGui.QPainter, fill: QtGui.QColor, width: float = 1.0
+    ) -> None:
+        pen = QtGui.QPen(fill.darker(165), width)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(fill)
+
+    def _paint_face(
+        self,
+        painter: QtGui.QPainter,
+        eye: QtCore.QPointF,
+        cheek: QtCore.QPointF,
+    ) -> None:
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#2B2B2B"))
+        painter.drawEllipse(eye, 1.25, 1.35)
+        painter.setBrush(QtGui.QColor("white"))
+        painter.drawEllipse(eye + QtCore.QPointF(0.4, -0.5), 0.45, 0.45)
+        blush = QtGui.QColor("#F49AB0")
+        blush.setAlphaF(0.8)
+        painter.setBrush(blush)
+        painter.drawEllipse(cheek, 1.3, 0.85)
+
+    def _paint_turtle(self, painter: QtGui.QPainter, height: int) -> None:
+        """A turtle facing right, standing on y = 0; 32 x 20 units."""
+        painter.scale(height / 20, height / 20)
+        painter.translate(0, -20)
+        phase = self._phase
+        painter.translate(0, -0.6 * abs(math.sin(phase)))  # waddle
+        skin = QtGui.QColor("#9BCB6B")
+        # legs: the pairs lift in turn
+        self._outlined(painter, skin)
+        for x, offset in ((7.0, 0.0), (19.0, math.pi)):
+            lift = 1.6 * max(0.0, math.sin(phase + offset))
+            painter.drawRoundedRect(
+                QtCore.QRectF(x, 14.0 - lift, 4.5, 6.0), 2.0, 2.0
+            )
+        # tail
+        painter.drawPolygon(
+            QtGui.QPolygonF(
+                [
+                    QtCore.QPointF(5.0, 13.5),
+                    QtCore.QPointF(1.5, 15.5),
+                    QtCore.QPointF(5.0, 16.0),
+                ]
+            )
+        )
+        # head, nodding a little
+        nod = 0.5 * math.sin(2 * phase)
+        head = QtCore.QPointF(27.2, 11.0 + nod)
+        painter.drawRoundedRect(QtCore.QRectF(21.0, 10.5, 5.0, 4.5), 2, 2)
+        painter.drawEllipse(head, 4.4, 4.0)
+        # shell: a dome with a rim
+        shell = QtGui.QColor("#4E9A55")
+        self._outlined(painter, shell)
+        dome = QtGui.QPainterPath()
+        dome.moveTo(3.5, 15.5)
+        dome.arcTo(QtCore.QRectF(3.5, 2.5, 21.0, 26.0), 180.0, -180.0)
+        dome.closeSubpath()
+        painter.drawPath(dome)
+        self._outlined(painter, QtGui.QColor("#7CC07A"))
+        painter.drawRoundedRect(QtCore.QRectF(2.5, 14.5, 23.0, 3.0), 1.5, 1.5)
+        # spots on the shell
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#6DB56F"))
+        painter.drawEllipse(QtCore.QPointF(14.0, 8.5), 3.6, 2.8)
+        painter.drawEllipse(QtCore.QPointF(8.3, 12.0), 2.3, 1.8)
+        painter.drawEllipse(QtCore.QPointF(19.7, 12.0), 2.3, 1.8)
+        # face
+        self._paint_face(
+            painter,
+            QtCore.QPointF(28.6, 10.0 + nod),
+            QtCore.QPointF(27.6, 12.6 + nod),
+        )
+        smile = QtGui.QPen(QtGui.QColor("#3D6B2E"), 0.7)
+        smile.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        painter.setPen(smile)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawArc(
+            QtCore.QRectF(28.8, 11.0 + nod, 2.4, 2.0), 200 * 16, 140 * 16
+        )
+
+    def _paint_rabbit(self, painter: QtGui.QPainter, height: int) -> None:
+        """A rabbit facing right, hopping on y = 0; 25 x 25 units, the
+        top 3 for the hops."""
+        painter.scale(height / 25, height / 25)
+        painter.translate(0, -22)
+        phase = self._phase
+        hop = abs(math.sin(phase))
+        painter.translate(0, -3.0 * hop)
+        fur = QtGui.QColor("#F2EEEA")
+        inner = QtGui.QColor("#F6B3C2")
+        # ears, laid back while in the air
+        for x, tilt in ((15.5, -14.0), (18.0, -4.0)):
+            painter.save()
+            painter.translate(x, 7.5)
+            painter.rotate(tilt - 18.0 * hop)
+            self._outlined(painter, fur)
+            painter.drawEllipse(QtCore.QRectF(-1.8, -8.0, 3.6, 9.5))
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(inner)
+            painter.drawEllipse(QtCore.QRectF(-0.8, -6.5, 1.6, 6.5))
+            painter.restore()
+        self._outlined(painter, fur)
+        # hind foot, stretched out in the air
+        painter.drawEllipse(QtCore.QRectF(5.0 - 2.0 * hop, 18.5, 7.0, 3.5))
+        # body, tail, front paw, head
+        painter.drawEllipse(QtCore.QPointF(10.5, 14.5), 8.5, 5.8)
+        painter.drawEllipse(QtCore.QPointF(2.4, 12.5), 2.5, 2.5)
+        painter.drawEllipse(QtCore.QRectF(15.5 + 1.5 * hop, 18.8, 3.4, 3.0))
+        painter.drawEllipse(QtCore.QPointF(18.8, 10.0), 4.8, 4.4)
+        # face
+        self._paint_face(
+            painter, QtCore.QPointF(20.3, 9.2), QtCore.QPointF(19.6, 11.8)
+        )
+        painter.setBrush(inner)
+        painter.drawEllipse(QtCore.QPointF(23.3, 10.6), 0.9, 0.7)
 
 
 class ProgressDialog(QtWidgets.QProgressDialog):
@@ -634,6 +1607,10 @@ class ProgressDialog(QtWidgets.QProgressDialog):
         )
         self.description_base = description  # without time estimate
         self.initalized = None
+        if progress_animal_shown():
+            # a new bar has the default range
+            self.setBar(AnimalProgressBar())
+            self.setRange(minimum, maximum)
         # functions report several phases to one dialog: Qt's auto-reset
         # would hide it whenever a phase reaches its maximum; the caller
         # closes it when the function returns
@@ -668,20 +1645,9 @@ class ProgressDialog(QtWidgets.QProgressDialog):
         self.setValue(value)
         if self.count_started and self.maximum() > 0:
             # estimate time left (none for a busy indicator)
-            elapsed = time.time() - self.t0_est
-            remaining = int(
-                (self.maximum() - value) * elapsed / (value + 1e-6)
+            time_estimate = format_time_remaining(
+                time.time() - self.t0_est, value, self.maximum()
             )
-            # convert to hh-mm-ss
-            hours, remainder = divmod(remaining, 3600)
-            minutes, seconds = divmod(remainder, 60)
-            # format time estimate
-            if hours > 0:
-                hours = min(10, hours)  # limit hours to 10 for display
-                time_estimate = f"{hours:02d}h:{minutes:02d}m:{seconds:02d}s"
-            else:
-                time_estimate = f"{minutes:02d}m:{seconds:02d}s"
-            # set label text with time estimate
             description = (
                 f"{self.description_base}"
                 f"\nEstimated time remaining: {time_estimate}"
@@ -783,7 +1749,10 @@ class StatusDialog(Dialog):
         label = QtWidgets.QLabel(description)
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         vbox.addWidget(label)
-        bar = QtWidgets.QProgressBar()
+        if progress_animal_shown():
+            bar = AnimalProgressBar()
+        else:
+            bar = QtWidgets.QProgressBar()
         bar.setRange(0, 0)  # busy indicator
         bar.setTextVisible(False)
         bar.setMinimumWidth(250)
@@ -829,16 +1798,35 @@ class TaskProgressDialog(ProgressDialog):
 
     A maximum of 0 shows a busy indicator, for steps that report no
     progress.
+
+    If the user switched the minigame on (it is off by default), "Play a
+    minigame" (``play_requested``) lets the task hand its progress over
+    to it, see :mod:`picasso.gui.minigame`.
     """
 
     _process_events = False
     _sound_on_maximum = False
 
     cancel_requested = QtCore.pyqtSignal()
+    play_requested = QtCore.pyqtSignal()
 
     def __init__(self, description, maximum, parent, title=None):
         super().__init__(description, 0, maximum, parent)
         self.setCancelButtonText("Cancel")
+        self._cancel_button = self.findChild(QtWidgets.QPushButton)
+        # QProgressDialog has no layout to add a button to: the Play
+        # button is placed left of Cancel in resizeEvent; none unless the
+        # user switched the game on
+        from picasso.gui import minigame
+
+        self._play_button = None
+        if minigame.offered():
+            self._play_button = QtWidgets.QPushButton(
+                minigame.play_button_text(), self
+            )
+            self._play_button.setIcon(minigame.play_icon())
+            self._play_button.setAutoDefault(False)
+            self._play_button.clicked.connect(self.play_requested)
         # QProgressDialog hides itself on cancel and, with auto-reset and
         # auto-close, at the maximum; only the task may close this one
         self.canceled.disconnect(self.cancel)
@@ -850,6 +1838,41 @@ class TaskProgressDialog(ProgressDialog):
         self.cancel_was_requested = False
         self._closing = False
         self.set_value(0)  # arm: modal, delayed show, clock
+
+    def sizeHint(self) -> QtCore.QSize:
+        """Wide enough for the Play button next to Cancel."""
+        hint = super().sizeHint()
+        # Qt asks while the dialog is being built, before the buttons
+        cancel = getattr(self, "_cancel_button", None)
+        play = getattr(self, "_play_button", None)
+        if cancel is None or play is None:
+            return hint
+        margin = self.style().pixelMetric(
+            QtWidgets.QStyle.PixelMetric.PM_LayoutLeftMargin
+        )
+        width = (
+            play.sizeHint().width() + cancel.sizeHint().width() + 4 * margin
+        )
+        return QtCore.QSize(max(hint.width(), width), hint.height())
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        """Place the Play button left of Cancel, on the dialog's left
+        margin."""
+        super().resizeEvent(event)
+        cancel = getattr(self, "_cancel_button", None)
+        play = getattr(self, "_play_button", None)
+        if cancel is None or play is None:
+            return
+        size = play.sizeHint()
+        margin = self.style().pixelMetric(
+            QtWidgets.QStyle.PixelMetric.PM_LayoutLeftMargin
+        )
+        play.setGeometry(
+            margin,
+            cancel.geometry().center().y() - size.height() // 2,
+            min(size.width(), max(cancel.x() - 2 * margin, 0)),
+            size.height(),
+        )
 
     def set_value(self, value):
         """Advance the bar; see :meth:`ProgressDialog.set_value`.
@@ -877,9 +1900,10 @@ class TaskProgressDialog(ProgressDialog):
         self.setLabelText(
             "Canceling...\nWaiting for the current step to finish."
         )
-        button = self.findChild(QtWidgets.QPushButton)
-        if button is not None:
-            button.setEnabled(False)
+        if self._cancel_button is not None:
+            self._cancel_button.setEnabled(False)
+        if self._play_button is not None:
+            self._play_button.hide()
         self.cancel_requested.emit()
 
     def reject(self):
@@ -1205,6 +2229,63 @@ def gui_busy() -> bool:
     return _input_blocker is not None and _input_blocker._count > 0
 
 
+def image_cursors_crash() -> bool:
+    """Whether the running Qt crashes when it shows a cursor drawn from
+    an image: Qt 6.11.0 and 6.11.1 on macOS (QTBUG-147602)."""
+    return sys.platform == "darwin" and QtCore.qVersion() in (
+        "6.11.0",
+        "6.11.1",
+    )
+
+
+@contextlib.contextmanager
+def wait_cursor():
+    """Show the busy cursor while the ``with`` block runs.
+
+    With Qt 6.11.0 and 6.11.1 on macOS the cursor is left as it is: Qt
+    draws the busy cursor from an image there, which crashes on recent
+    macOS versions (QTBUG-147602, fixed in Qt 6.11.2). macOS shows its
+    own busy cursor when the application does not respond.
+    """
+    if image_cursors_crash():
+        yield
+        return
+    QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QtWidgets.QApplication.restoreOverrideCursor()
+
+
+def _skip_matplotlib_wait_cursor() -> None:
+    """Keep matplotlib's Qt canvases from showing the busy cursor where
+    it crashes (:func:`image_cursors_crash`).
+
+    matplotlib sets it on the first draw of a plot (and on draws more
+    than a second apart), which crashed the plot windows of Filter,
+    Render and the other modules. Other cursors are left as they are.
+    """
+    if not image_cursors_crash():
+        return
+    from matplotlib.backend_tools import Cursors
+    from matplotlib.backends import backend_qt
+
+    canvas = backend_qt.FigureCanvasQT
+    if getattr(canvas.set_cursor, "_picasso_skips_wait", False):
+        return
+    set_cursor = canvas.set_cursor
+
+    def set_cursor_without_wait(self, cursor):
+        if cursor != Cursors.WAIT:
+            set_cursor(self, cursor)
+
+    set_cursor_without_wait._picasso_skips_wait = True
+    canvas.set_cursor = set_cursor_without_wait
+
+
+_skip_matplotlib_wait_cursor()
+
+
 class Task(QtCore.QObject):
     """A function running on a worker thread behind a cancelable progress
     dialog. Created and started by :func:`run_task`, which describes the
@@ -1236,6 +2317,8 @@ class Task(QtCore.QObject):
         self._on_failed = on_failed
         self._on_canceled = on_canceled
         self.outcome = None
+        self.description = description
+        self._parent = parent
         self.progress = TaskProgress(description, maximum)
         self.dialog = TaskProgressDialog(description, maximum, parent, title)
         self.progress.value_changed.connect(self._on_value)
@@ -1243,6 +2326,9 @@ class Task(QtCore.QObject):
         self.progress.label_changed.connect(self._on_label)
         self.progress.phase_changed.connect(self._on_phase)
         self.dialog.cancel_requested.connect(self.cancel)
+        self.dialog.play_requested.connect(self.play)
+        # the task as the minigame shows it, once the user played
+        self.game_link = None
         self._thread = _TaskThread(fn, self.progress)
         self._thread.finished.connect(self._on_thread_finished)
 
@@ -1303,6 +2389,51 @@ class Task(QtCore.QObject):
         if self._forward():
             self.dialog.zero_progress(description)
 
+    def play(self) -> None:
+        """Open the minigame (:mod:`picasso.gui.minigame`) in place of
+        the progress dialog: the game shows the progress and Cancel, and
+        blocks the other windows until the task ended, as the dialog
+        did. Closing the game brings the dialog back."""
+        from picasso.gui import minigame
+
+        if not self.is_running():
+            return
+        if self.game_link is None:
+            # QWidget.window: views (e.g. Render's) shadow it with an
+            # attribute holding their main window
+            window = (
+                QtWidgets.QWidget.window(self._parent)
+                if self._parent
+                else None
+            )
+            link = minigame.TaskLink(
+                self.description, window=window, cancel=self._cancel_from_game
+            )
+            dialog = self.dialog
+            link.start_phase(dialog.description_base, dialog.maximum())
+            link.set_progress(max(dialog.value(), 0))
+            progress = self.progress
+            progress.value_changed.connect(link.set_progress)
+            progress.maximum_changed.connect(link.set_maximum)
+            progress.label_changed.connect(link.set_label)
+            progress.phase_changed.connect(link.start_phase)
+            link.detached.connect(self._on_game_detached)
+            self.game_link = link
+        if self._dialog_alive():
+            self.dialog.hide()
+        minigame.play(self.game_link, modal=True)
+
+    def _cancel_from_game(self) -> None:
+        if self._dialog_alive():
+            self.dialog.request_cancel()  # as Cancel in the dialog
+        else:
+            self.cancel()
+
+    def _on_game_detached(self) -> None:
+        """The game was closed while the task runs: show the dialog."""
+        if self.is_running() and self._dialog_alive():
+            self.dialog.show()
+
     def _on_thread_finished(self) -> None:
         thread = self._thread
         thread.wait()  # run() has returned; make sure the thread is done
@@ -1332,6 +2463,9 @@ class Task(QtCore.QObject):
             self.dialog.deleteLater()
         _input_blocker.release()
         _running_tasks.remove(self)
+        if self.game_link is not None:
+            # the game stays open (and stops blocking the windows)
+            self.game_link.end(outcome)
 
         if outcome == "finished":
             if self._on_finished is not None:
@@ -2331,6 +3465,92 @@ class TailElidedComboBox(QtWidgets.QComboBox):
         super().showPopup()
 
 
+class ElidedCheckBox(QtWidgets.QCheckBox):
+    """Check box whose label is elided in the middle when the box is
+    narrower than its text, so that long file names do not widen their
+    window. ``text`` still returns the full label.
+
+    While the label is elided, the tooltip starts with the full label.
+
+    Parameters
+    ----------
+    text : str
+        Label of the check box.
+    parent : QWidget, optional
+        Parent widget.
+    """
+
+    # the box can shrink to this many average characters in a layout
+    MIN_CHARS = 10
+
+    def __init__(
+        self, text: str = "", parent: QtWidgets.QWidget | None = None
+    ) -> None:
+        super().__init__(text, parent)
+        # a check box does not shrink below its text by default
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            self.sizePolicy().verticalPolicy(),
+        )
+
+    def _style_option(self) -> QtWidgets.QStyleOptionButton:
+        option = QtWidgets.QStyleOptionButton()
+        self.initStyleOption(option)
+        return option
+
+    def _text_width(self) -> int:
+        """Width available for the label."""
+        option = self._style_option()
+        option.rect = self.rect()
+        rect = self.style().subElementRect(
+            QtWidgets.QStyle.SubElement.SE_CheckBoxContents, option, self
+        )
+        return rect.width()
+
+    def displayed_text(self) -> str:
+        """Label as painted: the full text, or its start and end around
+        an ellipsis if it does not fit."""
+        return self.fontMetrics().elidedText(
+            self.text(),
+            QtCore.Qt.TextElideMode.ElideMiddle,
+            self._text_width(),
+        )
+
+    def is_elided(self) -> bool:
+        """Whether the label is shown shortened."""
+        return self.displayed_text() != self.text()
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        """A layout may shrink the box to ``MIN_CHARS`` characters."""
+        hint = self.sizeHint()
+        metrics = self.fontMetrics()
+        excess = metrics.horizontalAdvance(self.text()) - (
+            self.MIN_CHARS * metrics.averageCharWidth()
+        )
+        if excess > 0:
+            hint.setWidth(hint.width() - excess)
+        return hint
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Paint the box with the (possibly elided) label."""
+        painter = QtWidgets.QStylePainter(self)
+        option = self._style_option()
+        option.text = self.displayed_text()
+        painter.drawControl(
+            QtWidgets.QStyle.ControlElement.CE_CheckBox, option
+        )
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Show the full label in the tooltip while it is elided."""
+        if event.type() == QtCore.QEvent.Type.ToolTip and self.is_elided():
+            tooltip = self.text()
+            if self.toolTip():
+                tooltip += "\n\n" + self.toolTip()
+            QtWidgets.QToolTip.showText(event.globalPos(), tooltip, self)
+            return True
+        return super().event(event)
+
+
 class PathItemDialog(Dialog):
     """Input dialog choosing one of several items, typically file paths,
     in a ``TailElidedComboBox``. See ``get_path_item``."""
@@ -2561,6 +3781,9 @@ class RangeSlider(QtWidgets.QWidget):
     The track is linear by default; ``setLogScale`` switches it to a
     logarithmic one, which is what strongly skewed quantities (rendered
     localization densities, for instance) need to be adjustable at all.
+
+    With ``setSpanDragEnabled``, the selected span between the handles
+    can be grabbed and dragged as a whole, keeping its width.
     """
 
     valuesChanged = QtCore.pyqtSignal(float, float)
@@ -2582,8 +3805,11 @@ class RangeSlider(QtWidgets.QWidget):
         # Number of decades the track spans when logarithmic; 0 is linear.
         # See ``setLogScale``.
         self._log_decades = 0.0
-        self._pressed_handle = None  # None, "low" or "high"
+        self._pressed_handle = None  # None, "low", "high" or "span"
         self._last_handle = "low"  # the one the arrow keys move
+        self._span_drag = False  # see ``setSpanDragEnabled``
+        # where a span drag started: the press x and the values then
+        self._span_origin = (0.0, 0.0, 0.0)
         self._value_labels = ("Min", "Max")
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(
@@ -2718,6 +3944,28 @@ class RangeSlider(QtWidgets.QWidget):
         """Whether the track is logarithmic."""
         return bool(self._log_decades)
 
+    def setSpanDragEnabled(self, enabled: bool) -> None:
+        """Let the span between the handles be dragged as a whole.
+
+        When enabled, a press on the selected span (between the handles,
+        not on one) grabs both handles, which then move together, keeping
+        their distance; the arrow keys move the span, too, once it was
+        grabbed. Otherwise, such a press moves the nearer handle there.
+
+        Parameters
+        ----------
+        enabled : bool
+            True to allow dragging the span.
+        """
+        self._span_drag = bool(enabled)
+        if not self._span_drag and self._last_handle == "span":
+            self._last_handle = "low"
+
+    def isSliderDown(self) -> bool:
+        """Whether a handle (or the span) is being dragged with the
+        mouse."""
+        return self._pressed_handle is not None
+
     # -- Painting ----------------------------------------------------
 
     def sizeHint(self) -> QtCore.QSize:
@@ -2794,7 +4042,8 @@ class RangeSlider(QtWidgets.QWidget):
     # -- Interaction -------------------------------------------------
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Grab the handle nearest the click and move it there.
+        """Grab the handle nearest the click and move it there, or grab
+        the span (see ``setSpanDragEnabled``).
 
         Parameters
         ----------
@@ -2807,11 +4056,14 @@ class RangeSlider(QtWidgets.QWidget):
         x = event.position().x()
         self._pressed_handle = self._handle_at(x)
         self._last_handle = self._pressed_handle
-        self._move_handle(self._pressed_handle, x)
+        if self._pressed_handle == "span":
+            self._span_origin = (x, self._low, self._high)
+        else:
+            self._move_handle(self._pressed_handle, x)
         event.accept()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Drag the grabbed handle.
+        """Drag the grabbed handle (or span).
 
         Parameters
         ----------
@@ -2839,7 +4091,7 @@ class RangeSlider(QtWidgets.QWidget):
         event.accept()
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
-        """Move the last-touched handle with the arrow keys.
+        """Move the last-touched handle (or span) with the arrow keys.
 
         Parameters
         ----------
@@ -2858,7 +4110,12 @@ class RangeSlider(QtWidgets.QWidget):
                 if key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Down)
                 else 1
             )
-            if self._last_handle == "high":
+            if self._last_handle == "span":
+                low, high = self._low, self._high
+                self._shift_span(
+                    low, high, self._stepped(low, direction) - low
+                )
+            elif self._last_handle == "high":
                 self.setValues(
                     self._low,
                     self._stepped(self._high, direction),
@@ -2952,16 +4209,32 @@ class RangeSlider(QtWidgets.QWidget):
     def _handle_at(self, x: float) -> str:
         """The handle a click at ``x`` grabs: the one under the cursor, or
         else the one nearer to it (so clicking the bare groove moves the
-        closer handle there)."""
+        closer handle there). With span dragging enabled, a click on the
+        span between the handles grabs the span ("span")."""
         x_low = self._value_to_x(self._low)
         x_high = self._value_to_x(self._high)
         if x < x_low:
             return "low"
         if x > x_high:
             return "high"
+        half = self.HANDLE_WIDTH / 2
+        if self._span_drag and x_low + half < x < x_high - half:
+            return "span"
         return "low" if (x - x_low) <= (x_high - x) else "high"
 
+    def _shift_span(self, low: float, high: float, delta: float) -> None:
+        """Set the handles to ``low + delta`` and ``high + delta``, with
+        ``delta`` clamped so that the span stays in the track and keeps
+        its width."""
+        delta = min(max(delta, self._minimum - low), self._maximum - high)
+        self.setValues(low + delta, high + delta)
+
     def _move_handle(self, handle: str, x: float) -> None:
+        if handle == "span":
+            x0, low, high = self._span_origin
+            delta = self._x_to_value(x) - self._x_to_value(x0)
+            self._shift_span(low, high, delta)
+            return
         value = self._x_to_value(x)
         if handle == "low":
             self.setValues(value, self._high, moved="low")
@@ -3278,6 +4551,155 @@ class DensityContrastSlider(SpinBoxRangeSlider):
         maximum still sizes the track until the next image."""
         self._last_image = None
         self._keep_upper = True
+
+
+class ContrastBar(QtWidgets.QWidget):
+    """Density contrast slider with an Auto button, shown below the
+    image of Render's main and 3D windows.
+
+    The slider is a second view onto the minimum and maximum density
+    spin boxes of a display settings dialog (see
+    ``DensityContrastSlider``). Its colors follow the background of the
+    rendered image, see ``set_background``.
+
+    Attributes
+    ----------
+    auto_button : QToolButton
+        Sets the contrast automatically once.
+    background : tuple of int or None
+        RGB color the bar is painted in, None for the theme's colors.
+    slider : DensityContrastSlider
+        Slider bound to the minimum and maximum density spin boxes.
+    """
+
+    def __init__(
+        self,
+        minimum_box: QtWidgets.QDoubleSpinBox,
+        maximum_box: QtWidgets.QDoubleSpinBox,
+        image: Callable[[], object],
+        autoscale: Callable[[], None],
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        """Build the bar, hidden and in the theme's colors.
+
+        Parameters
+        ----------
+        minimum_box, maximum_box : QDoubleSpinBox
+            The spin boxes holding the minimum and maximum density.
+        image : callable
+            Returns the raw rendered image or None, see
+            ``DensityContrastSlider``.
+        autoscale : callable
+            Called by the Auto button.
+        parent : QWidget, optional
+            The parent widget. Default is None.
+        """
+        super().__init__(parent)
+        self.slider = DensityContrastSlider(
+            minimum_box, maximum_box, image=image
+        )
+        self.slider.setToolTip(
+            "Drag the minimum and maximum density rendered (localizations"
+            " per display pixel)."
+        )
+        self.auto_button = QtWidgets.QToolButton()
+        self.auto_button.setText("Auto")
+        self.auto_button.setToolTip("Set the contrast automatically.")
+        font = self.auto_button.font()
+        font.setPointSizeF(font.pointSizeF() * 0.8)
+        self.auto_button.setFont(font)
+        self.auto_button.setFixedHeight(
+            max(15, self.auto_button.fontMetrics().height() + 2)
+        )
+        self.auto_button.clicked.connect(lambda: autoscale())
+        self.setObjectName("contrastBar")
+        # paints the background of its style sheet (a plain QWidget
+        # does not), see ``set_background``
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(4)
+        layout.addWidget(self.slider)
+        layout.addWidget(self.auto_button)
+        self.background = None
+        self.set_background(None)
+        self.setVisible(False)
+
+    def set_background(self, background: Any) -> None:
+        """Color the bar like the background of the rendered image, so
+        that it continues the image instead of the window.
+
+        The groove, the outline and the text of the Auto button are
+        light on a dark background and dark on a light one; the handles
+        keep the accent color.
+
+        Parameters
+        ----------
+        background : array-like or None
+            RGB color (0-255) of pixels without localizations, see
+            ``render.color_range``. None restores the colors of the
+            theme, e.g., while nothing is rendered.
+        """
+        if background is None:
+            self.background = None
+            self.setStyleSheet("")
+            self.slider.setPalette(QtGui.QPalette())
+            self.auto_button.setStyleSheet(
+                """
+                QToolButton {
+                    border: 1px solid palette(mid);
+                    border-radius: 3px;
+                    padding: 0px 4px;
+                    background: transparent;
+                }
+                QToolButton:pressed {
+                    border-color: palette(highlight);
+                    background: palette(highlight);
+                    color: palette(highlighted-text);
+                }
+                """
+            )
+            return
+        r, g, b = (int(c) for c in background[:3])
+        if self.background == (r, g, b):
+            return
+        self.background = (r, g, b)
+        # perceived lightness (Rec. 709 luma) decides light or dark text
+        light = 0.2126 * r + 0.7152 * g + 0.0722 * b > 127.5
+        fg = (0, 0, 0) if light else (255, 255, 255)
+        # the groove and the outline: the text color, blended into the
+        # background
+        mid = tuple(round(0.65 * c + 0.35 * f) for c, f in zip((r, g, b), fg))
+        dim = tuple(round(0.8 * c + 0.2 * f) for c, f in zip((r, g, b), fg))
+        fg_css = "rgb({}, {}, {})".format(*fg)
+        mid_css = "rgb({}, {}, {})".format(*mid)
+        self.setStyleSheet(
+            f"#contrastBar {{ background: rgb({r}, {g}, {b}); }}"
+        )
+        palette = self.slider.palette()
+        palette.setColor(QtGui.QPalette.ColorRole.Mid, QtGui.QColor(*mid))
+        palette.setColor(
+            QtGui.QPalette.ColorGroup.Disabled,
+            QtGui.QPalette.ColorRole.Midlight,
+            QtGui.QColor(*dim),
+        )
+        self.slider.setPalette(palette)
+        self.auto_button.setStyleSheet(
+            f"""
+            QToolButton {{
+                border: 1px solid {mid_css};
+                border-radius: 3px;
+                padding: 0px 4px;
+                background: transparent;
+                color: {fg_css};
+            }}
+            QToolButton:pressed {{
+                border-color: palette(highlight);
+                background: palette(highlight);
+                color: palette(highlighted-text);
+            }}
+            """
+        )
 
 
 class GenericPlotWindow(QtWidgets.QTabWidget):

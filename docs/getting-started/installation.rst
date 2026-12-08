@@ -12,118 +12,166 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
    .. tab-item:: One-click installer
       :sync: installer
 
-      Download the latest installer for Windows or macOS from the `Picasso
-      release page <https://github.com/jungmannlab/picasso/releases/>`__ and
-      run it. The release page also hosts the Nature Protocols legacy version
-      (v0.1.0).
+      .. rubric:: Download and install
 
-      .. rubric:: Windows: default or CUDA build?
+      .. div:: sd-text-center sd-my-4
 
-      There are three Windows installers:
+         .. button-link:: https://github.com/jungmannlab/picasso/releases/latest
+            :color: primary
+            :class: sd-px-4 sd-fs-5
 
-      - The **default** build.
-      - The **CUDA12** build, which also bundles the CUDA 12 runtime so
-        that CUDA-accelerated (``numba.cuda``) code runs, for example
-        localization fitting on the GPU, including vectorial PSFs
-        (VectorFit, ``vectorfit-gpu``, on GPUs of compute capability 6.0 or
-        higher). It is larger and needs an NVIDIA (CUDA-capable) GPU.
-      - The **CUDA13** build, the same with the CUDA 13 runtime. It needs
-        an NVIDIA GPU of the Turing generation or newer (compute capability
-        7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
-        of version 580 or newer.
+            :octicon:`download;1em;sd-mr-1` Download the one-click installer
 
-      All builds render on the graphics card in Render (via ``wgpu``, any
-      vendor). Choose a CUDA build only if you have a compatible NVIDIA GPU
-      and want the accelerated tools: CUDA13 if your GPU and driver support
-      it, CUDA12 otherwise, see :ref:`installation-check-cuda`. On machines
-      without one, CUDA-only options are hidden.
+      1. Click the button above to open the `latest release
+         <https://github.com/jungmannlab/picasso/releases/latest>`__ on
+         GitHub.
+      2. Scroll down past the release notes to **Assets** (click it if it
+         is collapsed) and download the ``.zip`` file for your computer:
+
+         .. list-table::
+            :header-rows: 1
+            :widths: 35 65
+
+            * - Computer
+              - File
+            * - Windows
+              - ``Picasso-Windows-64bit-<version>.zip``; for GPU fitting on
+                an NVIDIA graphics card, the ``CUDA12`` or ``CUDA13`` file
+                instead (see :ref:`below <installation-windows-build>`)
+            * - macOS, Apple Silicon (M1 and later)
+              - ``Picasso-Apple-Silicon-<version>.zip``
+            * - macOS on Intel, Linux
+              - No installer: use the *PyPI* tab.
+
+         The *Source code* files at the end of the list are not installers.
+      3. Unzip the file and run the installer:
+
+         - **Windows:** run the ``.exe`` file and follow the instructions.
+           Keep the default folder, ``C:\Picasso``: installed in *Program
+           Files*, Render and Localize may not start for users without
+           administrator rights. Windows Defender and SmartScreen may ask
+           for permission several times.
+         - **macOS:** open the ``.dmg`` file and drag the *Picasso* app and
+           the modules you want (Localize, Render, ...) to *Applications*.
+           The *Picasso* app must stay there; the module apps can be moved.
+           At the first start, macOS warns that it cannot check Picasso for
+           malicious software, see :ref:`faq-macos-warning`.
+
+      The ``readme.txt`` in the ``.zip`` file repeats these notes and
+      explains where camera configuration files and plugins go. Older
+      versions, including the Nature Protocols legacy version (v0.1.0), are
+      on the `release page <https://github.com/jungmannlab/picasso/releases>`__.
+
+      .. _installation-windows-build:
+
+      .. dropdown:: Windows: default or CUDA build?
+
+         There are three Windows installers:
+
+         - The **default** build.
+         - The **CUDA12** build, which also bundles the CUDA 12 runtime so
+           that CUDA-accelerated (``numba.cuda``) code runs, for example
+           localization fitting on the GPU, including vectorial PSFs
+           (VectorFit, ``vectorfit-gpu``, on GPUs of compute capability 6.0 or
+           higher). It is larger and needs an NVIDIA (CUDA-capable) GPU.
+         - The **CUDA13** build, the same with the CUDA 13 runtime. It needs
+           an NVIDIA GPU of the Turing generation or newer (compute capability
+           7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
+           of version 580 or newer.
+
+         All builds render on the graphics card in Render (via ``wgpu``, any
+         vendor). Choose a CUDA build only if you have a compatible NVIDIA GPU
+         and want the accelerated tools: CUDA13 if your GPU and driver support
+         it, CUDA12 otherwise, see :ref:`Which CUDA build does my PC support?
+         <installation-check-cuda>`. On machines without one, CUDA-only
+         options are hidden.
 
       .. _installation-check-cuda:
 
-      .. rubric:: Which CUDA build does my PC support?
+      .. dropdown:: Which CUDA build does my PC support?
 
-      Open a Command Prompt (or PowerShell) and run:
+         Open a Command Prompt (or PowerShell) and run:
 
-      .. code-block:: bat
+         .. code-block:: bat
 
-         nvidia-smi
+            nvidia-smi
 
-      The first lines of the output show the version of the NVIDIA driver
-      and the highest CUDA version it supports, for example:
+         The first lines of the output show the version of the NVIDIA driver
+         and the highest CUDA version it supports, for example:
 
-      .. code-block:: text
+         .. code-block:: text
 
-         +---------------------------------------------------------------------------------------+
-         | NVIDIA-SMI 536.67                 Driver Version: 536.67       CUDA Version: 12.2     |
-         |-----------------------------------------+----------------------+----------------------+
+            +---------------------------------------------------------------------------------------+
+            | NVIDIA-SMI 536.67                 Driver Version: 536.67       CUDA Version: 12.2     |
+            |-----------------------------------------+----------------------+----------------------+
 
-      Then find the compute capability of the GPU, which tells its
-      generation:
+         Then find the compute capability of the GPU, which tells its
+         generation:
 
-      .. code-block:: bat
+         .. code-block:: bat
 
-         nvidia-smi --query-gpu=name,compute_cap --format=csv
+            nvidia-smi --query-gpu=name,compute_cap --format=csv
 
-      prints, for example, ``NVIDIA RTX A5500, 8.6``. If your driver is too
-      old to report it (``"compute_cap" is not a valid field``), look up
-      your GPU in NVIDIA's `list of CUDA GPUs
-      <https://developer.nvidia.com/cuda-gpus>`__.
+         prints, for example, ``NVIDIA RTX A5500, 8.6``. If your driver is too
+         old to report it (``"compute_cap" is not a valid field``), look up
+         your GPU in NVIDIA's `list of CUDA GPUs
+         <https://developer.nvidia.com/cuda-gpus>`__.
 
-      .. list-table::
-         :header-rows: 1
-         :widths: 50 50
+         .. list-table::
+            :header-rows: 1
+            :widths: 50 50
 
-         * - What you see
-           - Which build
-         * - *CUDA Version* 13.0 or higher and compute capability 7.5 or
-             higher
-           - **CUDA13**
-         * - *CUDA Version* 12.x, or compute capability below 7.5
-           - **CUDA12**
-         * - *CUDA Version* below 12.0
-           - Update the NVIDIA driver (see below), or use the **default**
-             build
-         * - ``nvidia-smi`` is not found
-           - No NVIDIA GPU, or its driver is not installed: the **default**
-             build
+            * - What you see
+              - Which build
+            * - *CUDA Version* 13.0 or higher and compute capability 7.5 or
+                higher
+              - **CUDA13**
+            * - *CUDA Version* 12.x, or compute capability below 7.5
+              - **CUDA12**
+            * - *CUDA Version* below 12.0
+              - Update the NVIDIA driver (see below), or use the **default**
+                build
+            * - ``nvidia-smi`` is not found
+              - No NVIDIA GPU, or its driver is not installed: the **default**
+                build
 
-      The *CUDA Version* shown is the highest one the **driver** supports,
-      not a CUDA toolkit installed on the PC: the CUDA builds bring their own
-      CUDA runtime, so there is no need to install the CUDA toolkit. To move
-      from CUDA 12 to CUDA 13 on a Turing or newer GPU, update the NVIDIA
-      driver to version 580 or newer from `NVIDIA's driver page
-      <https://www.nvidia.com/drivers>`__.
-      A newer driver keeps running the CUDA12 build, too.
+         The *CUDA Version* shown is the highest one the **driver** supports,
+         not a CUDA toolkit installed on the PC: the CUDA builds bring their own
+         CUDA runtime, so there is no need to install the CUDA toolkit. To move
+         from CUDA 12 to CUDA 13 on a Turing or newer GPU, update the NVIDIA
+         driver to version 580 or newer from `NVIDIA's driver page
+         <https://www.nvidia.com/drivers>`__.
+         A newer driver keeps running the CUDA12 build, too.
 
-      Without a terminal, the NVIDIA Control Panel shows the same: *Help* >
-      *System Information* > *Components*, where the row ``NVCUDA64.DLL``
-      names the CUDA version the driver supports.
+         Without a terminal, the NVIDIA Control Panel shows the same: *Help* >
+         *System Information* > *Components*, where the row ``NVCUDA64.DLL``
+         names the CUDA version the driver supports.
 
       .. _installation-command-line:
 
-      .. rubric:: Command line
+      .. dropdown:: Command line
 
-      The installers also include Picasso's :doc:`command line </cmd>`
-      (``picasso localize``, ``picasso link``, ...):
+         The installers also include Picasso's :doc:`command line </cmd>`
+         (``picasso localize``, ``picasso link``, ...):
 
-      - **Windows:** the installer adds the installation folder (e.g.,
-        ``C:\Picasso``) to the ``PATH``, so ``picasso`` works in any
-        Command Prompt or PowerShell window opened after installing.
-        Uninstalling removes it again.
-      - **macOS:** ``picasso`` is not on the ``PATH`` after dragging the apps
-        to Applications. To add it, run once in the Terminal (asks for your
-        password):
+         - **Windows:** the installer adds the installation folder (e.g.,
+           ``C:\Picasso``) to the ``PATH``, so ``picasso`` works in any
+           Command Prompt or PowerShell window opened after installing.
+           Uninstalling removes it again.
+         - **macOS:** ``picasso`` is not on the ``PATH`` after dragging the apps
+           to Applications. To add it, run once in the Terminal (asks for your
+           password):
 
-        .. code-block:: bash
+           .. code-block:: bash
 
-           sudo mkdir -p /usr/local/bin
-           sudo ln -sf /Applications/Picasso.app/Contents/MacOS/picasso /usr/local/bin/picasso
+              sudo mkdir -p /usr/local/bin
+              sudo ln -sf /Applications/Picasso.app/Contents/MacOS/picasso /usr/local/bin/picasso
 
-        and open a new Terminal window. The link points into Picasso.app, so
-        it keeps working after updates; ``sudo rm /usr/local/bin/picasso``
-        removes it. Without the link, call
-        ``/Applications/Picasso.app/Contents/MacOS/picasso`` instead of
-        ``picasso``.
+           and open a new Terminal window. The link points into Picasso.app, so
+           it keeps working after updates; ``sudo rm /usr/local/bin/picasso``
+           removes it. Without the link, call
+           ``/Applications/Picasso.app/Contents/MacOS/picasso`` instead of
+           ``picasso``.
 
    .. tab-item:: PyPI
       :sync: pypi

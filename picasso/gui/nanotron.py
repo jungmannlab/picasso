@@ -1196,7 +1196,8 @@ class Window(QtWidgets.QMainWindow):
         train_model_action.setShortcut("Ctrl+T")
         train_model_action.triggered.connect(self.train_dialog.show)
 
-        self.status_bar = self.statusBar()
+        # long messages end with "..." instead of being cut off
+        self.status_bar = lib.use_elided_status_bar(self)
         self.status_bar.showMessage("Load localization file.")
         self.grid = QtWidgets.QGridLayout()
 

@@ -26,6 +26,22 @@ Open via ``View > Display settings...`` (:kbd:`Ctrl+D`). The dialog sets how
 the image is rendered and applies every change immediately, to all channels. Linked windows can share
 these settings, see :ref:`render-link-settings`. The 3D view has its own dialog, see :ref:`render-3d-display-settings`.
 
+.. figure:: /images/render-display-settings.png
+   :width: 360px
+   :class: screenshot only-light
+   :alt: The Display Settings dialog of Picasso Render with the General, Contrast, Render method and Scale bar sections expanded and the Grid and Render properties sections collapsed
+
+   The ``Display Settings`` dialog, with the ``Grid`` and ``Render
+   properties`` sections collapsed.
+
+.. figure:: /images/render-display-settings-dark.png
+   :width: 360px
+   :class: screenshot only-dark
+   :alt: The Display Settings dialog of Picasso Render with the General, Contrast, Render method and Scale bar sections expanded and the Grid and Render properties sections collapsed
+
+   The ``Display Settings`` dialog, with the ``Grid`` and ``Render
+   properties`` sections collapsed.
+
 .. _render-display-general:
 
 General
@@ -80,7 +96,8 @@ contrast automatically, as when a file is opened.
 It is hidden by default; to show it, set ``contrast_slider: true`` in the
 ``Render`` section of ``~/.picasso/settings.yaml``, e.g., via
 ``File > Picasso settings`` (see :ref:`user-settings-file`). The change
-applies as soon as the settings are saved.
+applies as soon as the settings are saved. The setting also shows the slider of
+the 3D view, see :ref:`3D contrast slider <render-3d-contrast-slider>`.
 
 The selected colormap will be saved when closing render, under ``Colormap`` in
 the ``Render`` section of ``~/.picasso/settings.yaml`` (see
@@ -178,6 +195,9 @@ Jittered Triangulation
      display settings (copied from the main window when the 3D view opens),
      and it counts all localizations loaded into the 3D view, not only those
      in view (see :ref:`render-3d-display-settings`).
+
+The method selected when Render closes is selected again in the next session
+(``Render method`` in the :ref:`user settings <user-settings-file>`).
 
 .. dropdown:: Python
    :icon: code
@@ -352,6 +372,22 @@ see :ref:`user-settings-file`), and restored the next time a property is
 rendered. The help button next to ``Parameter`` lists the columns of the
 loaded localizations with what each holds (see
 :ref:`Table 1 <files-localization-columns>`).
+
+.. figure:: /images/render-z-color.png
+   :width: 500px
+   :class: screenshot only-light
+   :alt: Picasso Render window showing 3D nuclear pore complexes colored by z with the gist_rainbow colormap, rings in different colors for different heights, and a 200 nm scale bar
+
+   Nuclear pore complexes rendered by the property ``z``: the color shows the
+   height of each localization.
+
+.. figure:: /images/render-z-color-dark.png
+   :width: 500px
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing 3D nuclear pore complexes colored by z with the gist_rainbow colormap, rings in different colors for different heights, and a 200 nm scale bar
+
+   Nuclear pore complexes rendered by the property ``z``: the color shows the
+   height of each localization.
 
 .. _render-colorbar-format:
 

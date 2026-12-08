@@ -182,8 +182,13 @@ def subsample_request(request: dict, target_for: Callable[[int], int]) -> bool:
     single = isinstance(locs, pd.DataFrame)
     channels = [locs] if single else locs
     indices = request.get("indices")
+    # a single channel's selection may be its own index array, as
+    # ``render_scene`` takes it, or a list of one; it is kept so
+    bare = single and isinstance(indices, np.ndarray)
     if indices is None:
         indices = [None] * len(channels)
+    elif bare:
+        indices = [indices]
     population = sum(
         len(channel) if idx is None else len(idx)
         for channel, idx in zip(channels, indices)
@@ -207,7 +212,7 @@ def subsample_request(request: dict, target_for: Callable[[int], int]) -> bool:
     fraction = n_sampled / population
     request["locs"] = sampled[0] if single else sampled
     if request.get("indices") is not None:
-        request["indices"] = sampled_indices
+        request["indices"] = sampled_indices[0] if bare else sampled_indices
     if request["contrast"] is not None:
         vmin, vmax = request["contrast"]
         request["contrast"] = (vmin * fraction, vmax * fraction)

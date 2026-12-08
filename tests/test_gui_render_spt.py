@@ -343,6 +343,20 @@ def test_tracks_are_drawn(window, qt_offscreen, track_params):
     assert not view.spt._segments
 
 
+def test_tracks_box_only_with_tracked_channels(
+    window, qt_offscreen, track_params
+):
+    view = window.view
+    box = window.display_settings_dlg.tracks_box
+    view.update_scene()
+    assert box.isHidden()  # nothing tracked, nothing to show
+    _track(window, qt_offscreen)
+    assert not box.isHidden()
+    view.undo()  # back to the untracked localizations
+    view.update_scene()
+    assert box.isHidden()
+
+
 def test_untracked_channels_draw_nothing(window, qt_offscreen):
     view = window.view
     window.display_settings_dlg.tracks_box.setChecked(True)

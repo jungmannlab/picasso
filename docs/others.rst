@@ -27,6 +27,42 @@ Picasso creates the folder the first time it looks for sounds. The location
 is the same for every installation type (one-click installer, PyPI or a
 cloned repository) and is kept when Picasso is uninstalled or updated.
 
+.. _play-a-minigame:
+
+Play a minigame
+---------------
+Picasso can offer a short game while a long task runs, e.g., fitting in
+Localize or clustering in Render. It is off by default: to switch it on, set
+``Offer during long tasks`` to ``True`` in the ``Minigame`` section of the
+:ref:`user settings <user-settings-file>` (``File > Picasso settings``); it
+applies from the next task on.
+
+The progress display then offers *Play a minigame*: a button in the progress
+dialog and, in Localize, in the status bar next to the progress bar. It opens
+Serpentine: steer a line with :kbd:`W`, :kbd:`A`, :kbd:`S` and :kbd:`D` or
+the arrow keys to the dots; each dot makes it longer and faster, and the game
+ends when it runs into a wall or into itself. :kbd:`Space` starts a game and
+pauses it, as does switching to another window. The progress of the task and
+its Cancel button move above the game, and the game stays open when the task
+is done, until you close it.
+
+*Customize...* below the field changes how the game looks: the line can be a
+plain line, a DNA double helix (with base pairs colored by their bases, if you
+like) or a string of beads, and you choose its colors, the color of the dots
+and of the field, and whether the head has eyes. The field shows your choice
+at once; *OK* keeps it (in the ``Minigame`` section of the user settings),
+*Cancel* goes back to the previous look.
+
+.. _progress-turtle:
+
+Turtle on progress bars
+-----------------------
+A turtle can walk along the progress bars, at the front of the progress;
+when a task goes fast, a rabbit hops along instead. It is off by default: to
+switch it on, set ``Turtle on progress bars`` to ``True`` in the
+:ref:`user settings <user-settings-file>` (``File > Picasso settings``); it
+applies from the next progress bar on.
+
 .. _appearance:
 
 Appearance
@@ -45,6 +81,20 @@ Changes apply immediately to the module that is open and are saved in the
 ``Appearance`` section of ``~/.picasso/settings.yaml`` (see
 :ref:`user-settings-file`); other modules take them on when they are started
 next.
+
+.. figure:: /images/appearance-dialog.png
+   :width: 260px
+   :class: screenshot only-light
+   :alt: Appearance dialog with the Theme, Contrast, Accent color, Font size, Density, Toolbar and Menus settings
+
+   The ``Appearance`` dialog.
+
+.. figure:: /images/appearance-dialog-dark.png
+   :width: 260px
+   :class: screenshot only-dark
+   :alt: Appearance dialog with the Theme, Contrast, Accent color, Font size, Density, Toolbar and Menus settings
+
+   The ``Appearance`` dialog.
 
 The theme does not change the colors of the image content (rendered
 localizations, picks); the background and labels of Design's canvas follow
@@ -105,6 +155,20 @@ The dialog lists the actions grouped by menu, with their shortcuts; shortcuts
 that differ from the defaults are in bold. Besides the menus, **Keyboard
 only** lists the actions without a menu entry, i.e., moving and zooming the
 view in Render, rotating and zooming in its 3D view and zooming in Localize.
+
+.. figure:: /images/shortcuts-dialog.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Keyboard shortcuts dialog of Localize listing the actions of the File menu with their shortcuts, a search field and the editor of the selected action's shortcuts
+
+   The keyboard shortcuts of ``Picasso: Localize``.
+
+.. figure:: /images/shortcuts-dialog-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Keyboard shortcuts dialog of Localize listing the actions of the File menu with their shortcuts, a search field and the editor of the selected action's shortcuts
+
+   The keyboard shortcuts of ``Picasso: Localize``.
 
 The search field finds actions by name or by shortcut, e.g., ``ctrl+e``.
 
@@ -211,15 +275,15 @@ Top level
    * - ``Save metadata in .yaml``
      - ``True``
      - Also write a sidecar ``.yaml`` metadata file next to saved localizations, in addition to the metadata already embedded in the ``.hdf5`` file. See :ref:`files-metadata-settings`.
-   * - ``Save picks in metadata``
-     - ``False``
-     - Embed the picked regions (shape, size, positions) in the metadata when saving picked localizations from Render. See :ref:`render-save-picks-in-metadata`.
    * - ``Save Micro-Manager metadata``
      - ``True``
      - Keep the (often large) MicroManager property block when copying a movie's metadata into the localizations fitted from it. See :ref:`files-metadata-settings`.
    * - ``Release memory after idle (min)``
      - ``30``
      - Minutes without input (clicks, keys, scrolling) after which an open module releases the memory it rebuilds on demand - in Render the cached renders and the GPU memory, in Localize the frames cached for the identification preview - and hands freed memory back to the operating system. Render and Filter also move their localizations (200 MB or more) to ``~/.picasso/spill`` and read them back on the next action that needs them, while the rendered image and the rows of Filter's table stay on screen; linked Render windows keep sharing their channels. Nothing closes or changes on screen; the first action afterwards may take a moment longer (e.g., the first render starts the GPU again). A running task, such as clustering, counts as activity. ``0`` never releases memory.
+   * - ``Turtle on progress bars``
+     - ``False``
+     - Whether a turtle walks along the progress bars (a rabbit when the task goes fast). See :ref:`progress-turtle`.
    * - ``ScaleBar``
      - *(last used)*
      - The look of the scale bars of Localize and SPINNA (position, margins, thickness, color, background, unit, label position and font), set with ``View`` > ``Scale bar settings...`` in Localize or the button next to a scale bar in SPINNA. Saved at each change. Render's scale bars have their own settings, see ``ScaleBar`` in the ``Render`` section.
@@ -237,6 +301,44 @@ Top level
    * - ``filename``
      - ``None`` (no sound)
      - The sound file (from ``~/.picasso/notification_sounds``) played on long-running jobs, e.g., in Localize, Render, SPINNA, Average and Simulate. See :ref:`sound-notifications` above.
+
+``Minigame``
+^^^^^^^^^^^^
+
+.. list-table::
+   :widths: 22 10 68
+   :header-rows: 1
+
+   * - Key
+     - Default
+     - Description
+   * - ``Offer during long tasks``
+     - ``False``
+     - Whether long tasks offer the minigame (*Play a minigame*). See :ref:`play-a-minigame`.
+   * - ``Best score``
+     - *(unset)*
+     - The best score of the minigame so far.
+   * - ``Shape``
+     - ``Line``
+     - How the line looks: ``Line``, ``Double helix`` or ``Beads``. Set with *Customize...* in the game, as are the keys below.
+   * - ``Line color``
+     - ``Auto``
+     - Color of the line, e.g., ``#FF0000``; ``Auto`` is the accent color of the :ref:`theme <appearance>`.
+   * - ``Second color``
+     - ``Auto``
+     - Color of the second strand of the double helix and of every other bead; ``Auto`` is a lighter line color.
+   * - ``Dot color``
+     - ``#FFC460``
+     - Color of the dots.
+   * - ``Field color``
+     - ``#1A1F28``
+     - Color of the field.
+   * - ``Colored base pairs``
+     - ``True``
+     - Whether the base pairs of the double helix are colored by their bases (A, T, G, C).
+   * - ``Eyes``
+     - ``True``
+     - Whether the head of the line has eyes.
 
 ``Appearance``
 ^^^^^^^^^^^^^^
@@ -325,6 +427,9 @@ Top level
    * - ``Colormap Property``
      - ``gist_rainbow``
      - The colormap used when rendering by property. Kept separately from ``Colormap`` above.
+   * - ``Render method``
+     - ``convolve``
+     - The render method selected when Render was closed last, restored on the next session: ``none``, ``smooth``, ``convolve``, ``gaussian``, ``gaussian_iso``, ``quadtree`` or ``triangulation`` (the methods of :ref:`render-blur`, in order).
    * - ``CustomColormaps``
      - *(none)*
      - User-defined colormaps created with the custom colormap editor, keyed by name; each is a list of color stops. See :ref:`render-colormap-setting`.

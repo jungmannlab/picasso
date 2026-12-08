@@ -109,6 +109,15 @@ When the calibration finishes, Picasso shows a six-panel diagnostic figure and s
 
 The first three panels show how well the polynomial describes the beads; the last three show how well the resulting calibration recovers a known z. Spot widths and heights are in nm, as are z and the stage positions.
 
+.. figure:: /images/calibration-astigmatism.png
+   :width: 100%
+   :alt: Six-panel astigmatism calibration plot; top row, spot width and height against stage position with polynomial fits, spot height against spot width, and width and height against estimated z; bottom row, estimated z against stage position on the identity line, a histogram of the z deviation centered on 0, and the z precision per stage position
+
+   The calibration plot of the bead z-stack of the astigmatic 3D dataset of the `SMLM Challenge 2016 <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__ (`Sage et al., Nature Methods, 2019 <https://doi.org/10.1038/s41592-019-0364-4>`__). The estimated z follows the stage
+   position over the whole range. Near −300 nm, a few bead positions are
+   assigned a wrong z; they make up the left tail of the deviation
+   histogram and the peak in the precision panel.
+
 **Mean spot width/height vs stage position**
    The measured mean ``sx`` and ``sy`` per z step with the two fitted sixth-degree polynomials on top. Picasso shifts the stage axis such that the two polynomial fits meet at ``z = 0``.
 

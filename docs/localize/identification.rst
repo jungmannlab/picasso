@@ -341,6 +341,34 @@ Each frame is decomposed with the undecimated wavelet transform, using a third-o
 
 The spots are then localized by the selected fit, exactly as after the net gradient identification.
 
+.. figure:: /images/localize-wavelet.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Two Picasso Localize windows showing the same frame of a noisy simulated movie with dense emitters, the identified spots boxed in red; left net gradient, right B-spline wavelet identification, which also boxes spots next to brighter ones
+
+   The same frame identified by net gradient (left) and by B-spline wavelet
+   identification with its default settings (right), from the noisy
+   high-density 2D movie of the `SMLM Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Where two spots are
+   close together, the net gradient finds one of them, the wavelet
+   segmentation both.
+
+.. figure:: /images/localize-wavelet-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Two Picasso Localize windows showing the same frame of a noisy simulated movie with dense emitters, the identified spots boxed in red; left net gradient, right B-spline wavelet identification, which also boxes spots next to brighter ones
+
+   The same frame identified by net gradient (left) and by B-spline wavelet
+   identification with its default settings (right), from the noisy
+   high-density 2D movie of the `SMLM Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Where two spots are
+   close together, the net gradient finds one of them, the wavelet
+   segmentation both.
+
 The settings are:
 
 ``Wavelet threshold``
@@ -407,6 +435,20 @@ By default, Picasso analyzes the whole frame. If you are only interested in cert
   Click ``Edit ROIs...`` to open a small dialog where you can add, edit, remove, or clear all ROIs in a table.
 
 To go back to analyzing the whole frame, simply remove all ROIs (double-click them, empty the single-ROI field, or use ``Clear`` in the ``Edit ROIs...`` dialog).
+
+.. figure:: /images/localize-roi.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Localize window with two rectangular ROIs outlined in blue; only spots inside them are boxed in red
+
+   Two ROIs: only the spots inside them are identified.
+
+.. figure:: /images/localize-roi-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Localize window with two rectangular ROIs outlined in blue; only spots inside them are boxed in red
+
+   Two ROIs: only the spots inside them are identified.
 
 If ROIs overlap, Picasso automatically trims them so that no spot is detected twice, so you do not need to draw them precisely. As with the rest of the identification settings, turn on ``Preview`` to check which spots fall inside your ROIs before running the full analysis.
 
@@ -535,6 +577,51 @@ The metadata is taken from the first file, with the frame count set to the total
    .. code-block:: python
 
       movie, info = io.load_tif_concatenated(["run_1.ome.tif", "run_2.ome.tif"])
+
+
+.. _localize-batch:
+
+Batch localize
+~~~~~~~~~~~~~~
+
+``Analyze`` > ``Batch localize...`` localizes several movies one after another, the GUI counterpart of ``picasso localize foldername`` (see :doc:`../cmd`).
+
+1. Set up the analysis on one movie first: the identification and fit settings of the Parameters dialog, and optionally the ROI, the frame range and the drift correction.
+2. Open ``Batch localize...`` and add the movies with ``Add movies...`` or ``Add folder...``. A folder adds the movies directly in it (not in its sub-folders), in all formats that Localize opens; the continuation files of a split OME-TIFF stack are opened with their first file, as on the command line.
+3. Click ``Localize all``.
+
+Each movie is opened, identified, fitted and saved next to it (``_locs.hdf5``), exactly as ``Localize (Identify & Fit)`` does, with the settings of step 1. The status bar shows the movie the batch is at. A movie without metadata (e.g., ``.raw`` without its ``.yaml``) asks for it when it is opened.
+
+A movie that cannot be opened, has no spots or whose fit fails is skipped and the batch goes on. ``Analyze`` > ``Abort``, or canceling a movie while it opens, stops the batch, as does a fit that cannot start (e.g., a missing calibration), since it would not start for the other movies either. At the end, a summary lists the outcome of each movie.
+
+.. figure:: /images/localize-batch-dialog.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Batch localize dialog with a list of three movies and the Add movies, Add folder, Remove and Clear buttons
+
+   The ``Batch localize`` dialog with three movies added.
+
+.. figure:: /images/localize-batch-dialog-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Batch localize dialog with a list of three movies and the Add movies, Add folder, Remove and Clear buttons
+
+   The ``Batch localize`` dialog with three movies added.
+
+.. dropdown:: Python
+   :icon: code
+   :class-container: api-example
+
+   ``io.find_movies`` lists the movies of a folder as the batch does; each
+   one is then localized as in :ref:`localize-identification`.
+
+   .. code-block:: python
+
+      from picasso import io
+
+      for path in io.find_movies("data"):
+          movie, info = io.load_movie(path)
+          ...
 
 
 .. _localize-saving-loading-identifications:

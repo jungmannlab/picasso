@@ -9,6 +9,7 @@ Most fixtures (``locs``, ``info``) live in ``tests/conftest.py``.
 from __future__ import annotations
 
 import copy
+import os
 import warnings
 
 import numpy as np
@@ -1574,7 +1575,9 @@ class TestFrc:
                 viewport=FRC_VIEWPORT,
                 lp=10.0,
             )
-        assert record[0].filename == __file__
+        assert os.path.normcase(record[0].filename) == os.path.normcase(
+            __file__
+        )
         assert len(frc_res["frc_curve"])
 
     def test_invalid_lp_raises(self, locs, info):
@@ -1655,7 +1658,9 @@ class TestFrc:
                 r_max=0.5 * median_lp,
             )
         # reported at the call of frc, not inside postprocess
-        assert record[0].filename == __file__
+        assert os.path.normcase(record[0].filename) == os.path.normcase(
+            __file__
+        )
         with pytest.warns(UserWarning, match="'r_max'") as record:
             postprocess.frc_rois(
                 locs,
@@ -1668,7 +1673,9 @@ class TestFrc:
                 r_max=0.5 * median_lp,
             )
         assert len(record) == 1  # once, not again per ROI
-        assert record[0].filename == __file__
+        assert os.path.normcase(record[0].filename) == os.path.normcase(
+            __file__
+        )
 
     def test_does_not_modify_locs(self, locs, info):
         ref = locs.copy()

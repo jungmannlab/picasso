@@ -222,6 +222,18 @@ def test_filter_histograms_ask_for_columns(messages, qt_offscreen):
     window.close()
 
 
+def test_render_navigation_shortcuts_without_data(messages, qt_offscreen):
+    # moving (arrows, W/A/S/D) and zooming (Ctrl+/-) work in the whole
+    # window and are never disabled; without data they do nothing
+    window = _window("render")
+    assert window.view.viewport is None
+    for action in window._navigation_actions:
+        action.trigger()
+    assert window.view.viewport is None
+    assert messages == []
+    window.close()
+
+
 def test_render_load_picks_without_data(messages, qt_offscreen):
     window = _window("render")
     window.load_picks()

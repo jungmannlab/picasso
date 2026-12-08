@@ -36,30 +36,377 @@ DEFAULT_DISP_PX_SIZE = 130.0  # initial display (render) pixel size, nm
 INITIAL_REL_MAXIMUM = 0.5
 
 
-def source_key(view, source: str) -> tuple:
-    """Identify what the 3D view would show for the main ``view``: its
-    single pick (shape and size included) or its field of view. Equal
-    keys mean the loaded content would not change."""
-    if source == "fov":
-        (y_min, x_min), (y_max, x_max) = view.viewport
-        return (
-            "fov",
-            (float(y_min), float(x_min), float(y_max), float(x_max)),
-        )
-    return (
-        "pick",
-        repr(view._picks[0]),
-        view._pick_shapes[0],
-        view._pick_sizes[0],
-    )
-
-
 N_GROUP_COLORS = render.N_GROUP_COLORS  # 8
 SHIFT = 0.1
 ZOOM = 9 / 7
 # suffix of the color bar saved next to an image exported while
 # rendering by property
 COLORBAR_SUFFIX = "_colorbar"
+#: Tooltip of the single-channel colormap in Display settings
+COLORMAP_TOOLTIP = "Colormap used for rendering single-channel data."
+#: Why the single-channel colormap does not apply, by the way the
+#: loaded localizations are rendered
+COLORMAP_UNUSED = {
+    "multichannel": (
+        "Several channels are loaded; each is rendered with its own\n"
+        "color, set in the Files dialog (Ctrl+F)."
+    ),
+    "group": "The groups of the loaded channel are colored automatically.",
+    "property": (
+        "Rendering by property uses the property colormap\n"
+        "(Render properties) instead."
+    ),
+}
+
+
+def set_colormap_unused(
+    label: QtWidgets.QLabel,
+    combo: QtWidgets.QComboBox,
+    reason: str | None,
+) -> None:
+    """Gray out the single-channel colormap of a Display settings
+    dialog (its ``label`` and ``combo``) while the rendering ignores
+    it, with ``reason`` (see ``COLORMAP_UNUSED``) as the tooltip.
+    Enable it again if ``reason`` is None."""
+    tooltip = COLORMAP_TOOLTIP
+    if reason is not None:
+        tooltip += "\n\nNot used: " + reason
+    for widget in (label, combo):
+        widget.setEnabled(reason is None)
+        widget.setToolTip(tooltip)
+
+
+class ClipRange(QtCore.QObject):
+    """One clipping range: a two-handle slider whose span can be
+    dragged as a whole, between spin boxes for its lower and upper
+    end, see ``ClippingGroupBox``.
+
+    The slider holds the values; the spin boxes show them rounded to
+    0.1 nm. The track spans the extent set with ``set_extent``.
+
+    Attributes
+    ----------
+    changed : pyqtSignal
+        Emitted with True while a handle or the span is being dragged
+        (a preview may be rendered), else with False.
+    high_box, low_box : QDoubleSpinBox
+        Upper and lower end of the range (nm).
+    slider : lib_qt.RangeSlider
+        Two-handle slider spanning the extent.
+    """
+
+    changed = QtCore.pyqtSignal(bool)
+
+    # values closer than this to the ends of the track (nm) count as
+    # the ends, so that rounding in the spin boxes clips nothing
+    TOLERANCE = 0.05
+
+    def __init__(
+        self,
+        low_tooltip: str,
+        high_tooltip: str,
+        low_label: str = "Min",
+        high_label: str = "Max",
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.slider = lib_qt.RangeSlider()
+        self.slider.setSpanDragEnabled(True)
+        self.slider.setValueLabels(low_label, high_label)
+        self.slider.setMinimumWidth(120)
+        self.slider.valuesChanged.connect(self._on_slider_changed)
+        self.low_box = self._spin_box(low_tooltip)
+        self.high_box = self._spin_box(high_tooltip)
+        self.low_box.valueChanged.connect(self._on_low_changed)
+        self.high_box.valueChanged.connect(self._on_high_changed)
+        self.set_extent(0.0, 1.0, keep=False)
+
+    @staticmethod
+    def _spin_box(tooltip: str) -> QtWidgets.QDoubleSpinBox:
+        box = QtWidgets.QDoubleSpinBox()
+        box.setDecimals(1)
+        box.setRange(-1e9, 1e9)
+        box.setKeyboardTracking(False)
+        box.setToolTip(tooltip)
+        return box
+
+    def extent(self) -> tuple[float, float]:
+        """The ends of the track (nm)."""
+        return self.slider.range()
+
+    def values(self) -> tuple[float, float]:
+        """The range ``(low, high)`` (nm)."""
+        return self.slider.values()
+
+    def is_full(self) -> bool:
+        """Whether the range spans the whole extent, i.e., clips
+        nothing."""
+        low, high = self.values()
+        minimum, maximum = self.extent()
+        return (
+            low <= minimum + self.TOLERANCE
+            and high >= maximum - self.TOLERANCE
+        )
+
+    def set_extent(self, minimum: float, maximum: float, keep: bool) -> None:
+        """Set the ends of the track without emitting ``changed``.
+
+        Parameters
+        ----------
+        minimum, maximum : float
+            The new ends (nm).
+        keep : bool
+            If True, an end of the range that was moved in from the old
+            extent stays where it is (clamped into the new extent),
+            whereas an end at the old extent follows the new one. If
+            False, or if the kept range would be empty, the range spans
+            the new extent.
+        """
+        old_min, old_max = self.extent()
+        low, high = self.values()
+        minimum = float(minimum)
+        maximum = max(float(maximum), minimum)
+        if keep:
+            if low <= old_min + self.TOLERANCE:
+                low = minimum
+            if high >= old_max - self.TOLERANCE:
+                high = maximum
+            low = min(max(low, minimum), maximum)
+            high = min(max(high, minimum), maximum)
+            if high <= low and maximum > minimum:
+                low, high = minimum, maximum
+        else:
+            low, high = minimum, maximum
+        self.slider.blockSignals(True)
+        try:
+            self.slider.setRange(minimum, maximum)
+            self.slider.setValues(low, high)
+        finally:
+            self.slider.blockSignals(False)
+        step = (maximum - minimum) / 100 if maximum > minimum else 1.0
+        for box in (self.low_box, self.high_box):
+            box.blockSignals(True)
+            box.setSingleStep(max(step, 0.1))
+            # rounded outward, so that the ends can be typed
+            box.setRange(
+                np.floor(minimum * 10) / 10, np.ceil(maximum * 10) / 10
+            )
+            box.blockSignals(False)
+        self._show_values()
+
+    def reset(self) -> None:
+        """Span the whole extent, without emitting ``changed``."""
+        self.set_extent(*self.extent(), keep=False)
+
+    def setEnabled(self, enabled: bool) -> None:
+        for widget in (self.slider, self.low_box, self.high_box):
+            widget.setEnabled(enabled)
+
+    def _show_values(self) -> None:
+        """Show the slider's values in the spin boxes, silently."""
+        low, high = self.values()
+        for box, value in ((self.low_box, low), (self.high_box, high)):
+            box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(False)
+
+    def _on_slider_changed(self, low: float, high: float) -> None:
+        self._show_values()
+        self.changed.emit(self.slider.isSliderDown())
+
+    def _on_low_changed(self, value: float) -> None:
+        high = max(value, self.values()[1])
+        self._set_values(value, high, "low")
+
+    def _on_high_changed(self, value: float) -> None:
+        low = min(value, self.values()[0])
+        self._set_values(low, value, "high")
+
+    def _set_values(self, low: float, high: float, moved: str) -> None:
+        """Set a typed range (clamped into the track) and render."""
+        self.slider.blockSignals(True)
+        try:
+            changed = self.slider.setValues(low, high, moved=moved)
+        finally:
+            self.slider.blockSignals(False)
+        self._show_values()
+        if changed:
+            self.changed.emit(False)
+
+
+class ClippingGroupBox(lib.CollapsibleGroupBox):
+    """Clipping of the 3D view: show only the localizations within a
+    box along the data's x, y and z axes and/or within a slab
+    perpendicular to the viewing direction. Clipping changes only what
+    is shown, never the localizations.
+
+    The box is given in the coordinates of the localizations (nm, z as
+    in the main window). The slab is measured along the viewing
+    direction from the center of the loaded localizations' bounding
+    box, positive toward the viewer, so it turns with the view.
+
+    Attributes
+    ----------
+    axes : dict of str: ClipRange
+        The clipping ranges along x, y and z.
+    changed : pyqtSignal
+        Emitted with True while a range is dragged (a preview may be
+        rendered), else with False.
+    depth : ClipRange
+        The clipping range along the viewing direction.
+    reset_button : QPushButton
+        Click to show everything again.
+    slice_note : QLabel
+        Says when the main window's ``View > Slice`` limits the view
+        too.
+    """
+
+    changed = QtCore.pyqtSignal(bool)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__("Clipping", parent=parent)
+        grid = QtWidgets.QGridLayout(self.content)
+        axes_label = QtWidgets.QLabel("Data axes (nm):")
+        axes_label.setToolTip(
+            "Show only the localizations within a box along the x, y and z\n"
+            "axes of the data (z as in the main window). Drag a handle to\n"
+            "move one face of the box, or the bar between the handles to\n"
+            "move both faces, keeping the thickness."
+        )
+        grid.addWidget(axes_label, 0, 0, 1, 4)
+        self.axes = {}
+        for row, axis in enumerate("xyz", start=1):
+            clip = ClipRange(
+                f"Lowest {axis} shown (nm).",
+                f"Highest {axis} shown (nm).",
+                low_label=f"{axis} min",
+                high_label=f"{axis} max",
+                parent=self,
+            )
+            label = QtWidgets.QLabel(f"{axis}:")
+            label.setToolTip(axes_label.toolTip())
+            self._add_row(grid, row, label, clip)
+            self.axes[axis] = clip
+        depth_label = QtWidgets.QLabel("View depth (nm):")
+        depth_tooltip = (
+            "Show only the localizations within a slab perpendicular to the\n"
+            "viewing direction, which turns with the view. The depth is\n"
+            "measured from the center of the loaded localizations, positive\n"
+            "toward the viewer: the left handle sets the back of the slab,\n"
+            "the right one its front. Drag the bar between the handles to\n"
+            "move the slab through the data, keeping its thickness."
+        )
+        depth_label.setToolTip(depth_tooltip)
+        grid.addWidget(depth_label, 4, 0, 1, 4)
+        self.depth = ClipRange(
+            "Back of the slab: depth from the center of the loaded\n"
+            "localizations, negative away from the viewer (nm).",
+            "Front of the slab: depth from the center of the loaded\n"
+            "localizations, positive toward the viewer (nm).",
+            low_label="Back",
+            high_label="Front",
+            parent=self,
+        )
+        label = QtWidgets.QLabel("depth:")
+        label.setToolTip(depth_tooltip)
+        self._add_row(grid, 5, label, self.depth)
+        self.slice_note = QtWidgets.QLabel()
+        self.slice_note.setWordWrap(True)
+        self.slice_note.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        self.slice_note.setVisible(False)
+        grid.addWidget(self.slice_note, 6, 0, 1, 4)
+        self.reset_button = QtWidgets.QPushButton("Reset")
+        self.reset_button.setToolTip(
+            "Show all loaded localizations again (View > Slice in the main\n"
+            "window is not changed)."
+        )
+        self.reset_button.clicked.connect(self.reset)
+        grid.addWidget(self.reset_button, 7, 3)
+        grid.setColumnStretch(2, 1)
+
+    def _add_row(
+        self,
+        grid: QtWidgets.QGridLayout,
+        row: int,
+        label: QtWidgets.QLabel,
+        clip: ClipRange,
+    ) -> None:
+        grid.addWidget(label, row, 0)
+        grid.addWidget(clip.low_box, row, 1)
+        grid.addWidget(clip.slider, row, 2)
+        grid.addWidget(clip.high_box, row, 3)
+        clip.changed.connect(self._on_changed)
+
+    def _on_changed(self, interactive: bool) -> None:
+        self._update_summary()
+        self.changed.emit(interactive)
+
+    def _update_summary(self) -> None:
+        """List the clipped ranges in the header (shown collapsed)."""
+        clipped = [
+            axis for axis, clip in self.axes.items() if not clip.is_full()
+        ]
+        if not self.depth.is_full():
+            clipped.append("depth")
+        self.setSummary(", ".join(clipped))
+
+    def set_extent(
+        self,
+        lower: np.ndarray | None,
+        upper: np.ndarray | None,
+        depth: float | None,
+    ) -> None:
+        """Span the tracks over the loaded localizations, keeping the
+        ranges moved in by the user (see ``ClipRange.set_extent``);
+        does not emit ``changed``.
+
+        Parameters
+        ----------
+        lower, upper : np.ndarray or None
+            ``(x, y, z)`` corners of the bounding box of the loaded
+            localizations (nm, z as in the main window); None when none
+            are loaded.
+        depth : float or None
+            Half the diagonal of the bounding box (nm): the largest
+            depth from its center.
+        """
+        if lower is None or upper is None:
+            return
+        for k, clip in enumerate(self.axes.values()):
+            clip.set_extent(lower[k], upper[k], keep=True)
+        if depth is not None:
+            self.depth.set_extent(-depth, depth, keep=True)
+        self._update_summary()
+
+    def box(self) -> dict[str, tuple[float, float]]:
+        """The clipped data axes and their ranges (nm, z as in the main
+        window); empty when nothing is clipped along them."""
+        return {
+            axis: clip.values()
+            for axis, clip in self.axes.items()
+            if not clip.is_full()
+        }
+
+    def depth_range(self) -> tuple[float, float] | None:
+        """The slab along the viewing direction (nm), or None when it
+        clips nothing."""
+        return None if self.depth.is_full() else self.depth.values()
+
+    def set_slice_note(self, text: str | None) -> None:
+        """Say how ``View > Slice`` in the main window limits the view
+        too, or hide the note (None)."""
+        self.slice_note.setText(text or "")
+        self.slice_note.setVisible(bool(text))
+
+    def reset(self) -> None:
+        """Show all loaded localizations again."""
+        for clip in (*self.axes.values(), self.depth):
+            clip.reset()
+        self._update_summary()
+        self.changed.emit(False)
 
 
 class DisplaySettingsRotationDialog(lib.Dialog):
@@ -83,6 +430,9 @@ class DisplaySettingsRotationDialog(lib.Dialog):
     dynamic_disp_px : QCheckBox
         Tick to automatically adjust to current window size when
         zooming.
+    clipping : ClippingGroupBox
+        Clipping of the shown localizations along the data axes and
+        the viewing direction.
     grid_box : GridGroupBox
         Grid planes rotating with the data, tick to display.
     maximum : QDoubleSpinBox
@@ -198,13 +548,13 @@ class DisplaySettingsRotationDialog(lib.Dialog):
             ),
         )
         contrast_grid.addWidget(self.contrast_slider, 2, 0, 1, 2)
-        c_label = QtWidgets.QLabel("Colormap:")
-        c_label.setToolTip("Colormap used to render localizations.")
-        contrast_grid.addWidget(c_label, 3, 0)
+        self.colormap_label = QtWidgets.QLabel("Colormap:")
+        contrast_grid.addWidget(self.colormap_label, 3, 0)
         self.colormap = QtWidgets.QComboBox()
         self.colormap.addItems(plt.colormaps())
         contrast_grid.addWidget(self.colormap, 3, 1)
         self.colormap.currentIndexChanged.connect(self.render_scene)
+        set_colormap_unused(self.colormap_label, self.colormap, None)
 
         # blur
         blur_groupbox = lib.CollapsibleGroupBox("Render method")
@@ -421,6 +771,12 @@ class DisplaySettingsRotationDialog(lib.Dialog):
         )
         self.grid_box.changed.connect(self.render_scene)
         vbox.addWidget(self.grid_box)
+
+        # clipping: a box along the data axes and a slab along the
+        # viewing direction
+        self.clipping = ClippingGroupBox()
+        self.clipping.changed.connect(self.on_clipping_changed)
+        vbox.addWidget(self.clipping)
         # collapsed sections stay at the top
         vbox.addStretch(1)
 
@@ -529,15 +885,24 @@ class DisplaySettingsRotationDialog(lib.Dialog):
         self.minimum.blockSignals(True)
         self.minimum.setValue(value)
         self.minimum.blockSignals(False)
-        # the spin box' signals are blocked, so the slider is moved here
-        self.contrast_slider.sync()
+        # the spin box' signals are blocked, so the sliders are moved here
+        self.sync_contrast_sliders()
 
     def silent_maximum_update(self, value: float) -> None:
         """Change the value of self.maximum in the background."""
         self.maximum.blockSignals(True)
         self.maximum.setValue(value)
         self.maximum.blockSignals(False)
+        self.sync_contrast_sliders()
+
+    def sync_contrast_sliders(self) -> None:
+        """Move the contrast sliders of the dialog and of the 3D window
+        onto the spin box values."""
         self.contrast_slider.sync()
+        # built after this dialog, see ``RotationWindow.__init__``
+        window_bar = getattr(self.window, "contrast_bar", None)
+        if window_bar is not None:
+            window_bar.slider.sync()
 
     def render_scene(self, *args, **kwargs):
         """Update scene in the rotation window."""
@@ -551,6 +916,11 @@ class DisplaySettingsRotationDialog(lib.Dialog):
         """Update scene if dynamic display pixel size is checked."""
         if state:
             self.window.view_rot.update_scene()
+
+    def on_clipping_changed(self, interactive: bool) -> None:
+        """Render the clipped localizations; a preview while a range
+        is dragged."""
+        self.window.view_rot.update_scene(interactive=interactive)
 
 
 class AnimationDialog(lib.Dialog):
@@ -967,12 +1337,12 @@ class AnimationDialog(lib.Dialog):
         disp_dlg = self.window.display_settings_dlg
         data_dlg = self.window.window.dataset_dialog
         view = self.window.view_rot
-        locs, infos = view._prepare_locs_for_rendering()
+        locs, infos = view.clipped_locs_for_rendering()
         if view._pan_z:
             locs = view._apply_pan_z(locs)
         n_frames = int(self.fps.value() * sum(durations))
         adjust_display_pixel = disp_dlg.dynamic_disp_px.isChecked()
-        channel_contrast = self.window.window.view.read_channel_contrast()
+        channel_contrast = view.read_channel_contrast()
         positions = [(p["R"], p["viewport"]) for p in self.positions]
         segment_rotations = [p["segment_rotvec"] for p in self.positions[1:]]
         # the frames are rendered at the output resolution: the display
@@ -1000,7 +1370,7 @@ class AnimationDialog(lib.Dialog):
             contrast=(disp_dlg.minimum.value(), disp_dlg.maximum.value()),
             invert_colors=data_dlg.wbackground.isChecked(),
             single_channel_colormap=disp_dlg.colormap.currentText(),
-            colors=self.window.window.view.read_colors(),
+            colors=view.read_colors(),
             channel_contrast=channel_contrast,
             fps=self.fps.value(),
             adjust_pixel_size=adjust_display_pixel,
@@ -1011,6 +1381,7 @@ class AnimationDialog(lib.Dialog):
             ),
             scalebar_display_length=disp_dlg.scalebar_text.isChecked(),
             scalebar_style=scalebar_style,
+            **view._depth_clip_kwargs(),
         )
         grid = disp_dlg.grid_box.grid()
         if grid is not None and view._grid_bounds is not None:
@@ -1358,22 +1729,24 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         # what this window shows, copied from the main window when it is
         # opened (see ``_sync_from_main_window``): the single pick, or
         # the main window's field of view (``_source == "fov"``, pick
-        # attributes None). ``_source_key`` identifies the loaded
-        # content so opening the view again with nothing changed only
-        # raises the window.
+        # attributes None).
         self.pick = None
         self.pick_shape = None
         self.pick_size = None
         self._source = "pick"
-        self._source_key = None
         self._fov_viewport = None  # the loaded field of view (fov mode)
         self.group_color = []
         self.x_render_state = False
+        self._x_settings = None  # see _sync_render_property
         self.x_locs = []
         self._z_shift = 0.0
         # bounding box of the loaded localizations (nm, the loaded
         # frame), spanned by the grid planes
         self._grid_bounds = None
+        # rows shown by the clipping box and the main window's slice,
+        # per rendered frame: id -> (frame, conditions, indices), see
+        # ``_clip_indices``
+        self._clip_cache = {}
         # colors of empty and full pixels of the last render, to draw
         # the grid behind the localizations
         self._color_range = ((0, 0, 0), (255, 255, 255))
@@ -1576,23 +1949,80 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             self.pick_shape = w.view._pick_shapes[0]
             self.pick_size = w.view._pick_sizes[0]
             self.viewport = self.fit_in_view_rotated(get_viewport=True)
-        self._source_key = source_key(w.view, self._source)
 
         # update dataset_dialog for multichannel data and paths
         self.window.dataset_dialog = w.dataset_dialog
         self.paths = w.view.locs_paths
 
         # copy render property state from the main window
-        self.x_render_state = w.view.x_render_state
-        if self.x_render_state:
-            ds = w.display_settings_dlg
-            self.x_property = ds.parameter.currentText()
-            self.x_n_colors = ds.color_step.value()
-            self.x_min_val = ds.minimum_render.value()
-            self.x_max_val = ds.maximum_render.value()
-            self.x_colormap = ds.colormap_prop.currentText()
-        else:
+        self._copy_render_property(w)
+
+    @staticmethod
+    def _render_property_settings(w) -> tuple | None:
+        """The main window's render-by-property settings (property,
+        number of colors, limits, colormap), None when it does not
+        render by property."""
+        if not w.view.x_render_state:
+            return None
+        ds = w.display_settings_dlg
+        return (
+            ds.parameter.currentText(),
+            ds.color_step.value(),
+            ds.minimum_render.value(),
+            ds.maximum_render.value(),
+            ds.colormap_prop.currentText(),
+        )
+
+    def _copy_render_property(self, w) -> None:
+        """Copy the main window's render-by-property state (see
+        ``_render_property_settings``); the split itself is done by
+        ``_apply_render_property_split``."""
+        settings = self._render_property_settings(w)
+        self._x_settings = settings
+        self.x_render_state = settings is not None
+        if settings is None:
             self.x_locs = []
+            return
+        (
+            self.x_property,
+            self.x_n_colors,
+            self.x_min_val,
+            self.x_max_val,
+            self.x_colormap,
+        ) = settings
+
+    def _sync_render_property(self) -> None:
+        """Follow the main window's render-by-property settings, which
+        may have changed since the localizations were loaded: copy them
+        and split the localizations again, so that the colors and the
+        per-channel contrast agree with the rendered channels."""
+        w = self.window.window
+        if self._render_property_settings(w) == self._x_settings:
+            return
+        self._copy_render_property(w)
+        if self.locs:
+            self._apply_render_property_split()
+        self.image = None  # the cached render has other channels
+
+    def read_colors(self) -> list[lib.FloatArray2D]:
+        """The colors (LUTs) of the rendered channels: those of the
+        property bins when rendering by property, else the main
+        window's channel colors."""
+        if self.x_render_state:
+            rgbs = render.get_colors_from_colormap(
+                len(self.x_locs), self.x_colormap
+            )
+            return [render.solid_to_lut(rgb) for rgb in rgbs]
+        return self.window.window.view.read_colors(render_property=False)
+
+    def read_channel_contrast(self) -> list[tuple[float, float]]:
+        """The ``(low, high)`` contrast window of each rendered channel,
+        see ``read_colors``."""
+        if self.x_render_state:
+            return [(0.0, 1.0)] * len(self.x_locs)
+        return self.window.window.view.read_channel_contrast(
+            render_property=False
+        )
 
     def _collect_picked_locs(self, w):
         n_channels = len(self.paths)
@@ -1654,6 +2084,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         else:
             self.x_render_state = False
             self.x_locs = []
+        self.image = None
 
     def load_locs(self, update_window=False, source=None):
         """Load localizations from the main window: those of its single
@@ -1703,12 +2134,132 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             self._grid_bounds = (xyz.min(axis=0), xyz.max(axis=0))
         else:
             self._grid_bounds = None
+        self._clip_cache = {}
+        self._set_clipping_extent()
 
         # assign self.group_color if single channel and group info present
         if len(self.locs) == 1 and "group" in self.locs[0].columns:
             self.group_color = render.get_group_color(self.locs[0])
 
         self._apply_render_property_split()
+
+    # --- clipping --- #
+    def _set_clipping_extent(self) -> None:
+        """Span the clipping ranges over the loaded localizations
+        (z as in the main window), see ``ClippingGroupBox``."""
+        if self._grid_bounds is None:
+            return
+        lower, upper = (np.array(b, dtype=float) for b in self._grid_bounds)
+        shift = np.array([0.0, 0.0, self._z_shift])
+        depth = float(np.linalg.norm(upper - lower)) / 2
+        self.window.display_settings_dlg.clipping.set_extent(
+            lower + shift, upper + shift, depth
+        )
+
+    def depth_origin(self) -> tuple[float, float, float] | None:
+        """The point at depth 0 of the clipping slab: the center of the
+        loaded localizations' bounding box (nm, the loaded frame, i.e.,
+        before ``_apply_pan_z``); None when nothing is loaded."""
+        if self._grid_bounds is None:
+            return None
+        lower, upper = self._grid_bounds
+        return tuple(
+            float(v) for v in (np.asarray(lower) + np.asarray(upper)) / 2
+        )
+
+    def _clip_conditions(self) -> tuple:
+        """The ranges a localization must lie in to be shown, as
+        ``(column, low, high, high_inclusive)`` in the loaded frame
+        (z mean-shifted): the clipping box of the display settings and
+        the main window's ``View > Slice``, if it is on. Also says in
+        the display settings whether the slice limits the view."""
+        dialog = self.window.display_settings_dlg
+        conditions = []
+        for axis, (low, high) in dialog.clipping.box().items():
+            shift = self._z_shift if axis == "z" else 0.0
+            conditions.append((axis, low - shift, high - shift, True))
+        note = None
+        slicer = getattr(self.window.window, "slicer_dialog", None)
+        if (
+            slicer is not None
+            and slicer.slice_check.isChecked()
+            and slicer.column is not None
+            and np.isfinite([slicer.range_min, slicer.range_max]).all()
+            and (
+                slicer.range_min > slicer.value_min
+                or slicer.range_max < slicer.value_max
+            )
+        ):
+            shift = self._z_shift if slicer.column == "z" else 0.0
+            conditions.append(
+                (
+                    slicer.column,
+                    slicer.range_min - shift,
+                    slicer.range_max - shift,
+                    # as ``SlicerDialog.in_range``
+                    bool(slicer.range_max >= slicer.value_max),
+                )
+            )
+            note = (
+                "Also limited by View > Slice in the main window: "
+                + slicer.range_condition()
+            )
+        dialog.clipping.set_slice_note(note)
+        return tuple(conditions)
+
+    def _clip_indices(self, frames) -> list | np.ndarray | None:
+        """The rows of the prepared ``frames`` (one DataFrame or a list)
+        that the clipping box and the main window's slice show, for
+        ``render_scene``'s ``indices``: one array for a single DataFrame,
+        else one per frame; None when nothing is clipped. A condition on
+        a column a frame does not have is skipped for that frame."""
+        conditions = self._clip_conditions()
+        if not conditions:
+            return None
+        single = isinstance(frames, pd.DataFrame)
+        frames = [frames] if single else frames
+        # only the current frames are kept: frames split by group are
+        # new copies on every render
+        previous, self._clip_cache = self._clip_cache, {}
+        indices = []
+        for frame in frames:
+            cached = previous.get(id(frame))
+            if (
+                cached is not None
+                and cached[0] is frame
+                and cached[1] == conditions
+            ):
+                self._clip_cache[id(frame)] = cached
+                indices.append(cached[2])
+                continue
+            mask = np.ones(len(frame), dtype=bool)
+            for column, low, high, high_inclusive in conditions:
+                if column not in frame.columns:
+                    continue
+                values = frame[column].to_numpy()
+                mask &= values >= low
+                mask &= values <= high if high_inclusive else values < high
+            idx = np.flatnonzero(mask)
+            self._clip_cache[id(frame)] = (frame, conditions, idx)
+            indices.append(idx)
+        return indices[0] if single else indices
+
+    def clipped_locs_for_rendering(self):
+        """``_prepare_locs_for_rendering`` with the clipping box and the
+        main window's slice applied to the rows (copies), e.g., for an
+        animation; the slab along the viewing direction is not applied
+        (it depends on the rotation, see ``depth_origin``)."""
+        locs, infos = self._prepare_locs_for_rendering()
+        indices = self._clip_indices(locs)
+        if indices is not None:
+            if isinstance(locs, pd.DataFrame):
+                locs = locs.iloc[indices].reset_index(drop=True)
+            else:
+                locs = [
+                    frame.iloc[idx].reset_index(drop=True)
+                    for frame, idx in zip(locs, indices)
+                ]
+        return locs, infos
 
     def render_scene(
         self,
@@ -1760,16 +2311,19 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         # get disp px size, blur method, etc
         kwargs = self.get_render_kwargs(viewport=viewport)
         locs, infos = self._prepare_locs_for_rendering()
+        # rows clipped by the box and the main window's slice, found
+        # before the pan, which copies the frames
+        indices = self._clip_indices(locs)
         if self._pan_z:
             locs = self._apply_pan_z(locs)
-        self._apply_triangulation_limit(kwargs, locs)
+        self._apply_triangulation_limit(kwargs, locs, indices)
         vmin = self.window.display_settings_dlg.minimum.value()
         vmax = self.window.display_settings_dlg.maximum.value()
         cmap = self.window.display_settings_dlg.colormap.currentText()
         contrast = None if autoscale else (vmin, vmax)
         raw_image = self.image if use_cache else None
-        channel_contrast = self.window.window.view.read_channel_contrast()
-        colors = self.window.window.view.read_colors()
+        channel_contrast = self.read_channel_contrast()
+        colors = self.read_colors()
         invert = self.window.dataset_dialog.wbackground.isChecked()
         self._color_range = render.color_range(
             None if isinstance(locs, pd.DataFrame) else len(locs),
@@ -1794,9 +2348,27 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             raw_image_cache=raw_image,
             return_contrast_limits=True,
             return_raw_image=True,
+            indices=indices,
+            **self._depth_clip_kwargs(),
         )
 
-    def _apply_triangulation_limit(self, kwargs: dict, locs) -> None:
+    def _depth_clip_kwargs(self) -> dict:
+        """``render_scene``'s ``depth_range`` and ``depth_origin`` of the
+        clipping slab (for localizations shifted by ``_apply_pan_z``);
+        empty when the slab clips nothing."""
+        depth_range = self.window.display_settings_dlg.clipping.depth_range()
+        origin = self.depth_origin()
+        if depth_range is None or origin is None:
+            return {}
+        x, y, z = origin
+        return dict(
+            depth_range=tuple(float(d) for d in depth_range),
+            depth_origin=(x, y, z - self._pan_z),
+        )
+
+    def _apply_triangulation_limit(
+        self, kwargs: dict, locs, indices=None
+    ) -> None:
         """Render the histogram instead of the jittered triangulation
         when more localizations than the dialog's limit are loaded
         (every one is projected and triangulated per frame), and say
@@ -1806,7 +2378,12 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             dialog.set_triangulation_note(None)
             return
         channels = [locs] if isinstance(locs, pd.DataFrame) else locs
-        n = sum(len(channel) for channel in channels)
+        if indices is None:
+            n = sum(len(channel) for channel in channels)
+        else:
+            if isinstance(locs, pd.DataFrame):
+                indices = [indices]
+            n = sum(len(idx) for idx in indices)
         if n > dialog.triangulation_max_locs.value():
             kwargs["blur_method"] = None
             dialog.set_triangulation_note(n)
@@ -1953,6 +2530,8 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self.qimage = self.draw_rotation_angles(self.qimage)
         self.qimage = self.draw_points(self.qimage)
         self.show_qimage()
+        # the contrast bar below continues the image's background
+        self.window.contrast_bar.set_background(self._color_range[0])
 
     def show_qimage(self) -> None:
         """Display ``qimage``, as people with color blindness see it if
@@ -2054,6 +2633,11 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         later contrast redraws, and its compensated limits are not the
         user's.
         """
+        if self._render_thread is None:
+            # the worker was stopped (the window closed or replaced by
+            # "Remove all localizations"), but a render it finished
+            # before was still queued for this view
+            return
         if (
             request_id == self._render_request_id
             and not self._current_request_interactive
@@ -2089,7 +2673,9 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         if self.idle_busy():
             return False
         self.image = None
+        self._clip_cache = {}
         self.window.display_settings_dlg.contrast_slider.release_image()
+        self.window.contrast_bar.slider.release_image()
         if not self.window.isVisible():
             self.stop_render_worker()
             self.locs = []
@@ -3227,6 +3813,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
     ) -> tuple[list[pd.DataFrame], list[list[dict]]]:
         """Return locs list and use render-property-colored locs if
         requested."""
+        self._sync_render_property()
         # render by property - use x_locs like multichannel rendering
         if self.x_render_state:
             locs = self.x_locs.copy()
@@ -3243,9 +3830,6 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
 
         # if multiple channels are loaded, selected only the ones which
         # are checked in the Dataset Dialog
-        render_check = (
-            self.window.window.display_settings_dlg.render_check.isChecked()
-        )
         if len(self.locs) > 1:
             locs_ = []
             info_ = []
@@ -3258,10 +3842,20 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         elif (
             len(self.locs) == 1
             and "group" not in self.locs[0].columns
-            and not render_check
+            and not self.x_render_state
         ):
             locs = locs[0]
             infos = infos[0]
+        if self.x_render_state:
+            reason = COLORMAP_UNUSED["property"]
+        elif len(self.locs) > 1:
+            reason = COLORMAP_UNUSED["multichannel"]
+        elif "group" in self.locs[0].columns:
+            reason = COLORMAP_UNUSED["group"]
+        else:
+            reason = None
+        dialog = self.window.display_settings_dlg
+        set_colormap_unused(dialog.colormap_label, dialog.colormap, reason)
         return locs, infos
 
 
@@ -3276,6 +3870,11 @@ class RotationWindow(QtWidgets.QMainWindow):
         Action to toggle the display of current rotation angles.
     animation_dialog : AnimationDialog
         Instance of animation dialog.
+    contrast_bar : ContrastBar
+        Contrast slider and its Auto button below the view, bound to
+        the density spin boxes of ``display_settings_dlg``; shown if
+        ``contrast_slider`` is on in the ``Render`` section of the user
+        settings, like the main window's.
     display_settings_dlg : DisplaySettingsRotationDialog
         Instance of display settings rotation dialog.
     legend_action : QtGui.QAction
@@ -3307,8 +3906,22 @@ class RotationWindow(QtWidgets.QMainWindow):
 
         self.window = window
         self.view_rot = ViewRotation(self)
-        self.setCentralWidget(self.view_rot)
         self.display_settings_dlg = DisplaySettingsRotationDialog(self)
+        # a second view onto the minimum and maximum density of the
+        # dialog, in the colors of the theme until the first render
+        self.contrast_bar = lib.ContrastBar(
+            self.display_settings_dlg.minimum,
+            self.display_settings_dlg.maximum,
+            image=lambda: self.view_rot.image,
+            autoscale=self._autoscale_contrast,
+        )
+        central_widget = QtWidgets.QWidget()
+        central_layout = QtWidgets.QVBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.view_rot)
+        central_layout.addWidget(self.contrast_bar)
+        self.setCentralWidget(central_widget)
         self.animation_dialog = AnimationDialog(self)
 
         self.menu_bar = self.menuBar()
@@ -3649,6 +4262,11 @@ class RotationWindow(QtWidgets.QMainWindow):
     def update_scene(self) -> None:
         """Update the scene in ViewRotation."""
         self.view_rot.update_scene()
+
+    def _autoscale_contrast(self) -> None:
+        """Re-render with the contrast set automatically."""
+        if self.view_rot.locs:
+            self.view_rot.update_scene(autoscale=True)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         """Arm the menu bar when the window is shown, see ``hideEvent``."""

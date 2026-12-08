@@ -160,6 +160,22 @@ localizations.
 - Opening the dialog without a loaded image asks for one right away; an image
   can also be dropped onto the Render window.
 
+.. figure:: /images/render-overlay-image.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Picasso Render window showing DNA origami localizations over a pixelated gray mean image of the raw movie, next to the Overlay image dialog with the scaling, placement and display settings
+
+   The mean image of the raw movie, overlaid behind the localizations of the
+   DNA origami it was localized from.
+
+.. figure:: /images/render-overlay-image-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing DNA origami localizations over a pixelated gray mean image of the raw movie, next to the Overlay image dialog with the scaling, placement and display settings
+
+   The mean image of the raw movie, overlaid behind the localizations of the
+   DNA origami it was localized from.
+
 .. _render-overlay-placement:
 
 Placement
@@ -243,6 +259,24 @@ setting, which can be changed from its ``View`` menu, too. The preview is not
 saved: saved and exported images keep their colors, and Render starts with
 normal vision.
 
+.. figure:: /images/render-color-vision.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Four Render windows showing the same nuclear pore complexes colored by z: with normal vision and with the deuteranopia, protanopia and tritanopia previews, each labeled at the top
+
+   Nuclear pore complexes colored by z with normal vision (top left) and the
+   deuteranopia (top right), protanopia (bottom left) and tritanopia (bottom
+   right) previews.
+
+.. figure:: /images/render-color-vision-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Four Render windows showing the same nuclear pore complexes colored by z: with normal vision and with the deuteranopia, protanopia and tritanopia previews, each labeled at the top
+
+   Nuclear pore complexes colored by z with normal vision (top left) and the
+   deuteranopia (top right), protanopia (bottom left) and tritanopia (bottom
+   right) previews.
+
 The simulation shows the complete forms of these deficiencies (Machado,
 Oliveira & Fernandes, *IEEE Trans. Vis. Comput. Graph.* 2009), so it marks the
 colors that the most affected viewers confuse; people with the milder forms
@@ -295,25 +329,57 @@ a region or to show the same region of several datasets. These are the
 
 .. _render-slice:
 
-Slice (3D)
-----------
+Slice
+-----
 
-Shows only the localizations within a range of z, e.g., to look through the image layer by layer. Requires localizations with z coordinates.
+Shows only the localizations within a range of a property, e.g., to look
+through a 3D image layer by layer.
 
-- ``Slice thickness (nm)`` sets the z range of a slice (50 nm by default); the
-  data are divided into slices of this thickness, starting at the lowest z.
-- The slider selects the slice. The histogram shows the number of
-  localizations per slice for each channel, with the current slice in black. The color of the plotted histograms correspond to individual channels' colors.
-- ``Slice Dataset`` (ticked when the dialog opens) renders only the selected
-  slice in the main window. Closing the dialog shows all localizations again.
-- ``Export Slices`` saves every slice as a ``.tif`` image
-  (``<name>_Z000_CH001.tif``, ...), rendered with the current display
-  settings. ``Export full image`` saves the whole field of view instead of the
-  current view, and ``Export channels separate`` saves one image per channel.
+- ``Property`` selects the localization property to slice by: z if the data
+  have it, otherwise the frame. Any numeric property that all channels share
+  can be chosen, e.g., the photons or the localization precision.
+- The range starts with all values. Set it with the two-handle slider, or type
+  its ends in ``Min`` and ``Max``. Drag the bar between the handles to move the
+  range and keep its width; the main window follows while dragging.
+- ``Width`` resizes the range around its center. The arrow buttons move the
+  range up or down by its width, i.e., to the next or previous slice.
+- The histogram shows the distribution of the property for each channel in
+  the channel's color, with the selected range shaded.
+- ``Slice Dataset`` (ticked when the dialog opens) renders only the
+  localizations in the range in the main window and in the 3D view (see
+  :ref:`render-3d-clipping`). The lower end of the range
+  is included, the upper end is not, unless it is the largest value. Closing
+  the dialog shows all localizations again.
+- ``Apply`` removes the localizations outside the range from every channel
+  that has the property, e.g., to save only a part of a cell. The range is
+  recorded in the metadata as a filter step, as in :doc:`../filter`. *File >
+  Undo* takes it back.
+- ``Export Slices`` saves consecutive slices of the set width, from the lowest
+  value to the largest one, as ``.tif`` images (``<name>_Z000_CH001.tif``,
+  ...; for a property other than z, its name replaces the ``Z``), rendered
+  with the current display settings. ``Export full image`` saves the whole
+  field of view instead of the current view, and ``Export channels separate``
+  saves one image per channel.
 
-Slicing only changes what is rendered; picking, saving and the analyses use
-all localizations. Linked windows can share the slice position, see
-:ref:`render-link-settings`.
+Until ``Apply`` is clicked, slicing only changes what is rendered; picking,
+saving and the analyses use all localizations. Linked windows can share the sliced property and range,
+see :ref:`render-link-settings`.
+
+.. figure:: /images/render-slice.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Picasso Render window showing a slice of 3D nuclear pore complexes next to the Slicer dialog with the z histogram and the selected range shaded
+
+   A slice in z of 3D nuclear pore complexes; the histogram shows the
+   distribution of z with the selected range shaded.
+
+.. figure:: /images/render-slice-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing a slice of 3D nuclear pore complexes next to the Slicer dialog with the z histogram and the selected range shaded
+
+   A slice in z of 3D nuclear pore complexes; the histogram shows the
+   distribution of z with the selected range shaded.
 
 .. _render-3d-view:
 
@@ -359,6 +425,22 @@ compare channels side by side.
 - Closing a linked window leaves the others open; closing the first window
   closes all of them.
 
+.. figure:: /images/render-linked.png
+   :width: 100%
+   :class: screenshot only-light
+   :alt: Two linked Picasso Render windows showing the same nuclear pore complexes, the left one in the default colormap, the right one colored by z
+
+   Two linked windows show the same channel: the first one in the default
+   colormap, the second one colored by z. They pan and zoom together.
+
+.. figure:: /images/render-linked-dark.png
+   :width: 100%
+   :class: screenshot only-dark
+   :alt: Two linked Picasso Render windows showing the same nuclear pore complexes, the left one in the default colormap, the right one colored by z
+
+   Two linked windows show the same channel: the first one in the default
+   colormap, the second one colored by z. They pan and zoom together.
+
 .. _render-link-settings:
 
 Link settings
@@ -377,7 +459,8 @@ Chooses which attributes the linked windows share:
   bar, grid, minimap, background and legend,
 - the shape and size of new picks, and the picks themselves (each with its
   own shape and size),
-- slicing (the slice position is matched in nm).
+- slicing (the sliced property and its range, clipped to each window's
+  values).
 
 Channel colors and visibility are never shared.
 

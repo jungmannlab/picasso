@@ -56,16 +56,37 @@ Removing picks:
   Select another shape to remove picks by clicking them.
 - ``Tools > Clear picks`` (:kbd:`Ctrl+C`) removes all of them.
 
+.. figure:: /images/render-pick-shapes.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Render window showing nuclear pore complexes with one pick of each of the six shapes: a circle, a square, a rectangle, a hexagonal polygon, a box and a ring painted with the brush
+
+   One pick of each shape on nuclear pore complexes: brush (top left),
+   square (top right), rectangle (middle), box (right), circle (below the
+   rectangle) and polygon (bottom).
+
+.. figure:: /images/render-pick-shapes-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Render window showing nuclear pore complexes with one pick of each of the six shapes: a circle, a square, a rectangle, a hexagonal polygon, a box and a ring painted with the brush
+
+   One pick of each shape on nuclear pore complexes: brush (top left),
+   square (top right), rectangle (middle), box (right), circle (below the
+   rectangle) and polygon (bottom).
+
 .. _render-pick-sizes:
 
 Pick sizes and mixed shapes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Every pick keeps the size it was drawn with. The ``Diameter``, ``Side
-length`` and ``Width`` in ``Tools > Tools Settings`` set the size of the
-*next* picks, like the brush's ``Stroke width``, so picks of different sizes
-are drawn by changing the value between picks. To give all picks of a shape
-the current value, click ``Apply to all`` next to it.
+The ``Diameter``, ``Side length`` and ``Width`` in ``Tools > Tools
+Settings`` set the size of the picks of that shape. With ``Same size for all
+picks`` checked (the default), all picks of the shape follow the value, so
+scrolling through it shows each size on the picks at once; the sizes set while
+scrolling are undone as one step. Uncheck it to give picks different sizes:
+the value then sets the size of the *next* picks only, like the brush's
+``Stroke width``, and every pick keeps the size it was drawn with. ``Apply to
+all`` then gives all picks of the shape the current value once.
 
 Picks of different shapes can be mixed as well: changing the shape in
 ``Tools > Tools Settings`` only changes the shape of the next picks and keeps

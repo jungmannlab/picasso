@@ -8,7 +8,14 @@ determine the rotational and translational offset.
 
 .. figure:: /images/average.png
    :width: 420px
-   :class: screenshot
+   :class: screenshot only-light
+   :alt: Picasso Average window showing the average image of aligned DNA origami structures, a grid of twelve binding sites
+
+   The average image of picked structures in ``Picasso: Average``.
+
+.. figure:: /images/average-dark.png
+   :width: 420px
+   :class: screenshot only-dark
    :alt: Picasso Average window showing the average image of aligned DNA origami structures, a grid of twelve binding sites
 
    The average image of picked structures in ``Picasso: Average``.

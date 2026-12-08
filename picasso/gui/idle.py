@@ -299,22 +299,18 @@ class SpillableChannels:
         spilled = self._spilled_locs
         if spilled is None:
             return
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
-        )
-        try:
-            restored = [
-                frame if moved is None else moved.load()
-                for frame, moved in zip(self._locs, spilled)
-            ]
-        except io.SpillError as error:
-            raise io.SpillError(
-                "The localizations moved to disk while Picasso was idle"
-                f" could not be read back ({error}). Please open the"
-                " files again."
-            ) from error
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        with lib_qt.wait_cursor():
+            try:
+                restored = [
+                    frame if moved is None else moved.load()
+                    for frame, moved in zip(self._locs, spilled)
+                ]
+            except io.SpillError as error:
+                raise io.SpillError(
+                    "The localizations moved to disk while Picasso was idle"
+                    f" could not be read back ({error}). Please open the"
+                    " files again."
+                ) from error
         self._locs[:] = restored
         self._spilled_locs = None
 

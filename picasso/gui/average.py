@@ -572,6 +572,8 @@ class Window(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"Picasso v{__version__}: Average")
+        # long messages end with "..." instead of being cut off
+        lib.use_elided_status_bar(self)
         self.resize(512, 512)
         self.user_settings_dialog = lib.UserSettingsDialog(self)
         this_directory = os.path.dirname(os.path.realpath(__file__))

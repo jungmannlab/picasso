@@ -1,4 +1,9 @@
 {
+ "abbelight2hdf": [
+  "--pixelsize",
+  "--precision",
+  "-p"
+ ],
  "aim": [
   "--intersect-distance",
   "--roi-radius",
@@ -168,6 +173,23 @@
   "-px",
   "-t"
  ],
+ "lateral-matrix": [
+  "--calibration",
+  "--direction",
+  "--first-pixel-center",
+  "--layout",
+  "--output",
+  "--pixelsize",
+  "--type",
+  "--unit",
+  "-c",
+  "-d",
+  "-l",
+  "-o",
+  "-px",
+  "-t",
+  "-u"
+ ],
  "link": [
   "--distance",
   "--tolerance",
@@ -323,6 +345,7 @@
  ],
  "pyme2hdf": [
   "--pixelsize",
+  "--precision",
   "-p"
  ],
  "rdf": [
@@ -378,6 +401,7 @@
  "simulate": [],
  "smap2hdf": [
   "--pixelsize",
+  "--precision",
   "-p"
  ],
  "smlm-cluster": [],
@@ -445,6 +469,19 @@
   "-o",
   "-r"
  ],
+ "text2hdf": [
+  "--columns",
+  "--decimal",
+  "--delimiter",
+  "--drop-other-columns",
+  "--first-frame",
+  "--header",
+  "--pixelsize",
+  "--skip-rows",
+  "--units",
+  "--values",
+  "-p"
+ ],
  "track": [
   "--frame-time",
   "--max-gap",
@@ -463,5 +500,10 @@
   "-f",
   "-s"
  ],
- "undrift-fiducials": []
+ "undrift-fiducials": [],
+ "vutara2hdf": [
+  "--pixelsize",
+  "--precision",
+  "-p"
+ ]
 }

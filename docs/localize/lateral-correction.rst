@@ -8,7 +8,7 @@ Two things distort the lateral coordinates of a measurement:
 - a cylindrical lens inserted for astigmatic 3D imaging may shift, rotate and stretch the image relative to the unmodified light path;
 - chromatic aberration displaces one color channel relative to another.
 
-Both are corrected the same way, by a geometric transform fitted from two bead images and applied to ``x`` / ``y`` after fitting.
+Both are corrected the same way, by a geometric transform fitted from two bead images (or entered as a matrix, see :ref:`localize-lateral-entering-a-matrix`) and applied to ``x`` / ``y`` after fitting.
 
 .. _localize-lateral-calibrating:
 
@@ -23,7 +23,7 @@ Open ``Calibration`` > ``Calibrate lateral transform (astigmatism / chromatic)..
 The transform is then fitted as follows:
 
 1. Beads are detected with the current ``Box side length`` and ``Min. net gradient`` (use ``Show`` to tune them on either image with a live preview).
-2. The beads are refined by a 2D Gaussian fit and matched by mutual nearest neighbor.
+2. The beads are refined by a 2D Gaussian fit and matched by mutual nearest neighbor. Every mirror orientation is tried first, so a channel that a second camera mirrors, or one that sits far off, is matched too; images that already overlap keep the unmirrored orientation when both match equally well. A mirror appears as ``mirrored`` in the title of the diagnostic figure, and needs the affine or a more flexible model.
 3. A transform mapping the second image onto the reference is fitted by least squares.
 4. Bead pairs whose residual is far from the median are dropped and the transform is refitted, so a single mismatched bead cannot warp the result.
 
@@ -51,6 +51,37 @@ The transform is then fitted as follows:
       localize.plot_lateral_calibration(qc, save_path="lateral_check.png")
       io.save_any_calibration("beads_3d_calib.yaml", calibration)
 
+
+.. _localize-lateral-entering-a-matrix:
+
+Entering a matrix
+-----------------
+
+A transform measured with another program can be entered instead of fitted: choose ``Source`` > ``Enter matrix`` in the same dialog. Type or paste an affine (2 × 3 or 3 × 3) or a projective transform (3 × 3); rows are separated by line breaks or ``;``, values by spaces, commas or tabs, and brackets are ignored, so a matrix copied from MATLAB, Python or a text file can be pasted as it is. Programs write the same transform in different conventions, so say how the matrix is meant:
+
+- **Unit** — nm, or camera pixels (converted with ``Camera pixel size``).
+- **Direction** — Picasso maps the image to be corrected (target) into the reference. A matrix mapping the reference into the target is inverted.
+- **Layout** — column vectors, ``[x' y' 1]ᵀ = M [x y 1]ᵀ`` (Picasso, NumPy, OpenCV), or row vectors, ``[x' y' 1] = [x y 1] M`` (the ``T`` of MATLAB's ``affine2d`` and ``projective2d``).
+- **First pixel center** — the coordinate the other program gives the center of the first pixel: 0 in Picasso and Python, 1 in MATLAB's image coordinates, 0.5 where the corner of the image is the origin.
+
+``In Picasso`` shows what the transform does once converted (rotation, scale, shear, shift in nm and whether it mirrors), so a wrong choice is visible before saving; a transform that scales areas by more than a factor of 2 is flagged, which usually means a wrong unit or layout. ``Save`` appends it to the selected calibration file, where it is stored and applied exactly like a fitted one, along with the matrix as entered.
+
+.. dropdown:: Python
+   :icon: code
+   :class-container: api-example
+
+   .. code-block:: python
+
+      from picasso import io, localize
+
+      calibration = localize.lateral_transform_from_matrix(
+          "[1.0012 0.0021 0; -0.0019 1.0008 0; 2.31 -1.07 1]",
+          calibration={},                  # or a loaded calibration
+          transform_type="chromatic",
+          unit="px", pixelsize=130,
+          layout="row", first_pixel_center=1,   # as MATLAB writes it
+      )
+      io.save_any_calibration("chromatic.yaml", calibration)
 
 .. _localize-lateral-transform-models:
 

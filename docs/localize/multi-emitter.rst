@@ -90,6 +90,30 @@ The three are lengths on the pixel grid the filters work on, hence in camera pix
 
 Run ``Analyze`` > ``Localize (Identify & Fit)`` or ``Analyze`` > ``Fit``; there is nothing to identify first. With ``Preview`` ticked, the current frame is fitted with the settings shown, so the threshold can be tuned frame by frame. Emitters with a neighbor within 4 PSF σ are marked with a sky blue ``+``, the others with the usual green ``x``.
 
+.. figure:: /images/localize-multi-emitter.png
+   :width: 420px
+   :class: screenshot only-light
+   :alt: Picasso Localize window showing a dense simulated frame with overlapping emitters; isolated emitters are marked with green crosses, emitters with close neighbors with sky blue plus signs
+
+   The preview of a frame of the high-density 2D movie of the `SMLM
+   Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Emitters with a close
+   neighbor are marked with a sky blue ``+``.
+
+.. figure:: /images/localize-multi-emitter-dark.png
+   :width: 420px
+   :class: screenshot only-dark
+   :alt: Picasso Localize window showing a dense simulated frame with overlapping emitters; isolated emitters are marked with green crosses, emitters with close neighbors with sky blue plus signs
+
+   The preview of a frame of the high-density 2D movie of the `SMLM
+   Challenge 2016
+   <https://srm.epfl.ch/srm/dataset/challenge-3D-simulation/index.html>`__
+   (`Sage et al., Nature Methods, 2019
+   <https://doi.org/10.1038/s41592-019-0364-4>`__). Emitters with a close
+   neighbor are marked with a sky blue ``+``.
+
 .. _localize-multi-emitter-output:
 
 Output

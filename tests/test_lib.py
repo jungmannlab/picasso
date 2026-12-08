@@ -1611,6 +1611,96 @@ class TestSyncGroups:
 
 
 # ---------------------------------------------------------------------------
+# Unfolding groups onto a square grid
+# ---------------------------------------------------------------------------
+
+
+def _unfold_info() -> list[dict]:
+    return [{"Width": 100, "Height": 100, "Pixelsize": 130.0}]
+
+
+class TestUnfoldSquare:
+    def test_single_channel(self):
+        locs = pd.DataFrame(
+            {
+                "group": [5, 5, 9, 9, 7],
+                "x": [1000.0, 1010.0, 3000.0, 3010.0, 8000.0],
+                "y": [2000.0, 2010.0, 500.0, 510.0, 4000.0],
+            }
+        )
+        out, info = lib.unfold_localizations_square(
+            locs, _unfold_info(), n_square=2, spacing=1000.0
+        )
+        assert isinstance(out, pd.DataFrame)
+        assert list(out["group"]) == [0, 0, 2, 2, 1]
+        com = out.groupby("group")[["x", "y"]].mean()
+        # tiles (column, row) at (0, 0), (1, 0) and (0, 1), 1000 nm apart
+        np.testing.assert_allclose(com["x"] - com["x"][0], [0, 1000, 0])
+        np.testing.assert_allclose(com["y"] - com["y"][0], [0, 0, 1000])
+        assert out["x"].min() == 0 and out["y"].min() == 0
+        assert info[-1]["Step"] == "Unfold groups"
+        assert (
+            lib.get_from_metadata(info, "Width")
+            == int(out["x"].max() // 130) + 1
+        )
+
+    def test_channels_share_tiles_and_stay_registered(self):
+        a = pd.DataFrame(
+            {
+                "group": [0, 0, 3, 3],
+                "x": [1000.0, 1020.0, 5000.0, 5020.0],
+                "y": [1000.0, 1000.0, 9000.0, 9000.0],
+            }
+        )
+        # channel b is 40 nm to the right of a in group 0 and has a
+        # group that a lacks
+        b = pd.DataFrame(
+            {
+                "group": [0, 0, 8],
+                "x": [1050.0, 1050.0, 7000.0],
+                "y": [1000.0, 1000.0, 2000.0],
+            }
+        )
+        (out_a, out_b), (info_a, info_b) = lib.unfold_localizations_square(
+            [a, b],
+            [_unfold_info(), _unfold_info()],
+            n_square=3,
+            spacing=500.0,
+        )
+        assert list(out_a["group"]) == [0, 0, 1, 1]
+        assert list(out_b["group"]) == [0, 0, 2]
+        # the relative position of the channels within a tile is kept
+        np.testing.assert_allclose(
+            out_b["x"][:2].mean() - out_a["x"][:2].mean(), 40.0
+        )
+        # group 0 is centered on its center of mass pooled over both
+        # channels; groups are 500 nm apart in x
+        x0 = (out_a["x"][:2].sum() + out_b["x"][:2].sum()) / 4
+        np.testing.assert_allclose(out_a["x"][2:].mean() - x0, 500.0)
+        np.testing.assert_allclose(out_b["x"][2] - x0, 1000.0)
+        # one grid starting at the origin, the same field of view
+        assert min(out_a["x"].min(), out_b["x"].min()) == 0
+        assert lib.get_from_metadata(info_a, "Width") == (
+            lib.get_from_metadata(info_b, "Width")
+        )
+        assert a["group"].tolist() == [0, 0, 3, 3]  # input untouched
+
+    def test_empty_channel(self):
+        a = pd.DataFrame({"group": [0, 1], "x": [0.0, 900.0], "y": [0.0, 0.0]})
+        b = a.iloc[:0]
+        out, _ = lib.unfold_localizations_square(
+            [a, b], [_unfold_info(), _unfold_info()], spacing=100.0
+        )
+        assert len(out[1]) == 0
+        np.testing.assert_allclose(out[0]["x"], [0.0, 100.0])
+
+    def test_mismatched_lists(self):
+        a = pd.DataFrame({"group": [0], "x": [0.0], "y": [0.0]})
+        with pytest.raises(ValueError, match="metadata"):
+            lib.unfold_localizations_square([a, a], [_unfold_info()])
+
+
+# ---------------------------------------------------------------------------
 # Progress trackers (Progress / MockProgress / TqdmProgress /
 # normalize_progress / tracked_progress / start_phase)
 # ---------------------------------------------------------------------------

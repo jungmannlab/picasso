@@ -3067,10 +3067,12 @@ class TestLobedPSF:
         # without the filter every box sits on a lobe
         assert np.median(raw) > 3.0
         ids, filtered = box_offsets(localize.PSFFilter.from_file(path))
-        # with it, one box per bead and frame, near the axis (the brighter
-        # lobe pulls the filter's maximum toward it a little) ...
+        # with it, one box per bead and frame, off the lobes and near the
+        # axis (the brighter lobe pulls the filter's maximum toward it a
+        # little; where two pixels nearly tie, rounding picks one, so
+        # allow a diagonal step more) ...
         assert len(ids) == len(DH_BEADS) * movie.shape[0]
-        assert filtered.max() <= 2.0
+        assert filtered.max() < 0.75 * DH_LOBE_RADIUS
         # ... close enough for the fit to land on the bead at every z
         locs, _ = localize.fit(
             _MemmapPicassoMovie(movie, info),

@@ -181,7 +181,7 @@ html_static_path = ["_static"]
 # pages copied as they are, e.g. redirects from renamed pages
 html_extra_path = ["_extra"]
 html_css_files = ["custom.css"]
-html_js_files = ["anchor-redirects.js"]
+html_js_files = ["anchor-redirects.js", "open-anchor-dropdown.js"]
 html_show_sourcelink = False
 
 html_favicon = "_static/picasso-logo.png"
