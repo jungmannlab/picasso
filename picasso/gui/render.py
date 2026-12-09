@@ -5360,14 +5360,16 @@ class TestClustererDialog(lib.Dialog):
 
     def on_xz_proj(self) -> None:
         if self.view.locs is not None and "z" in self.view.locs.columns:
-            self.view.ang = [1.5708, 0, 0]  # 90 deg rotation
+            # x right, z up, as in the 3D window
+            self.view.ang = [-np.pi / 2, 0, 0]
         else:
             self.view.ang = None
         self.view.update_scene()
 
     def on_yz_proj(self) -> None:
         if self.view.locs is not None and "z" in self.view.locs.columns:
-            self.view.ang = [0, 1.5708, 0]  # 90 deg rotation
+            # y right, z up, as in the 3D window
+            self.view.ang = [-np.pi / 2, 0, -np.pi / 2]
         else:
             self.view.ang = None
         self.view.update_scene()

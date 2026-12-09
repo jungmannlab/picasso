@@ -486,6 +486,29 @@ def test_reset_rotation_zeros_the_preview_angles(structures_tab, dialogs):
     assert (preview.angx, preview.angy, preview.angz) == (0, 0, 0)
 
 
+def test_axes_icon_follows_the_structure(structures_tab, dialogs, monkeypatch):
+    """The axes icon shows the rotation the structure is drawn with,
+    with the y axis up as in the preview."""
+    add_structure(structures_tab, dialogs, "Monomer")
+    preview = structures_tab.preview
+    preview.angx, preview.angy, preview.angz = 0.1, 0.2, 0.3
+    drawn = {}
+
+    def fake_draw_rotation(image, ang, axis_center, *, y_up):
+        drawn.update(ang=ang, y_up=y_up)
+        return image
+
+    monkeypatch.setattr(gui_spinna.render, "draw_rotation", fake_draw_rotation)
+    preview.draw_rotation(None)
+
+    assert drawn["y_up"] is True
+    expected = preview.rotation().as_matrix()
+    np.testing.assert_allclose(drawn["ang"].as_matrix(), expected)
+    # the preview draws the rotated structure with y pointing up
+    scaled = preview.scale(preview.rotate([np.eye(3)]))[0] / preview.factor
+    np.testing.assert_allclose(scaled, expected.T * [1, -1, 1], atol=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # Simulations tab: loading
 # ---------------------------------------------------------------------------

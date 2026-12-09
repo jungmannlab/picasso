@@ -1955,6 +1955,22 @@ class TestDrawing:
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
 
+    @pytest.mark.parametrize("y_up", [False, True])
+    def test_draw_rotation_y_direction(self, y_up):
+        """The y axis (cyan) of the unrotated icon points down, as in
+        Render, or up with ``y_up``, as in SPINNA's preview."""
+        out = render.draw_rotation(
+            _fresh_canvas(),
+            ang=Rotation.identity(),
+            axis_center=(60, 60),
+            y_up=y_up,
+        )
+        pixels = _qimage_to_array(out)  # BGRA
+        cyan = np.array([255, 255, 0])
+        above = np.array_equal(pixels[45, 60, :3], cyan)
+        below = np.array_equal(pixels[75, 60, :3], cyan)
+        assert (above, below) == ((True, False) if y_up else (False, True))
+
     def test_draw_rotation_angles(self):
         canvas = _fresh_canvas()
         before = _qimage_to_array(canvas)

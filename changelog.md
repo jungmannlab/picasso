@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 08-DEC-2026 CET
+Last change: 09-DEC-2026 CET
 
 ## 1.0.0
 
@@ -77,6 +77,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - 2D/3D grid available for reference, either as the full grid or as axes with ticks and labels only.
 - Customizable scale bar. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/display-settings.html#render-scale-bar).
 - The axes icon in the bottom left corner of the 3D view was removed (along with `View > Show/hide rotation`).
+- The XZ and YZ projections of the 3D view and of *Test clusterer* show z pointing up, with x or y to the right, as the 3D plots of picks do ([#739](https://github.com/jungmannlab/picasso/issues/739)); thanks to @boydcpeters.
 - Rectangular pick minimum length set to 5 display pixels.
 - A right click with the *Brush* pick removes the pick under the cursor, as for the other pick shapes (it undid the last stroke).
 - *Global loc. prec.* blurs with the median localization precision of the whole channel instead of the localizations in view, so a region looks the same however it is zoomed or panned. So does `picasso.render.render` with `blur_method="convolve"`, using all the localizations passed to it.
@@ -109,6 +110,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Render remembers the blur method used last and selects it in the next session (`Render method` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file)).
 - Optional confirmation before `File > Remove all localizations`, turned on with the user setting `Confirm removing all localizations` (off by default). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-remove-all-localizations).
 - A `?` button next to *Render properties > Parameter* explains what each column of the loaded localizations holds (also for molecular maps), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/display-settings.html#render-properties).
+- *Export current view* of the 3D view records the orientation as a quaternion in the `.yaml` file, next to the rotation angles.
 - Fixed: `File > Remove all localizations` kept the removed localizations in memory until Render was closed.
 - Fixed: closing a channel in Render did not remove its drift data, so the drift of the channels after it was misaligned.
 - Fixed: the pick statistics of the Info dialog showed meaningless huge numbers when a pick held no localizations (also in `picasso.postprocess.evaluate_picks`, which now gives NaN for such picks).
@@ -257,6 +259,7 @@ The [migration guide](https://picassosr.readthedocs.io/en/latest/migration.html)
 - SPINNA's batch analysis can be run from the GUI, see the [documentation](https://picassosr.readthedocs.io/en/latest/spinna.html#spinna-batch-analysis).
 - `picasso.spinna.batch_analysis` runs the batch analysis of a parameters file (`picasso spinna -p`) from Python and returns the folder with the results and the summary of all rows.
 - SPINNA gives the uncertainty of fitted labeling efficiencies, see the [documentation](https://picassosr.readthedocs.io/en/latest/spinna.html#spinna-le-fitting).
+- Fixed: the axes icon of SPINNA's structure preview did not follow the rotation of the structure; e.g., its y axis pointed down while the structure's pointed up.
 - Fixed: SPINNA's batch analysis (`picasso spinna -p`) ignored `nn_plotted` (and plotted 4 neighbors) when the column had an empty cell.
 - Fixed: SPINNA's batch analysis (`picasso spinna -p`) read the `rotation_mode` *None* as missing and used *2D*. Also, the summary's column *File location of experimental data* was misspelled, and the experimental data were converted to nm with 130 nm whatever their pixel size.
 - Fixed: SPINNA dropped the 0 nm nearest neighbors between two molecular targets with identical coordinates (e.g., the same file loaded twice), so that *reference → target* looked like *reference → reference*. Whether self-distances are skipped is now decided by the target names, not by comparing coordinates; `picasso.spinna.get_NN_dist` takes `exclude_self` for this.

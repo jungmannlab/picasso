@@ -60,6 +60,26 @@ together with the data - so each entered angle changes
 the corresponding displayed angle by exactly that amount. ``World`` rotates
 around the fixed screen/camera axes instead.
 
+In the 3D view, x points to the right, y down (as in the main window) and z
+towards the viewer. These axes form a left-handed coordinate system, so a
+structure appears as the mirror image of a right-handed plot of the same
+coordinates, such as matplotlib's 3D plots. Whether the view or its mirror
+image matches the sample depends on the emission path of the microscope and on
+the sign of the z calibration.
+
+.. _render-3d-angles:
+
+The rotation angles, shown in the bottom right corner of the view (``View >
+Show/hide rotation angles``) and in the animation dialog, are the running
+total of the rotations made around the x, y and z axes, in degrees. Dragging
+down adds to the x angle and dragging right to the y angle, and full turns are
+counted, e.g., the y angle reads 720 after two turns. The angles record the
+rotations made rather than the orientation: rotations around different axes
+do not commute, so different orientations can show the same angles. For
+example, dragging by 90 degrees down, right, up and left in turn shows 0, 0, 0,
+although the data are rotated. The orientation itself is saved as a quaternion
+with the rotated localizations and the exported views (see below).
+
 .. _render-3d-navigation:
 
 Navigating the 3D window
@@ -126,14 +146,14 @@ File
 
 ``Save rotated localizations...`` (:kbd:`Ctrl+S`)
    Saves the localizations shown, of one channel or all of them, together
-   with the rotation (angles and quaternion) and the pick or field of view in
-   the metadata. Open them rotated again with ``File > Open rotated
+   with the rotation (the angles and the orientation as a quaternion) and the
+   pick or field of view in the metadata. Open them rotated again with ``File > Open rotated
    localizations`` in the main window, see :ref:`render-open-rotated`.
 
 ``Export current view...`` (:kbd:`Ctrl+E`)
    Saves the rendered image as ``.png`` or ``.tif``. The file name carries the
-   rotation angles, and a ``.yaml`` file next to it records the rotation, the
-   field of view, the display pixel size and the contrast. Without a scale bar
+   rotation angles, and a ``.yaml`` file next to it records the rotation (the
+   angles and the orientation as a quaternion), the field of view, the display pixel size and the contrast. Without a scale bar
    shown, a second image with a scale bar is saved as ``_scalebar.png``.
 
 ``Build an animation...`` (:kbd:`Ctrl+Shift+E`)
@@ -153,7 +173,7 @@ View
 
 ``Show/hide legend`` (:kbd:`Ctrl+L`), ``Show/hide rotation angles``
    Toggle the overlays: the channel legend of multichannel data and the
-   rotation angles in degrees.
+   rotation angles in degrees (see :ref:`render-3d-angles`).
 
 ``Color vision preview``
    Shows the main and the 3D window as people with color blindness see them,
@@ -171,7 +191,7 @@ View
 
 ``XY projection``, ``XZ projection``, ``YZ projection``
    Show the data along one of the three axes, like :kbd:`1`, :kbd:`2` and
-   :kbd:`3`.
+   :kbd:`3`. The XZ and YZ projections show z pointing up.
 
 .. _render-3d-tools-menu:
 

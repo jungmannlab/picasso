@@ -1015,8 +1015,10 @@ class AnimationDialog(lib.Dialog):
         header.addWidget(lib.HelpButton(self.DOCS_URL))
         cp_label = QtWidgets.QLabel("Current position:")
         cp_label.setToolTip(
-            "Current rotation in x, y, z (deg). The angles keep track "
-            "of full turns, e.g. 720 encodes two full rotations."
+            "Current rotation in x, y, z (deg): the running total of the\n"
+            "rotations around each axis, counting full turns.\n"
+            "It records the rotations made, not the orientation:\n"
+            "different orientations can show the same angles."
         )
         header.addWidget(cp_label)
         angx = np.round(self.window.view_rot.angx * 180 / np.pi, 1)
@@ -1547,8 +1549,8 @@ class RotateByAngleDialog(lib.Dialog):
         Store the rotation angles input by the user.
     frame : QtWidgets.QComboBox
         Selects whether the angles rotate around the data's own axes
-        ("Localizations", the axes shown by the axes icon) or the fixed
-        screen/camera axes ("World").
+        ("Localizations", which rotate with the data, as the 3D grid
+        shows) or the fixed screen/camera axes ("World").
     """
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
@@ -1578,9 +1580,9 @@ class RotateByAngleDialog(lib.Dialog):
         self.frame = QtWidgets.QComboBox()
         self.frame.addItems(["Localizations", "World"])
         self.frame.setToolTip(
-            "Localizations: rotate around the data's own axes (the axes "
-            "shown by the axes icon).\nWorld: rotate around the fixed "
-            "screen/camera axes."
+            "Localizations: rotate around the data's own axes, which "
+            "rotate with the data (see the 3D grid).\nWorld: rotate "
+            "around the fixed screen/camera axes."
         )
         layout.addRow("Rotate around", self.frame)
 
@@ -1858,8 +1860,8 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             Frame in which ``rotvec`` is given. "world": the fixed
             world/screen frame (rotation composed as ``delta * R``).
             "object": the data's own (rotated) frame, i.e., rotation
-            around the data axes shown by the axes icon (composed as
-            ``R * delta``). Default is "world".
+            around the data axes, which rotate with the data (composed
+            as ``R * delta``). Default is "world".
         """
         rotvec = np.asarray(rotvec, dtype=float)
         magnitude = float(np.linalg.norm(rotvec))
@@ -2870,9 +2872,8 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         """Ask the user to input 3 rotation angles manually.
 
         The rotations are applied sequentially around either the data's
-        own (rotated) x, y and z axes - the axes shown by the axes icon,
-        "object" frame - or the fixed screen/camera axes ("world" frame),
-        as chosen in the dialog. With the "object" frame each displayed
+        own (rotated) x, y and z axes ("object" frame) or the fixed
+        screen/camera axes ("world" frame), as chosen in the dialog. With the "object" frame each displayed
         angle changes by exactly the entered amount regardless of the
         current orientation. Angles beyond +/- 180 degrees are preserved,
         e.g. 720 degrees encodes two full turns (relevant for animations).
@@ -2935,13 +2936,17 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self.update_scene()
 
     def xz_projection(self) -> None:
-        """Set rotation to get XZ projection."""
-        self.set_rotation(render.rotation_matrix(np.pi / 2, 0, 0))
+        """Set rotation to get XZ projection (x right, z up)."""
+        self.set_rotation(render.rotation_matrix(-np.pi / 2, 0, 0))
         self.update_scene()
 
     def yz_projection(self) -> None:
-        """Set rotation to get YZ projection."""
-        self.set_rotation(render.rotation_matrix(0, np.pi / 2, 0))
+        """Set rotation to get YZ projection (y right, z up)."""
+        self.set_rotation(
+            render.rotation_matrix(-np.pi / 2, 0, -np.pi / 2),
+            # the displayed angles read -90, 0, -90
+            rotvec=np.array([np.pi / 2, 0.0, -np.pi / 2]),
+        )
         self.update_scene()
 
     def _arrow_pan(self, sx: float, sy: float) -> None:
@@ -3136,7 +3141,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         if self.block_x or self.block_y or self.block_z:
             # Axis locks: pressing X/Y/Z constrains rotation to the
             # corresponding axis. Without Ctrl the rotation is around the
-            # *data* axis (the axes shown by the axes icon, "object"
+            # *data* axis (which rotates with the data, "object"
             # frame); with Ctrl it is around the fixed screen/world axis.
             # When Z is locked, vertical drag spins around the screen Z
             # axis so the lock is drivable without Ctrl.
@@ -3559,7 +3564,12 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         info = {
             **lib.step_info("Render 3D"),
             io.FORMAT_VERSION_ATTR: io.FORMAT_VERSION,
+            # running total of the rotations made, see ``angx``
             "Rotation angles (deg)": rot_angles,
+            # the orientation itself
+            "Quaternion (x, y, z, w)": [
+                float(q) for q in self.rotation.as_quat()
+            ],
             "FOV (X, Y, Width, Height; nm)": fov,
             "Display pixel size (nm)": d.disp_px_size.value(),
             "Min. density": d.minimum.value(),

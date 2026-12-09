@@ -1268,6 +1268,10 @@ class StructurePreview(QtWidgets.QLabel):
         self.factor = factor
         return coords
 
+    def rotation(self) -> Rotation:
+        """Rotation of the displayed structure."""
+        return Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+
     def rotate(self, coords: list[lib.FloatArray2D]) -> list[lib.FloatArray2D]:
         """Rotate coordinates of each molecular target species.
 
@@ -1282,7 +1286,7 @@ class StructurePreview(QtWidgets.QLabel):
         coords_rot : list of lib.FloatArray2D
             Rotated coordinates.
         """
-        rot = Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+        rot = self.rotation()
         coords_rot = [rot.apply(_) for _ in coords]
         return coords_rot
 
@@ -1433,10 +1437,13 @@ class StructurePreview(QtWidgets.QLabel):
     def draw_rotation(self, image: QtGui.QImage) -> QtGui.QImage:
         """Draw a small 3 axes icon that rotates with the molecular,
         targets displayed in the bottom left corner."""
+        # the icon shows the rotation of the structure, which is drawn
+        # with the y axis pointing up
         return render.draw_rotation(
             image=image,
-            ang=(self.angx, self.angy, self.angz),
+            ang=self.rotation(),
             axis_center=(-60, 50),
+            y_up=True,
         )
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -1495,7 +1502,7 @@ class StructurePreview(QtWidgets.QLabel):
         x /= self.factor
         y /= -self.factor
 
-        rot = Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+        rot = self.rotation()
         x, y, z = np.around(rot.apply([x, y, 0], inverse=True), 4)
 
         # add the widgets

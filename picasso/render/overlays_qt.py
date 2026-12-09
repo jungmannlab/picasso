@@ -1830,6 +1830,8 @@ def draw_rotation(
     ang: tuple[float, float, float] | Rotation,
     axis_length: int = 30,
     axis_center: tuple[int, int] = (50, -50),  # bottom left
+    *,
+    y_up: bool = False,
 ) -> QtGui.QImage:
     """Draw rotation axes icon on the image.
 
@@ -1847,6 +1849,10 @@ def draw_rotation(
         Position of the rotation axes icon in display pixels, with
         origin in the top left corner. Negative values indicated
         counting from the bottom right corner. Default is (50, -50).
+    y_up : bool, optional
+        True if the image shows the y axis pointing up (as SPINNA's
+        structure preview does) instead of down (as Render does).
+        Default is False.
 
     Returns
     -------
@@ -1884,7 +1890,10 @@ def draw_rotation(
     # rotate these points
     coordinates = [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]]
     R = to_rotation(ang)
-    coordinates = R.apply(coordinates).astype(int)
+    coordinates = R.apply(coordinates)
+    if y_up:  # the image's y axis points up, the painter's down
+        coordinates[:, 1] *= -1
+    coordinates = coordinates.astype(int)
     (xx, xy, xz) = coordinates[0]
     (yx, yy, yz) = coordinates[1]
     (zx, zy, zz) = coordinates[2]

@@ -31,6 +31,16 @@ else:
 def rotation_matrix(angx: float, angy: float, angz: float) -> Rotation:
     """Find rotation matrix given rotation angles around axes.
 
+    The angles follow the direction of a mouse drag in Render's 3D
+    view, whose screen axes are x to the right, y down and z towards
+    the viewer: a positive ``angx`` moves the near side of the data
+    down, a positive ``angy`` moves it to the right and a positive
+    ``angz`` turns the data clockwise. The rotation around z is applied
+    first, then around y, then around x, all around the fixed axes.
+    Equivalently, ``Rotation.from_euler("XYZ", [-angx, angy, angz])``
+    in scipy's right-handed convention: only the x angle has the
+    opposite sign.
+
     Parameters
     ----------
     angx, angy, angz : float

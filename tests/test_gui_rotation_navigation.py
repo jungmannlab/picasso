@@ -11,8 +11,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from PyQt6 import QtCore, QtGui, QtWidgets
+from scipy.spatial.transform import Rotation
 
-from picasso import render
+from picasso import io, render
 from picasso.gui import render as gui_render
 
 from tests.test_gui_rotation_async import HEIGHT, PIXELSIZE, WIDTH, _info
@@ -309,11 +310,38 @@ def test_home_and_number_keys(view):
     view.keyPressEvent(_Key(QtCore.Qt.Key.Key_Home))
     assert np.ravel(view.viewport) == pytest.approx(np.ravel(fitted))
     view.keyPressEvent(_Key(QtCore.Qt.Key.Key_2))
-    assert view.angx == pytest.approx(np.pi / 2)
+    angles = (view.angx, view.angy, view.angz)
+    assert angles == pytest.approx((-np.pi / 2, 0.0, 0.0))
     view.keyPressEvent(_Key(QtCore.Qt.Key.Key_3))
-    assert view.angy == pytest.approx(np.pi / 2)
+    angles = (view.angx, view.angy, view.angz)
+    assert angles == pytest.approx((-np.pi / 2, 0.0, -np.pi / 2))
     view.keyPressEvent(_Key(QtCore.Qt.Key.Key_1))
     assert view.rotation.as_quat()[3] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "projection, right",
+    [("xz_projection", [1, 0, 0]), ("yz_projection", [0, 1, 0])],
+)
+def test_side_projections_show_z_up(view, projection, right):
+    """XZ shows x to the right and YZ y to the right, both with z up;
+    the screen's y axis points down."""
+    getattr(view, projection)()
+    screen = view.rotation.apply(np.eye(3))  # rows: world x, y, z
+    right_on_screen = screen[np.argmax(right)]
+    np.testing.assert_allclose(right_on_screen, [1, 0, 0], atol=1e-12)
+    np.testing.assert_allclose(screen[2], [0, -1, 0], atol=1e-12)
+
+
+def test_exported_view_records_the_orientation(view, tmp_path):
+    """The angles of the exported view are a running total of the
+    rotations made; the quaternion next to them is the orientation."""
+    view.yz_projection()
+    view.export_current_view_info(str(tmp_path / "view.png"))
+    info = io.load_info(str(tmp_path / "view.yaml"))[0]
+    assert info["Rotation angles (deg)"] == [-90, 0, -90]
+    saved = Rotation.from_quat(info["Quaternion (x, y, z, w)"])
+    assert (saved * view.rotation.inv()).magnitude() < 1e-6
 
 
 def test_s_snaps_rotation_to_fifteen_degree_steps(view):
