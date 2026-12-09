@@ -5548,6 +5548,15 @@ class ParametersDialog(lib.Dialog):
     ROI_URL = docs_url("localize/identification.html#localize-rois")
     SPLINE_URL = docs_url("localize/spline.html#localize-spline")
     VECTORFIT_URL = docs_url("localize/vectorfit.html#localize-vectorfit")
+    #: Value of the nominal immersion index spin box that stands for "the
+    #: immersion index" (None), shown as "Same as immersion".
+    VECTORFIT_SAME_AS_IMMERSION = 0.99
+    #: Choices of the VectorFit Aberrations drop-down; the second one sets
+    #: "Estimate aberrations".
+    VECTORFIT_ABERRATION_MODES = (
+        "Define aberrations manually",
+        "Estimate field-dependent aberrations",
+    )
     MULTI_EMITTER_URL = docs_url(
         "localize/multi-emitter.html#localize-multi-emitter"
     )
@@ -6867,11 +6876,14 @@ class ParametersDialog(lib.Dialog):
         vectorfit_grid.addWidget(self.vectorfit_model, 0, 1)
         vectorfit_grid.addWidget(lib.HelpButton(self.VECTORFIT_URL), 0, 2)
         self.vectorfit_spinboxes = {}
-        for row, (key, text, (low, high), decimals, step, tip) in enumerate(
-            spinboxes, start=1
-        ):
+        self.vectorfit_labels = {}
+        row = 1
+
+        def add_spinbox(key, text, low, high, decimals, step, tip):
+            nonlocal row
             label = QtWidgets.QLabel(text)
             label.setToolTip(tip)
+            self.vectorfit_labels[key] = label
             vectorfit_grid.addWidget(label, row, 0)
             spinbox = QtWidgets.QDoubleSpinBox()
             spinbox.setRange(low, high)
@@ -6883,6 +6895,148 @@ class ParametersDialog(lib.Dialog):
             self.vectorfit_spinboxes[key] = spinbox
             if key in vectorfit.Z_ABERRATIONS:
                 spinbox.valueChanged.connect(self.update_vectorfit_3d)
+            row += 1
+
+        # optics
+        for key, text, (low, high), decimals, step, tip in spinboxes:
+            if key not in vectorfit._PRIMARY_ABERRATIONS:
+                add_spinbox(key, text, low, high, decimals, step, tip)
+        # the nominal immersion index; its lowest value stands for "the
+        # immersion index" (None)
+        nominal_tip = (
+            "Refractive index of the immersion fluid the objective is\n"
+            "designed for, e.g. 1.52 for an oil objective used with water.\n"
+            "Same as immersion (the default): the objective is used with\n"
+            "the immersion fluid it is designed for."
+        )
+        nominal_label = QtWidgets.QLabel(
+            "Refractive index immersion (nominal):"
+        )
+        nominal_label.setToolTip(nominal_tip)
+        self.vectorfit_nominal_immersion = QtWidgets.QDoubleSpinBox()
+        # 0.99 stands for "Same as immersion"; real indices from 1 (air)
+        self.vectorfit_nominal_immersion.setRange(
+            self.VECTORFIT_SAME_AS_IMMERSION, 3
+        )
+        self.vectorfit_nominal_immersion.setDecimals(3)
+        self.vectorfit_nominal_immersion.setSingleStep(0.01)
+        self.vectorfit_nominal_immersion.setSpecialValueText(
+            "Same as immersion"
+        )
+        self.vectorfit_nominal_immersion.setToolTip(nominal_tip)
+        self._set_vectorfit_nominal_immersion(
+            defaults["Refractive index immersion (nominal)"]
+        )
+        vectorfit_grid.addWidget(nominal_label, row, 0)
+        vectorfit_grid.addWidget(self.vectorfit_nominal_immersion, row, 1)
+        row += 1
+
+        # aberrations: set by hand, or estimated from the data (VectorFit's
+        # nodal aberration theory estimation), see update_vectorfit_estimate
+        self.vectorfit_aberrations = QtWidgets.QComboBox()
+        self.vectorfit_aberrations.addItems(self.VECTORFIT_ABERRATION_MODES)
+        self.vectorfit_aberrations.setCurrentIndex(
+            int(defaults["Estimate aberrations"])
+        )
+        aberrations_tip = (
+            "Define aberrations manually: the primary aberrations below,\n"
+            "the same over the whole field of view.\n\n"
+            "Estimate field-dependent aberrations: before\n"
+            "the fit, estimate how the aberrations vary over the field of\n"
+            "view from a selection of the spots (Droste et al., Optica\n"
+            "2025), then fit every spot with the aberrations at its\n"
+            "position. The estimate is saved in the metadata."
+        )
+        self.vectorfit_aberrations.setToolTip(aberrations_tip)
+        aberrations_label = QtWidgets.QLabel("Aberrations:")
+        aberrations_label.setToolTip(aberrations_tip)
+        self.vectorfit_aberrations.currentIndexChanged.connect(
+            self.update_vectorfit_estimate
+        )
+        vectorfit_grid.addWidget(aberrations_label, row, 0)
+        vectorfit_grid.addWidget(self.vectorfit_aberrations, row, 1)
+        row += 1
+
+        # second choice: the number of spots of the estimation
+        self.vectorfit_estimate_spots_label = QtWidgets.QLabel(
+            "Spots for the estimation:"
+        )
+        self.vectorfit_estimate_spots = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_spots.setRange(50, 10_000_000)
+        self.vectorfit_estimate_spots.setSingleStep(100)
+        self.vectorfit_estimate_spots.setValue(
+            defaults["Aberration estimation spots"]
+        )
+        spots_tip = (
+            "Number of spots, selected uniformly over the field of view,\n"
+            "the aberrations are estimated from. More spots give a more\n"
+            "precise estimate, at the cost of time. Each fit of the\n"
+            "aberrations (global update) uses a random fifth of them."
+        )
+        self.vectorfit_estimate_spots_label.setToolTip(spots_tip)
+        self.vectorfit_estimate_spots.setToolTip(spots_tip)
+        vectorfit_grid.addWidget(self.vectorfit_estimate_spots_label, row, 0)
+        vectorfit_grid.addWidget(self.vectorfit_estimate_spots, row, 1)
+        row += 1
+        # convergence schedule of the estimation; the fits of the spots
+        # take the Convergence criterion and Max. iterations above
+        local_note = (
+            "\n\nThe fits of the spots during the estimation use the\n"
+            "Convergence criterion and Max. iterations of the fit."
+        )
+        self.vectorfit_estimate_total_iterations = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_total_iterations.setRange(1, 1000)
+        self.vectorfit_estimate_total_iterations.setValue(
+            defaults["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance = ToleranceSpinBox()
+        self.vectorfit_estimate_total_tolerance.setRange(1e-15, 0.999)
+        self.vectorfit_estimate_total_tolerance.setValue(
+            defaults["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations = QtWidgets.QSpinBox()
+        # the first iteration evaluates the starting aberrations
+        self.vectorfit_estimate_global_iterations.setRange(2, 1000)
+        self.vectorfit_estimate_global_iterations.setValue(
+            defaults["Aberration estimation max global iterations"]
+        )
+        self.vectorfit_estimate_schedule_labels = []
+        for text, widget, tip in (
+            (
+                "Max. total iterations:",
+                self.vectorfit_estimate_total_iterations,
+                "The estimation alternates between fitting the spots and\n"
+                "fitting the aberrations; this is the most alternations.",
+            ),
+            (
+                "Total tolerance:",
+                self.vectorfit_estimate_total_tolerance,
+                "The alternation stops once the summed log-likelihood of\n"
+                "the spots changes by less than this, relative to its\n"
+                "magnitude (after at least 5 alternations).",
+            ),
+            (
+                "Max. global iterations:",
+                self.vectorfit_estimate_global_iterations,
+                "Most iterations of each fit of the aberrations (global\n"
+                "update), at least 2: the first one evaluates the starting\n"
+                "aberrations. It stops earlier once its log-likelihood\n"
+                "changes by less than the Convergence criterion of the fit.",
+            ),
+        ):
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tip + local_note)
+            widget.setToolTip(tip + local_note)
+            vectorfit_grid.addWidget(label, row, 0)
+            vectorfit_grid.addWidget(widget, row, 1)
+            self.vectorfit_estimate_schedule_labels.append(label)
+            row += 1
+
+        # first choice: the fixed primary aberrations
+        for key, text, (low, high), decimals, step, tip in spinboxes:
+            if key in vectorfit._PRIMARY_ABERRATIONS:
+                add_spinbox(key, text, low, high, decimals, step, tip)
+
         self.vectorfit_outliers_checkbox = QtWidgets.QCheckBox(
             "Discard outliers"
         )
@@ -6895,9 +7049,34 @@ class ParametersDialog(lib.Dialog):
             defaults["Discard outliers"]
         )
         vectorfit_grid.addWidget(
-            self.vectorfit_outliers_checkbox, len(spinboxes) + 1, 0, 1, 2
+            self.vectorfit_outliers_checkbox, row, 0, 1, 2
+        )
+        row += 1
+        self.vectorfit_mirror_z_checkbox = QtWidgets.QCheckBox(
+            "Mirror z after fitting"
+        )
+        self.vectorfit_mirror_z_checkbox.setToolTip(
+            "Multiply the fitted z by -1 (3D only).\n\n"
+            "The PSF of a molecule at z with a given astigmatism and\n"
+            "spherical aberration is the same as at -z with the opposite\n"
+            "ones, so the fit has two equally good solutions. Which one is\n"
+            "the real orientation of the sample depends on the setup (e.g.\n"
+            "the cylindrical lens and the camera); check your data, e.g.\n"
+            "the side of the cell on the cover slip, and tick this box if\n"
+            "z comes out upside down."
+        )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            defaults["Mirror z after fitting"]
+        )
+        vectorfit_grid.addWidget(
+            self.vectorfit_mirror_z_checkbox, row, 0, 1, 2
+        )
+        self.vectorfit_model.currentTextChanged.connect(
+            self.update_vectorfit_mirror_z
         )
         self.update_vectorfit_3d()
+        self.update_vectorfit_estimate()
+        self.update_vectorfit_mirror_z()
 
         # Channel registration for the multichannel (joint) 2D spherical
         # Gaussian fit. Shown only for that model; unlike the spline path this
@@ -7467,36 +7646,119 @@ class ParametersDialog(lib.Dialog):
         parameters = {"Fit model": self.vectorfit_model.currentText()}
         for key, spinbox in self.vectorfit_spinboxes.items():
             parameters[key] = spinbox.value()
+        nominal = self.vectorfit_nominal_immersion.value()
+        parameters["Refractive index immersion (nominal)"] = (
+            None if nominal == self.VECTORFIT_SAME_AS_IMMERSION else nominal
+        )
         parameters["Discard outliers"] = (
             self.vectorfit_outliers_checkbox.isChecked()
+        )
+        parameters["Mirror z after fitting"] = (
+            self.vectorfit_mirror_z_checkbox.isChecked()
+        )
+        parameters["Estimate aberrations"] = self.vectorfit_estimating()
+        parameters["Aberration estimation spots"] = (
+            self.vectorfit_estimate_spots.value()
+        )
+        parameters["Aberration estimation max total iterations"] = (
+            self.vectorfit_estimate_total_iterations.value()
+        )
+        parameters["Aberration estimation total tolerance"] = (
+            self.vectorfit_estimate_total_tolerance.value()
+        )
+        parameters["Aberration estimation max global iterations"] = (
+            self.vectorfit_estimate_global_iterations.value()
         )
         return parameters
 
     def set_vectorfit_parameters(self, parameters: dict | None) -> None:
         """Put VectorFit settings on the dialog; missing ones take their
-        defaults. A 3D set without an aberration that makes ``z``
-        measurable falls back to 2D, as the dialog offers 3D only then
-        (see ``update_vectorfit_3d``)."""
+        defaults. A 3D set with manual aberrations, none of which makes
+        ``z`` measurable, falls back to 2D, as the dialog offers 3D only
+        then (see ``update_vectorfit_3d``)."""
         parameters = dict(parameters or {})
-        if parameters.get("Fit model") == "3D" and not (
-            vectorfit.z_measurable(parameters)
+        if (
+            parameters.get("Fit model") == "3D"
+            and not parameters.get("Estimate aberrations", False)
+            and not vectorfit.z_measurable(parameters)
         ):
             parameters["Fit model"] = "2D"
         parameters = vectorfit.parameters_with_defaults(parameters)
         # the aberrations first: they decide whether 3D can be selected
         for key, spinbox in self.vectorfit_spinboxes.items():
             spinbox.setValue(parameters[key])
+        self._set_vectorfit_nominal_immersion(
+            parameters["Refractive index immersion (nominal)"]
+        )
+        self.vectorfit_aberrations.setCurrentIndex(
+            int(parameters["Estimate aberrations"])
+        )
+        self.vectorfit_estimate_spots.setValue(
+            parameters["Aberration estimation spots"]
+        )
+        self.vectorfit_estimate_total_iterations.setValue(
+            parameters["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance.setValue(
+            parameters["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations.setValue(
+            parameters["Aberration estimation max global iterations"]
+        )
+        self.update_vectorfit_estimate()
         self.vectorfit_model.setCurrentText(parameters["Fit model"])
         self.update_vectorfit_3d()
         self.vectorfit_outliers_checkbox.setChecked(
             parameters["Discard outliers"]
         )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            parameters["Mirror z after fitting"]
+        )
+        self.update_vectorfit_mirror_z()
+
+    def _set_vectorfit_nominal_immersion(self, value: float | None) -> None:
+        """Show the nominal immersion index, None as "Same as
+        immersion"."""
+        self.vectorfit_nominal_immersion.setValue(
+            self.VECTORFIT_SAME_AS_IMMERSION if value is None else value
+        )
+
+    def update_vectorfit_mirror_z(self, _text: str = "") -> None:
+        """Enable "Mirror z after fitting" only for the 3D model."""
+        self.vectorfit_mirror_z_checkbox.setEnabled(
+            self.vectorfit_model.currentText() == "3D"
+        )
+
+    def vectorfit_estimating(self) -> bool:
+        """Whether the aberrations are to be estimated from the data
+        (second choice of the Aberrations drop-down)."""
+        return self.vectorfit_aberrations.currentIndex() == 1
+
+    def update_vectorfit_estimate(self, _index: int = 0) -> None:
+        """Show the primary aberrations when they are defined manually,
+        and the number of spots of the estimation when the aberrations
+        are estimated from the data (3D then needs no aberration)."""
+        estimate = self.vectorfit_estimating()
+        for key in vectorfit._PRIMARY_ABERRATIONS:
+            self.vectorfit_spinboxes[key].setVisible(not estimate)
+            self.vectorfit_labels[key].setVisible(not estimate)
+        for widget in (
+            self.vectorfit_estimate_spots,
+            self.vectorfit_estimate_spots_label,
+            self.vectorfit_estimate_total_iterations,
+            self.vectorfit_estimate_total_tolerance,
+            self.vectorfit_estimate_global_iterations,
+            *self.vectorfit_estimate_schedule_labels,
+        ):
+            widget.setVisible(estimate)
+        self.update_vectorfit_3d()
 
     def update_vectorfit_3d(self, _value: float = 0.0) -> None:
-        """Enable the 3D VectorFit model only while an aberration that
-        makes ``z`` measurable is set (see ``vectorfit.Z_ABERRATIONS``);
-        otherwise select 2D."""
-        allowed = vectorfit.z_measurable(
+        """Enable the 3D VectorFit model only while the aberrations are
+        estimated from the data or an aberration that makes ``z``
+        measurable is set (see ``vectorfit.Z_ABERRATIONS``); otherwise
+        select 2D."""
+        allowed = self.vectorfit_estimating() or vectorfit.z_measurable(
             {
                 key: spinbox.value()
                 for key, spinbox in self.vectorfit_spinboxes.items()
@@ -7509,9 +7771,10 @@ class ParametersDialog(lib.Dialog):
         item.setToolTip(
             ""
             if allowed
-            else "Set the astigmatism or the spherical aberration first:\n"
-            "without them the PSF is the same above and below focus, so\n"
-            "z cannot be measured."
+            else "Set the astigmatism or the spherical aberration first,\n"
+            "or estimate the aberrations from the data: without them the\n"
+            "PSF is the same above and below focus, so z cannot be\n"
+            "measured."
         )
         if not allowed and self.vectorfit_model.currentText() == "3D":
             self.vectorfit_model.setCurrentText("2D")

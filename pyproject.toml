@@ -114,14 +114,14 @@ formats = [
 # Vectorial PSF fitting ('vectorfit' fit method) with the VectorFit
 # library, CPU build.
 vectorfit = [
-    "vectorfit-py>=0.3.4",
+    "vectorfit-py>=0.5.0",
 ]
 # The same on the GPU ('vectorfit-gpu' fit method), with VectorFit's CUDA
 # build. Both builds install the same module, so install one or the other.
-# Built with CUDA 12; 0.3.4 adds machine code for Pascal and Volta GPUs
-# (compute capability 6.0 and 7.0).
+# Built with CUDA 12: needs an NVIDIA driver 525+ and a GPU of compute
+# capability >= 6.0.
 vectorfit-gpu = [
-    "vectorfit-py-cu12>=0.3.4",
+    "vectorfit-py-cu12>=0.5.0",
 ]
 # Not for general use: the installer* extras exist only to build the
 # one-click installers, where every version is pinned exactly so the frozen
@@ -167,7 +167,7 @@ installer_base = [
 installer = [
     "picassosr[installer_base]",
     # VectorFit's CPU build. No macOS wheels.
-    "vectorfit-py==0.3.4; sys_platform=='win32' or sys_platform=='linux'",
+    "vectorfit-py==0.5.0; sys_platform=='win32' or sys_platform=='linux'",
 ]
 # CUDA 12 build (create_installer_windows_cuda12.bat): the CPU installer
 # plus the CUDA 12 runtime (GPU rendering via wgpu is in all builds; this
@@ -183,7 +183,7 @@ installer_cuda12 = [
     "cuda-bindings==12.9.9",
     "cuda-core==1.2.1",
     "cuda-pathfinder==1.8.2",
-    "vectorfit-py-cu12==0.3.4; sys_platform=='win32'",
+    "vectorfit-py-cu12==0.5.0; sys_platform=='win32'",
 ]
 # CUDA 13 build: CUDA fitting with the CUDA 13 runtime, plus VectorFit's
 # GPU build as in installer_cuda12 (its own CUDA 12 runtime runs on CUDA 13
@@ -200,7 +200,7 @@ installer_cuda13 = [
     "cuda-pathfinder==1.8.6",
     "cuda-toolkit==13.5.0",
     "nvidia-nvjitlink==13.5.37",
-    "vectorfit-py-cu12==0.3.4; sys_platform=='win32'",
+    "vectorfit-py-cu12==0.5.0; sys_platform=='win32'",
 ]
 
 [project.urls]

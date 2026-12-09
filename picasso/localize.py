@@ -4778,12 +4778,39 @@ def fit(
         - "NA": numerical aperture, default 1.5;
         - "Refractive index medium", "Refractive index cover slip",
           "Refractive index immersion": defaults 1.406, 1.525, 1.515;
+        - "Refractive index immersion (nominal)": of the immersion fluid
+          the objective is designed for (e.g. 1.52 for an oil objective
+          used with water), default None, i.e. the immersion index;
         - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
           "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1),
           "Spherical aberration" (Z_4^0): fixed primary aberrations in
           nm, default 0;
         - "Discard outliers": drop the spots VectorFit flags as outliers,
-          default True.
+          default True;
+        - "Mirror z after fitting": multiply the fitted ``z`` by -1
+          (3D model only), default False. The model cannot tell ``z``
+          from ``-z`` together with the opposite astigmatism and spherical
+          aberration, so which way ``z`` points depends on the setup;
+        - "Estimate aberrations": estimate the field-dependent
+          aberrations from the spots before the fit (see
+          ``picasso.vectorfit_aberrations``) instead of using the
+          aberrations above, which are then ignored; default False. The
+          estimate is recorded in the metadata as "VectorFit estimated
+          aberrations";
+        - "Aberration estimation spots": spots the estimation uses,
+          default 1000; each global update (the fit of the aberrations)
+          uses a random fifth of them;
+        - "Aberration estimation max total iterations": most
+          alternations between fitting the spots and the aberrations,
+          default 20;
+        - "Aberration estimation total tolerance": the alternation stops
+          once the summed log-likelihood changes by less than this
+          (relative), default 1e-06;
+        - "Aberration estimation max global iterations": most iterations
+          of one global update (at least 2: the first one evaluates the
+          starting aberrations), default 20. The global updates take
+          ``eps`` as tolerance, and the fits of the spots during the
+          estimation take ``eps`` and ``max_it``, as the final fit does.
 
         The pixel size is read from ``camera_info``. The number of
         outliers the fit discarded is recorded in the metadata as
@@ -4890,6 +4917,16 @@ def fit(
         vectorfit.check_box(box)
         if fitting_method == "vectorfit-gpu":
             vectorfit.check_gpu()
+        if vectorfit_parameters["Estimate aberrations"]:
+            from . import vectorfit_aberrations
+
+            vectorfit_aberrations.check_supported()
+            if len(identifications) < vectorfit_aberrations.MIN_SPOTS:
+                raise ValueError(
+                    "Estimating aberrations needs at least "
+                    f"{vectorfit_aberrations.MIN_SPOTS} spots, got "
+                    f"{len(identifications)}."
+                )
     identifications, box_offsets, n_edge_dropped = _place_boxes(
         identifications,
         box,
@@ -5414,6 +5451,7 @@ def _dispatch_fit(
             use_gpu=fitting_method.endswith("-gpu"),
             progress=progress,
             abort_callback=abort_callback,
+            fit_stats=fit_stats,
         )
     elif fitting_method == "phasor":
         locs = _fit2d_phasor(
@@ -5497,7 +5535,9 @@ def _fit_localize_info(
         localize_info["Max iterations"] = (
             vectorfit.MAX_ITERATIONS if max_it is None else max_it
         )
-        for key, value in vectorfit.parameters_with_defaults(
+        # only the settings that apply (e.g. not the manual aberrations
+        # when they are estimated)
+        for key, value in vectorfit.applicable_parameters(
             vectorfit_parameters
         ).items():
             localize_info[f"VectorFit {key}"] = value
@@ -11231,6 +11271,30 @@ def _locs_from_fits_phasor(
     return locs.reset_index(drop=True), n_outside
 
 
+def _vectorfit_estimate_info(estimate: dict) -> dict:
+    """Metadata of a VectorFit aberration estimate (see
+    ``vectorfit_aberrations.estimate_aberrations``): the estimated
+    Legendre coefficients in nm, keyed by ``vectorfit.LEGENDRE_LABELS``,
+    and how the estimation went."""
+    return {
+        vectorfit.ESTIMATED_ABERRATIONS_KEY: {
+            label: round(float(value), 4)
+            for label, value in zip(
+                vectorfit.LEGENDRE_LABELS, estimate["gammas"]
+            )
+        },
+        "VectorFit aberration estimation spots used": int(
+            len(estimate["indices"])
+        ),
+        "VectorFit aberration estimation iterations": int(
+            estimate["iterations"]
+        ),
+        "VectorFit aberration estimation converged": bool(
+            estimate["converged"]
+        ),
+    }
+
+
 def _fit2d_vectorfit(
     spots: lib.FloatArray3D,
     identifications: pd.DataFrame,
@@ -11244,12 +11308,48 @@ def _fit2d_vectorfit(
     use_gpu: bool = False,
     progress: lib.Progress | None = None,
     abort_callback: Callable[[], bool] | None = None,
+    fit_stats: dict | None = None,
 ) -> pd.DataFrame | None:
     """Fit a vectorial PSF model with VectorFit, on the GPU if
     ``use_gpu``, see ``fit`` for more details. On the CPU VectorFit runs
     its own threads, so ``parallel`` only chooses between all of them and
     one. ``progress`` (a normalized tracker, or None) gets the "Fitting
-    spots" phase. Returns None if ``abort_callback`` asked to stop."""
+    spots" phase, preceded by "Estimating aberrations" if
+    ``parameters["Estimate aberrations"]``; the estimate is then recorded
+    in ``fit_stats`` (see ``_vectorfit_estimate_info``). Returns None if
+    ``abort_callback`` asked to stop."""
+    gammas = None
+    if parameters["Estimate aberrations"]:
+        from . import vectorfit_aberrations
+
+        estimate = vectorfit_aberrations.estimate_aberrations(
+            spots,
+            vectorfit.box_centers(identifications),
+            parameters=parameters,
+            pixelsize=pixelsize,
+            image_shape=image_shape,
+            n_spots=parameters["Aberration estimation spots"],
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            max_total_iterations=parameters[
+                "Aberration estimation max total iterations"
+            ],
+            tolerance_total=parameters[
+                "Aberration estimation total tolerance"
+            ],
+            max_global_iterations=parameters[
+                "Aberration estimation max global iterations"
+            ],
+            n_threads=lib.n_workers() if parallel else 1,
+            use_gpu=use_gpu,
+            progress=progress,
+            abort_callback=abort_callback,
+        )
+        if estimate is None:
+            return None
+        gammas = estimate["gammas"]
+        if fit_stats is not None:
+            fit_stats.update(_vectorfit_estimate_info(estimate))
     result = vectorfit.fit_spots(
         spots,
         identifications,
@@ -11262,6 +11362,7 @@ def _fit2d_vectorfit(
         use_gpu=use_gpu,
         progress=progress,
         abort_callback=abort_callback,
+        gammas=gammas,
     )
     if result is None:
         return None
@@ -11271,6 +11372,7 @@ def _fit2d_vectorfit(
         pixelsize=pixelsize,
         em=em,
         discard_outliers=parameters["Discard outliers"],
+        mirror_z=parameters["Mirror z after fitting"],
         spots=spots,
     )
 

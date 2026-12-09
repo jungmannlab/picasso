@@ -2667,6 +2667,7 @@ _VECTORFIT_ARGS = {
     "vf_n_medium": "Refractive index medium",
     "vf_n_coverslip": "Refractive index cover slip",
     "vf_n_immersion": "Refractive index immersion",
+    "vf_n_immersion_nominal": "Refractive index immersion (nominal)",
     "vf_vertical_astigmatism": "Vertical astigmatism",
     "vf_oblique_astigmatism": "Oblique astigmatism",
     "vf_horizontal_coma": "Horizontal coma",
@@ -2701,6 +2702,12 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
             "refractive index of the immersion fluid (default 1.515)",
         ),
         (
+            "--vf-n-immersion-nominal",
+            "refractive index of the immersion fluid the objective is "
+            "designed for, e.g. 1.52 for an oil objective used with water "
+            "(default: --vf-n-immersion)",
+        ),
+        (
             "--vf-vertical-astigmatism",
             "fixed vertical astigmatism Z_2^2 in nm (default 0)",
         ),
@@ -2730,6 +2737,64 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
             "them"
         ),
     )
+    parser.add_argument(
+        "--vf-mirror-z",
+        action="store_true",
+        help=(
+            "VectorFit: multiply the fitted z by -1 (3D model only). The "
+            "model cannot tell z from -z with the opposite astigmatism, so "
+            "which way z points depends on the setup"
+        ),
+    )
+    parser.add_argument(
+        "--vf-estimate-aberrations",
+        action="store_true",
+        help=(
+            "VectorFit: estimate the field-dependent aberrations from the "
+            "data before the fit, instead of using the --vf-* aberrations "
+            "(then ignored; the 3D model needs none of them)"
+        ),
+    )
+    parser.add_argument(
+        "--vf-estimation-spots",
+        type=int,
+        default=None,
+        help=(
+            "VectorFit: number of spots the aberration estimation uses, "
+            "selected uniformly over the field of view; each global update "
+            "uses a random fifth of them (default 1000)"
+        ),
+    )
+    parser.add_argument(
+        "--vf-estimation-total-iterations",
+        type=int,
+        default=None,
+        help=(
+            "VectorFit: most alternations between fitting the spots and "
+            "fitting the aberrations in the estimation (default 20)"
+        ),
+    )
+    parser.add_argument(
+        "--vf-estimation-total-tolerance",
+        type=float,
+        default=None,
+        help=(
+            "VectorFit: the estimation stops once the summed "
+            "log-likelihood changes by less than this, relative "
+            "(default 1e-6)"
+        ),
+    )
+    parser.add_argument(
+        "--vf-estimation-global-iterations",
+        type=int,
+        default=None,
+        help=(
+            "VectorFit: most iterations, at least 2, of each fit of the "
+            "aberrations (global update) in the estimation (default 20); its "
+            "tolerance is --convergence, and the fits of the spots take "
+            "--convergence and --max-iterations"
+        ),
+    )
 
 
 def _vectorfit_parameters_from_args(args: argparse.Namespace) -> dict:
@@ -2742,6 +2807,27 @@ def _vectorfit_parameters_from_args(args: argparse.Namespace) -> dict:
     }
     if getattr(args, "vf_keep_outliers", False):
         parameters["Discard outliers"] = False
+    if getattr(args, "vf_mirror_z", False):
+        parameters["Mirror z after fitting"] = True
+    if getattr(args, "vf_estimate_aberrations", False):
+        parameters["Estimate aberrations"] = True
+    for name, key in (
+        ("vf_estimation_spots", "Aberration estimation spots"),
+        (
+            "vf_estimation_total_iterations",
+            "Aberration estimation max total iterations",
+        ),
+        (
+            "vf_estimation_total_tolerance",
+            "Aberration estimation total tolerance",
+        ),
+        (
+            "vf_estimation_global_iterations",
+            "Aberration estimation max global iterations",
+        ),
+    ):
+        if getattr(args, name, None) is not None:
+            parameters[key] = getattr(args, name)
     return parameters
 
 

@@ -36,6 +36,7 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.util
+import numbers
 import re
 import struct
 from pathlib import Path
@@ -105,6 +106,9 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #: - "Refractive index medium", "Refractive index cover slip",
 #:   "Refractive index immersion": of the sample medium, the cover slip
 #:   and the immersion fluid.
+#: - "Refractive index immersion (nominal)": of the immersion fluid the
+#:   objective is designed for (e.g. 1.52 for an oil objective used with
+#:   water); None, the default, takes "Refractive index immersion".
 #: - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
 #:   "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1), "Spherical
 #:   aberration" (Z_4^0): fixed primary aberrations (nm).
@@ -113,6 +117,27 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #:   batch mean, or fitted position far from the box center), as its own
 #:   ``localize`` script does. ``localize.fit`` records how many were
 #:   discarded in the metadata, as "VectorFit outliers discarded".
+#: - "Mirror z after fitting": multiply the fitted z by -1 (3D model only).
+#:   The model cannot tell z from -z (see :func:`locs_from_fits`), so
+#:   which way z points depends on the setup; by default, z is VectorFit's.
+#: - "Estimate aberrations": estimate the field-dependent aberrations from
+#:   the spots before the fit (see ``picasso.vectorfit_aberrations``),
+#:   instead of using the primary aberrations above, which are then
+#:   ignored (the 3D model needs none of them). ``localize.fit`` records
+#:   the estimate in the metadata, as "VectorFit estimated aberrations".
+#: - "Aberration estimation spots": number of spots, selected uniformly
+#:   over the field of view, the estimation uses; each global update (the
+#:   fit of the aberrations) uses a random fifth of them.
+#: - "Aberration estimation max total iterations": most alternations
+#:   between fitting the spots and fitting the aberrations.
+#: - "Aberration estimation total tolerance": the alternation stops once
+#:   the summed log-likelihood of the spots changes by less than this,
+#:   relative to its magnitude.
+#: - "Aberration estimation max global iterations": most iterations of
+#:   one global update, at least 2: the first one evaluates the starting
+#:   aberrations, each further one tries a step. Its tolerance, and the
+#:   tolerance and most iterations of the fits of the spots, are the fit's
+#:   own convergence criterion and maximum number of iterations.
 DEFAULT_PARAMETERS = {
     "Fit model": "2D",
     "Wavelength": 680.0,
@@ -120,17 +145,65 @@ DEFAULT_PARAMETERS = {
     "Refractive index medium": 1.406,
     "Refractive index cover slip": 1.525,
     "Refractive index immersion": 1.515,
+    "Refractive index immersion (nominal)": None,
     "Vertical astigmatism": 0.0,
     "Oblique astigmatism": 0.0,
     "Horizontal coma": 0.0,
     "Vertical coma": 0.0,
     "Spherical aberration": 0.0,
     "Discard outliers": True,
+    "Mirror z after fitting": False,
+    "Estimate aberrations": False,
+    "Aberration estimation spots": 1000,
+    "Aberration estimation max total iterations": 20,
+    "Aberration estimation total tolerance": 1e-6,
+    "Aberration estimation max global iterations": 20,
 }
+
+#: The integer settings of the aberration estimation and their minimum.
+_ESTIMATION_INTEGERS = {
+    "Aberration estimation spots": 50,
+    "Aberration estimation max total iterations": 1,
+    "Aberration estimation max global iterations": 2,
+}
+
+#: The settings of the aberration estimation, which only apply with
+#: "Estimate aberrations" (see :func:`applicable_parameters`).
+_ESTIMATION_KEYS = (
+    "Aberration estimation spots",
+    "Aberration estimation max total iterations",
+    "Aberration estimation total tolerance",
+    "Aberration estimation max global iterations",
+)
 
 #: Number of VectorFit's Legendre (nodal aberration theory) coefficients
 #: for ``NAT_order=1``.
 _N_LEGENDRE = 13
+
+#: What each of VectorFit's Legendre coefficients ("gammas") describes:
+#: the Zernike aberration it contributes to and how that varies over the
+#: normalized field coordinates (x, y in [-1, 1]; VectorFit's x is the
+#: first axis of the frame, i.e. Picasso's y). Constant ones are the
+#: average aberration over the field of view.
+LEGENDRE_LABELS = (
+    "Defocus",
+    "Defocus, linear in x",
+    "Defocus, linear in y",
+    "Field curvature",
+    "Vertical astigmatism",
+    "Oblique astigmatism",
+    "Astigmatism, linear: x*Z(2,2) + y*Z(2,-2)",
+    "Astigmatism, linear: x*Z(2,-2) - y*Z(2,2)",
+    "Astigmatism, quadratic",
+    "Horizontal coma",
+    "Vertical coma",
+    "Coma, linear: x*Z(3,1) + y*Z(3,-1)",
+    "Spherical aberration",
+)
+
+#: Metadata key ``localize.fit`` records an aberration estimate under: the
+#: Legendre coefficients (nm) keyed by ``LEGENDRE_LABELS``.
+ESTIMATED_ABERRATIONS_KEY = "VectorFit estimated aberrations"
 
 #: Index of each primary aberration among the Legendre coefficients.
 _PRIMARY_ABERRATIONS = {
@@ -480,15 +553,89 @@ def parameters_with_defaults(parameters: dict | None = None) -> dict:
     ):
         if not parameters[key] > 0:
             raise ValueError(f"VectorFit '{key}' must be positive.")
-    if parameters["Fit model"] == "3D" and not z_measurable(parameters):
+    nominal = parameters["Refractive index immersion (nominal)"]
+    if nominal is not None:
+        if (
+            isinstance(nominal, bool)
+            or not isinstance(nominal, numbers.Real)
+            or not nominal > 0
+        ):
+            raise ValueError(
+                "VectorFit 'Refractive index immersion (nominal)' must be "
+                "positive, or None for the immersion index."
+            )
+        parameters["Refractive index immersion (nominal)"] = float(nominal)
+    if not isinstance(parameters["Mirror z after fitting"], (bool, np.bool_)):
+        raise ValueError(
+            "VectorFit 'Mirror z after fitting' must be True or False."
+        )
+    if not isinstance(parameters["Estimate aberrations"], (bool, np.bool_)):
+        raise ValueError(
+            "VectorFit 'Estimate aberrations' must be True or False."
+        )
+    for key, minimum in _ESTIMATION_INTEGERS.items():
+        value = parameters[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not float(value).is_integer()
+            or value < minimum
+        ):
+            raise ValueError(
+                f"VectorFit '{key}' must be an integer of at least {minimum}."
+            )
+        parameters[key] = int(value)
+    tolerance = parameters["Aberration estimation total tolerance"]
+    if (
+        isinstance(tolerance, bool)
+        or not isinstance(tolerance, numbers.Real)
+        or not 0 < tolerance < 1
+    ):
+        raise ValueError(
+            "VectorFit 'Aberration estimation total tolerance' must be "
+            "between 0 and 1."
+        )
+    parameters["Aberration estimation total tolerance"] = float(tolerance)
+    if (
+        parameters["Fit model"] == "3D"
+        and not parameters["Estimate aberrations"]
+        and not z_measurable(parameters)
+    ):
         raise ValueError(
             "The VectorFit 3D model needs the vertical or oblique "
             "astigmatism or the spherical aberration: without them the PSF "
             "is the same above and below focus, so z cannot be measured. "
             "Set the aberration of your setup (e.g. the astigmatism of the "
-            "cylindrical lens), or fit in 2D."
+            "cylindrical lens), estimate the aberrations from the data, or "
+            "fit in 2D."
         )
     return parameters
+
+
+def applicable_parameters(parameters: dict | None) -> dict:
+    """The VectorFit settings that apply to a fit with ``parameters``,
+    e.g. for its metadata: the primary aberrations only with manual
+    aberrations, the estimation settings only with "Estimate aberrations",
+    "Mirror z after fitting" only for the 3D model.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        VectorFit settings, see ``DEFAULT_PARAMETERS``.
+
+    Returns
+    -------
+    parameters : dict
+        The validated settings without those that do not apply.
+    """
+    parameters = parameters_with_defaults(parameters)
+    if parameters["Estimate aberrations"]:
+        skip = set(_PRIMARY_ABERRATIONS)
+    else:
+        skip = set(_ESTIMATION_KEYS)
+    if parameters["Fit model"] != "3D":
+        skip.add("Mirror z after fitting")
+    return {k: v for k, v in parameters.items() if k not in skip}
 
 
 def supported_boxes_text() -> str:
@@ -529,6 +676,7 @@ def fit_params(
     tolerance: float | None = None,
     max_iterations: int | None = None,
     n_threads: int = 1,
+    model: str | None = None,
 ):
     """Build the ``vectorfit_py.FitParams`` of a fit.
 
@@ -546,6 +694,10 @@ def fit_params(
         Convergence schedule; None picks ``TOLERANCE`` / ``MAX_ITERATIONS``.
     n_threads : int, optional
         Number of CPU threads VectorFit fits on. Default 1.
+    model : str or None, optional
+        VectorFit fit model, overriding the one of ``parameters["Fit
+        model"]`` (e.g. "xyz_aberrations" for the aberration estimation).
+        Default None.
 
     Returns
     -------
@@ -556,7 +708,7 @@ def fit_params(
     check_box(box)
     params = vectorfit_py.FitParams(
         vectorfit_py.FitParams.get_fitmodel_from_string(
-            _MODELS[parameters["Fit model"]]
+            _MODELS[parameters["Fit model"]] if model is None else model
         )
     )
     params.imgSizeY, params.imgSizeX = (int(_) for _ in image_shape)
@@ -566,7 +718,8 @@ def fit_params(
     params.RefMed = parameters["Refractive index medium"]
     params.RefCov = parameters["Refractive index cover slip"]
     params.RefImm = parameters["Refractive index immersion"]
-    params.RefImmNom = params.RefImm
+    nominal = parameters["Refractive index immersion (nominal)"]
+    params.RefImmNom = params.RefImm if nominal is None else nominal
     params.Depth = 0
     params.Lambda = parameters["Wavelength"]
     params.PupilSize = params.NA / params.Lambda
@@ -687,6 +840,18 @@ def _fit_batch(
     result["outlier"].append(outlier)
 
 
+def box_centers(identifications: pd.DataFrame) -> np.ndarray:
+    """``(2, n)`` 1-based (y, x) of the box centers of the
+    identifications (camera pixels), as VectorFit indexes the frame: its
+    x axis is the first axis of the frame, Picasso's y."""
+    return np.stack(
+        [
+            identifications["y"].to_numpy(dtype=np.float64) + 1,
+            identifications["x"].to_numpy(dtype=np.float64) + 1,
+        ]
+    )
+
+
 def fit_spots(
     spots: lib.FloatArray3D,
     identifications: pd.DataFrame,
@@ -700,6 +865,7 @@ def fit_spots(
     use_gpu: bool = False,
     progress: lib.Progress | Literal["console"] | None = None,
     abort_callback: Callable[[], bool] | None = None,
+    gammas: np.ndarray | None = None,
 ) -> dict | None:
     """Fit a vectorial PSF model to each spot, on the CPU or the GPU.
 
@@ -731,6 +897,11 @@ def fit_spots(
     abort_callback : callable or None, optional
         Checked before every batch; returning True stops the fit. Default
         None.
+    gammas : np.ndarray or None, optional
+        The 13 Legendre coefficients (nm, see ``LEGENDRE_LABELS``) of
+        field-dependent aberrations, e.g. estimated by
+        ``vectorfit_aberrations.estimate_aberrations``, used instead of
+        the fixed primary aberrations of ``parameters``. Default None.
 
     Returns
     -------
@@ -767,14 +938,16 @@ def fit_spots(
         max_iterations=max_iterations,
         n_threads=n_threads,
     )
-    gammas, orders = _fixed_aberrations(vectorfit_py, params, parameters)
-    # 1-based (y, x) of the box centers, as VectorFit indexes the frame
-    roi_yx = np.stack(
-        [
-            identifications["y"].to_numpy(dtype=np.float64) + 1,
-            identifications["x"].to_numpy(dtype=np.float64) + 1,
-        ]
-    )
+    fixed, orders = _fixed_aberrations(vectorfit_py, params, parameters)
+    if gammas is None:
+        gammas = fixed
+    else:
+        gammas = np.asarray(gammas, dtype=np.float64)
+        if gammas.shape != (_N_LEGENDRE,) or not np.all(np.isfinite(gammas)):
+            raise ValueError(
+                f"gammas must be {_N_LEGENDRE} finite Legendre coefficients."
+            )
+    roi_yx = box_centers(identifications)
 
     n_spots = len(spots)
     keys = ("theta", "crlb", "iterations", "log_likelihood", "outlier")
@@ -817,8 +990,17 @@ def locs_from_fits(
     em: bool,
     discard_outliers: bool = True,
     spots: np.ndarray | None = None,
+    mirror_z: bool = False,
 ) -> pd.DataFrame:
     """Convert VectorFit results into a data frame of localizations.
+
+    The sign of z: the PSF of an emitter at z with aberrations of even
+    azimuthal order (astigmatism, spherical aberration) A is the same as at
+    -z with -A. The likelihood thus has two equal maxima, and which one is
+    the real orientation of the sample depends on the setup (e.g. the
+    orientation of the cylindrical lens and the camera), which the fit
+    cannot know. ``z`` is VectorFit's by default; ``mirror_z`` turns it
+    over.
 
     Parameters
     ----------
@@ -838,6 +1020,8 @@ def locs_from_fits(
         The fitted spots in photons; with them, the ``reduced_chi_square``
         column is added (see ``localize.reduced_chi_square``). Default
         None.
+    mirror_z : bool, optional
+        Multiply the fitted z by -1 (3D model only). Default False.
 
     Returns
     -------
@@ -872,8 +1056,9 @@ def locs_from_fits(
         **lib.net_gradient_column(identifications),
     }
     if is_3d:
-        # VectorFit's z axis points the other way
-        columns["z"] = (-theta[:, 2]).astype(np.float32)
+        # z or -z describe the data equally well (see the docstring)
+        z = -theta[:, 2] if mirror_z else theta[:, 2]
+        columns["z"] = z.astype(np.float32)
         columns["lpz"] = crlb[:, 2].astype(np.float32)
     columns["photons_unc"] = crlb[:, -2].astype(np.float32)
     columns["bg_unc"] = crlb[:, -1].astype(np.float32)
