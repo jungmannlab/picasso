@@ -1750,6 +1750,10 @@ class DatasetDialog(lib.Dialog):
             cell_layout.setContentsMargins(4, 2, 4, 2)
             cell_layout.addWidget(widget)
             self.table.setCellWidget(i, column, cell)
+        # the row header sized the row when it was inserted (empty);
+        # it does not resize it for cell widgets set afterwards, which
+        # leaves rows added while the dialog is open too short
+        self.table.resizeRowToContents(i)
 
     def _on_row_header_moved(
         self, logical: int, old_visual: int, new_visual: int
