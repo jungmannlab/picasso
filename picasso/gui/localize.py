@@ -5605,6 +5605,12 @@ class ParametersDialog(lib.Dialog):
         # last resolved fit code, so the convergence defaults are only
         # reapplied when the method actually changes
         self._last_fit_code = None
+        # "Use GPU" as last set for VectorFit and for the other fit models
+        # (see _gpu_group); VectorFit's defaults to on, the others' to off
+        self._gpu_choice = {"vectorfit": True, "other": False}
+        # set while _update_gpu_checkbox changes the checkbox, which is
+        # not a choice to remember
+        self._updating_gpu_checkbox = False
         # guards the two-way binding between the min. net gradient slider and
         # the selected split-FOV region (see sync_mng_to_selected_region)
         self._syncing_mng = False
@@ -6458,6 +6464,7 @@ class ParametersDialog(lib.Dialog):
         self.gpu_checkbox.setTristate(False)
         self.gpu_checkbox.setDisabled(True)
         self.gpu_checkbox.stateChanged.connect(self.on_gpu_fitting_changed)
+        self.gpu_checkbox.toggled.connect(self._remember_gpu_choice)
 
         if not CUDA_AVAILABLE:
             self.gpu_checkbox.hide()
@@ -7810,19 +7817,38 @@ class ParametersDialog(lib.Dialog):
             self.convergence_criterion.setValue(defaults[0])
             self.max_it.setValue(defaults[1])
 
-    def _update_gpu_checkbox(self) -> None:
-        """Enable the GPU fitting checkbox if the selected model and
-        optimizer have a GPU implementation that can run here; otherwise
-        untick and disable it. VectorFit's needs its GPU build and a recent
-        enough driver, so its tooltip says why it cannot run."""
-        if getattr(self, "gpu_checkbox", None) is None:
-            return  # still building the dialog
+    def _selected_cpu_code(self) -> str:
+        """The ``fit`` code of the selected model and optimizer, before
+        "Use GPU" applies; empty without an optimizer."""
         model = self.fit_model.currentText()
         if FIT_MODELS[model]["optimizers"] is None:
-            code = FIT_MODELS[model]["code"]
-        else:
-            optimizer = self.fit_optimizer.currentText()
-            code = _fit_code(model, optimizer) if optimizer else ""
+            return FIT_MODELS[model]["code"]
+        optimizer = self.fit_optimizer.currentText()
+        return _fit_code(model, optimizer) if optimizer else ""
+
+    def _gpu_group(self) -> str:
+        """The key of ``_gpu_choice`` for the selected fit model: VectorFit
+        remembers "Use GPU" on its own, the other models share it."""
+        if self._selected_cpu_code() in _VECTORFIT_CODES:
+            return "vectorfit"
+        return "other"
+
+    def _remember_gpu_choice(self, checked: bool) -> None:
+        """Remember "Use GPU" for the selected fit model, when the user
+        (or a loaded parameter set) changed it."""
+        if self._updating_gpu_checkbox or not self.gpu_checkbox.isEnabled():
+            return
+        self._gpu_choice[self._gpu_group()] = checked
+
+    def _update_gpu_checkbox(self) -> None:
+        """Enable the GPU fitting checkbox if the selected model and
+        optimizer have a GPU implementation that can run here, ticked as
+        last set for that model; otherwise untick and disable it.
+        VectorFit's needs its GPU build and a recent enough driver, so its
+        tooltip says why it cannot run."""
+        if getattr(self, "gpu_checkbox", None) is None:
+            return  # still building the dialog
+        code = self._selected_cpu_code()
         tooltip = GPU_TOOLTIP
         if code not in _GPU_CAPABLE_CODES:
             available = False
@@ -7834,8 +7860,13 @@ class ParametersDialog(lib.Dialog):
             )
         else:
             available = CUDA_AVAILABLE
-        if not available:
-            self.gpu_checkbox.setChecked(False)
+        self._updating_gpu_checkbox = True
+        try:
+            self.gpu_checkbox.setChecked(
+                available and self._gpu_choice[self._gpu_group()]
+            )
+        finally:
+            self._updating_gpu_checkbox = False
         self.gpu_checkbox.setDisabled(not available)
         self.gpu_checkbox.setToolTip(tooltip)
 
@@ -12367,6 +12398,8 @@ class Window(QtWidgets.QMainWindow):
         pd.gpu_checkbox.setChecked(
             params.get("use_gpu", params.get("gpufit", False))
         )
+        # unticks it again where the loaded model cannot run on the GPU
+        pd._update_gpu_checkbox()
 
     def _apply_identification_settings(
         self, params: dict, box: bool = True, mng: bool = True
@@ -14773,6 +14806,7 @@ class Window(QtWidgets.QMainWindow):
             pd.convergence_criterion.setValue(params["convergence"])
             pd.max_it.setValue(params["max_it"])
             pd.gpu_checkbox.setChecked(params["use_gpu"])
+            pd._update_gpu_checkbox()
             pd._set_spline_state(
                 params["spline_calibration"],
                 params["spline_calibration_path"],
