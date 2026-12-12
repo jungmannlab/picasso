@@ -5495,12 +5495,65 @@ def get_save_filename_ext_dialog(
     return selected_path, selected_filter
 
 
+class _StopSoundOnEscape(QtCore.QObject):
+    """Application-wide event filter: Escape stops a playing
+    notification sound and nothing else.
+
+    While a sound plays, the Escape key events are consumed, so a
+    dialog is not closed and no Escape shortcut fires. The key stays
+    consumed until it is released, so holding it does not close a
+    dialog once the sound has stopped.
+    """
+
+    def __init__(self, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self._held = False
+
+    def eventFilter(self, obj, event):
+        event_type = event.type()
+        if (
+            event_type
+            not in (
+                QtCore.QEvent.Type.ShortcutOverride,
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.QEvent.Type.KeyRelease,
+            )
+            or event.key() != QtCore.Qt.Key.Key_Escape
+        ):
+            return False
+        if event_type == QtCore.QEvent.Type.KeyRelease:
+            if self._held and not event.isAutoRepeat():
+                self._held = False
+                return True
+            return self._held
+        if not (self._held or notifications.is_playing()):
+            return False
+        if event_type == QtCore.QEvent.Type.ShortcutOverride:
+            # accepting the override keeps Escape shortcuts from firing;
+            # the key press that follows stops the sound
+            event.accept()
+            return True
+        notifications.stop()
+        self._held = True
+        return True
+
+
+def _install_stop_sound_on_escape() -> None:
+    """Install :class:`_StopSoundOnEscape` on the application, once."""
+    app = QtWidgets.QApplication.instance()
+    if app is None or app.findChild(_StopSoundOnEscape) is not None:
+        return
+    app.installEventFilter(_StopSoundOnEscape(app))
+
+
 def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
     """Add the ``Sound notifications`` submenu to a menu.
 
     The submenu lists "None" and the sound files in the notification
     sounds directory, with the selected one checked; choosing one saves
     it (see :mod:`picasso.notifications`) and plays it as a preview.
+    ``Stop sound`` stops the sound that is playing, e.g., a long file;
+    so does Escape in any Picasso window, without closing a dialog.
     The entries are updated each time the submenu opens, so sounds
     added to the folder, or a choice made in another window, show up
     without a restart. Entries are never deleted (a toolbar may hold
@@ -5549,6 +5602,12 @@ def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
             action.setChecked(filename == selected)
 
     separator = sounds_menu.addSeparator()
+    # always enabled so that a keyboard shortcut assigned to it works
+    # while the menu is closed; does nothing if no sound is playing
+    stop_action = sounds_menu.addAction("Stop sound")
+    stop_action.setToolTip("Stop the notification sound that is playing.")
+    stop_action.triggered.connect(notifications.stop)
+    sounds_menu.addSeparator()
     open_action = sounds_menu.addAction("Open notification sounds folder...")
     open_action.setIcon(theme.icon("open"))
     open_action.triggered.connect(
@@ -5559,4 +5618,5 @@ def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
     group.triggered.connect(select)
     sounds_menu.aboutToShow.connect(update)
     update()
+    _install_stop_sound_on_escape()
     return sounds_menu

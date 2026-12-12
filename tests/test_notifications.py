@@ -134,3 +134,129 @@ def test_menu_updates_in_place_on_show(qapp, sounds_dir, played):
     assert ding.isChecked()
     # the open-folder action stays last, after the separator
     assert menu.actions()[-2].isSeparator()
+
+
+class _FakeSound:
+    """Stands in for ``playsound3.Sound``."""
+
+    def __init__(self, path):
+        self.path = path
+        self.alive = True
+
+    def is_alive(self):
+        return self.alive
+
+    def stop(self):
+        self.alive = False
+
+
+@pytest.fixture
+def fake_backend(monkeypatch):
+    """Make ``playsound3.playsound`` return fake sounds, recorded here."""
+    import playsound3
+
+    sounds = []
+
+    def fake_playsound(path, block=True):
+        assert block is False
+        sounds.append(_FakeSound(path))
+        return sounds[-1]
+
+    monkeypatch.setattr(playsound3, "playsound", fake_playsound)
+    yield sounds
+    notifications.stop()
+
+
+def test_stop_stops_the_playing_sound(sounds_dir, fake_backend):
+    notifications.play("Bell.wav")
+    assert notifications.is_playing()
+    notifications.stop()
+    assert not fake_backend[0].alive
+    assert not notifications.is_playing()
+    notifications.stop()  # nothing playing: no-op
+
+
+def test_play_stops_the_previous_sound(sounds_dir, fake_backend):
+    notifications.play("Bell.wav")
+    notifications.play("Ding_dong.mp3")
+    first, second = fake_backend
+    assert not first.alive and second.alive
+
+
+def test_stop_logs_a_broken_backend(sounds_dir, fake_backend, monkeypatch):
+    notifications.play("Bell.wav")
+
+    def broken():
+        raise RuntimeError("cannot stop")
+
+    monkeypatch.setattr(fake_backend[0], "stop", broken)
+    messages = []
+    monkeypatch.setattr(diagnostics, "log_message", messages.append)
+    notifications.stop()  # must not raise
+    assert len(messages) == 1 and "cannot stop" in messages[0]
+
+
+def test_menu_stop_sound_action(qapp, sounds_dir, fake_backend):
+    from PyQt6 import QtWidgets
+
+    from picasso import lib
+
+    file_menu = QtWidgets.QMenu("File")
+    menu = lib.add_sound_notifications_menu(file_menu)
+    (stop_action,) = [a for a in menu.actions() if a.text() == "Stop sound"]
+    assert stop_action.isEnabled()  # so that a shortcut always works
+    stop_action.trigger()  # nothing playing: no error
+    notifications.play("Bell.wav")
+    stop_action.trigger()
+    assert not fake_backend[0].alive
+
+
+def _escape_dialog(with_shortcut):
+    """A shown dialog, optionally with an Escape shortcut action."""
+    from PyQt6 import QtCore, QtGui, QtWidgets
+
+    dialog = QtWidgets.QDialog()
+    field = QtWidgets.QLineEdit(dialog)
+    fired = []
+    if with_shortcut:
+        action = QtGui.QAction("Cancel tool", dialog)
+        action.setShortcut(QtGui.QKeySequence("Esc"))
+        action.setShortcutContext(
+            QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        action.triggered.connect(lambda: fired.append(True))
+        dialog.addAction(action)
+    dialog.show()
+    dialog.activateWindow()
+    field.setFocus()
+    return dialog, field, fired
+
+
+@pytest.mark.parametrize("with_shortcut", [False, True])
+@pytest.mark.parametrize("playing", [False, True])
+def test_escape_stops_sound_and_nothing_else(
+    qapp, sounds_dir, fake_backend, with_shortcut, playing
+):
+    from PyQt6 import QtCore, QtWidgets
+    from PyQt6.QtTest import QTest
+
+    from picasso import lib
+
+    file_menu = QtWidgets.QMenu("File")  # installs the Escape filter
+    lib.add_sound_notifications_menu(file_menu)
+    dialog, field, fired = _escape_dialog(with_shortcut)
+    qapp.processEvents()
+    if playing:
+        notifications.play("Bell.wav")
+    QTest.keyClick(field, QtCore.Qt.Key.Key_Escape)
+    qapp.processEvents()
+    if playing:
+        # only the sound stops: the dialog stays, the shortcut is idle
+        assert not fake_backend[0].alive
+        assert dialog.isVisible() and fired == []
+    elif with_shortcut:
+        assert fired == [True]
+    else:
+        assert not dialog.isVisible()  # Escape closes it as usual
+    dialog.close()
+    dialog.deleteLater()

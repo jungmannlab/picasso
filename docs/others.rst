@@ -9,6 +9,8 @@ Picasso supports sound notifications for processes running longer than 1
 minute. In Localize, Render, SPINNA, Average and Simulate, the sound is
 selected in ``File > Sound notifications``; the choice applies to all of them.
 Sounds added to the folder appear in the menu the next time it is opened.
+To stop a sound that is playing, e.g., a long sound file, press ``Esc`` in any
+Picasso window or click ``File > Sound notifications > Stop sound``.
 
 - The available files are read from ``~/.picasso/notification_sounds``.
   ``.mp3`` and ``.wav`` files are supported.

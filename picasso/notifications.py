@@ -9,7 +9,9 @@ The user picks one sound file from ``~/.picasso/notification_sounds``
 stored under ``Sound_notification: filename`` in the user settings and
 shared by all Picasso modules. Jobs report their duration to
 :func:`notify_finished`, which plays the sound if the job took longer
-than :data:`MIN_DURATION`. The ``File > Sound notifications`` submenu
+than :data:`MIN_DURATION`. A playing sound can be stopped with
+:func:`stop`; it is also stopped when Picasso exits. The
+``File > Sound notifications`` submenu (with its ``Stop sound`` entry)
 is built by ``lib.add_sound_notifications_menu``.
 
 :authors: Rafal Kowalewski
@@ -18,7 +20,9 @@ is built by ``lib.add_sound_notifications_menu``.
 
 from __future__ import annotations
 
+import atexit
 import os
+import threading
 import traceback
 
 from picasso import diagnostics, io
@@ -28,6 +32,10 @@ MIN_DURATION = 60
 
 #: File extensions of the supported sound files.
 SOUND_EXTENSIONS = (".mp3", ".wav")
+
+# the sound being played (a playsound3.Sound), so it can be stopped
+_current_sound = None
+_sound_lock = threading.Lock()
 
 
 def sounds_directory() -> str:
@@ -89,27 +97,66 @@ def play(filename: str | None) -> None:
     """Play a sound from the notification sounds directory without
     blocking.
 
-    A missing or broken audio backend (which happens in the one-click
-    builds) is logged, not raised: a notification must never interrupt
-    the job that triggered it.
+    A sound that is still playing is stopped first. A missing or broken
+    audio backend (which happens in the one-click builds) is logged,
+    not raised: a notification must never interrupt the job that
+    triggered it.
 
     Parameters
     ----------
     filename : str or None
         File name of the sound. None plays nothing.
     """
+    global _current_sound
     if filename is None:
         return
     path = os.path.join(sounds_directory(), filename)
+    stop()
     try:
         from playsound3 import playsound
 
-        playsound(path, block=False)
+        sound = playsound(path, block=False)
+        with _sound_lock:
+            _current_sound = sound
     except Exception:  # noqa: BLE001 - notification only
         diagnostics.log_message(
             f"Could not play the sound notification {path}:\n"
             f"{traceback.format_exc()}"
         )
+
+
+def is_playing() -> bool:
+    """Return True if a notification sound is playing."""
+    with _sound_lock:
+        sound = _current_sound
+    try:
+        return sound is not None and sound.is_alive()
+    except Exception:  # noqa: BLE001 - notification only
+        return False
+
+
+def stop() -> None:
+    """Stop the notification sound that is playing, if any.
+
+    Useful for long sound files. Errors from the audio backend are
+    logged, not raised.
+    """
+    global _current_sound
+    with _sound_lock:
+        sound, _current_sound = _current_sound, None
+    if sound is None:
+        return
+    try:
+        if sound.is_alive():
+            sound.stop()
+    except Exception:  # noqa: BLE001 - notification only
+        diagnostics.log_message(
+            f"Could not stop the sound notification:\n{traceback.format_exc()}"
+        )
+
+
+# some backends play in a subprocess that would outlive Picasso
+atexit.register(stop)
 
 
 def notify_finished(elapsed: float) -> None:
