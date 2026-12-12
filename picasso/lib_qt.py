@@ -4616,6 +4616,12 @@ class ContrastBar(QtWidgets.QWidget):
         # paints the background of its style sheet (a plain QWidget
         # does not), see ``set_background``
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        # keeps its height when the window grows; all extra height goes
+        # to the image above it
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(4)

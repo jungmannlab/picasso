@@ -281,3 +281,18 @@ def test_3d_bar_follows_the_image_background(window_3d):
     empty = tuple(int(c) for c in window_3d.view_rot._color_range[0])
     assert bar.background == empty
     assert "rgb({}, {}, {})".format(*empty) in bar.styleSheet()
+
+
+@pytest.mark.parametrize("size", [(300, 900), (900, 300)])
+def test_3d_bar_keeps_its_height(window_3d, size):
+    """All extra height of the window goes to the image, not to the
+    bar below it."""
+    bar = window_3d.contrast_bar
+    bar.setVisible(True)
+    window_3d.resize(*size)
+    window_3d.show()
+    lib_qt.QtWidgets.QApplication.processEvents()
+    central = window_3d.centralWidget()
+    assert bar.height() == bar.sizeHint().height()
+    assert bar.geometry().bottom() == central.height() - 1
+    assert window_3d.view_rot.height() == central.height() - bar.height()
