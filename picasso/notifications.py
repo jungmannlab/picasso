@@ -9,7 +9,8 @@ The user picks one sound file from ``~/.picasso/notification_sounds``
 stored under ``Sound_notification: filename`` in the user settings and
 shared by all Picasso modules. Jobs report their duration to
 :func:`notify_finished`, which plays the sound if the job took longer
-than :data:`MIN_DURATION`. A playing sound can be stopped with
+than :func:`min_duration` seconds (``Sound_notification: min_duration``
+in the user settings, :data:`MIN_DURATION` by default). A playing sound can be stopped with
 :func:`stop`; it is also stopped when Picasso exits. The
 ``File > Sound notifications`` submenu (with its ``Stop sound`` entry)
 is built by ``lib.add_sound_notifications_menu``.
@@ -27,7 +28,8 @@ import traceback
 
 from picasso import diagnostics, io
 
-#: Minimum duration (seconds) of a job for its end to play a sound.
+#: Default minimum duration (seconds) of a job for its end to play a
+#: sound, used if the user settings hold no valid value.
 MIN_DURATION = 60
 
 #: File extensions of the supported sound files.
@@ -91,6 +93,38 @@ def select_sound(filename: str | None) -> None:
     settings = io.load_user_settings()
     settings["Sound_notification"]["filename"] = filename
     io.save_user_settings(settings)
+
+
+def min_duration() -> float:
+    """Return the minimum duration of a job for its end to play a sound.
+
+    Read from ``min_duration`` in the ``Sound_notification`` section of
+    the user settings; a missing key is written with
+    :data:`MIN_DURATION` (so that it is visible in the file), unless the
+    file on disk could not be read.
+
+    Returns
+    -------
+    seconds : float
+        The minimum duration in seconds. Invalid values (not a number,
+        negative) give :data:`MIN_DURATION`.
+    """
+    settings = io.load_user_settings()
+    section = settings["Sound_notification"]
+    if not isinstance(section, dict):
+        return float(MIN_DURATION)
+    # AutoDict creates an empty dict for a missing key: check membership
+    if "min_duration" not in section:
+        if not io.settings_file_is_broken():
+            section["min_duration"] = MIN_DURATION
+            io.save_user_settings(settings)
+        return float(MIN_DURATION)
+    value = section["min_duration"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float(MIN_DURATION)
+    if not value >= 0:  # also rejects NaN
+        return float(MIN_DURATION)
+    return float(value)
 
 
 def play(filename: str | None) -> None:
@@ -166,7 +200,7 @@ def notify_finished(elapsed: float) -> None:
     ----------
     elapsed : float
         Duration of the job in seconds. The sound plays only if it
-        exceeds :data:`MIN_DURATION`.
+        exceeds :func:`min_duration`.
     """
-    if elapsed > MIN_DURATION and (filename := selected_sound()) is not None:
+    if (filename := selected_sound()) is not None and elapsed > min_duration():
         play(filename)

@@ -5619,4 +5619,5 @@ def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
     sounds_menu.aboutToShow.connect(update)
     update()
     _install_stop_sound_on_escape()
+    notifications.min_duration()  # write the default into the file
     return sounds_menu

@@ -6,7 +6,8 @@ Settings and Customization
 Sound notifications
 -------------------
 Picasso supports sound notifications for processes running longer than 1
-minute. In Localize, Render, SPINNA, Average and Simulate, the sound is
+minute (``min_duration`` in the ``Sound_notification`` section of the
+:ref:`user settings <user-settings-file>`). In Localize, Render, SPINNA, Average and Simulate, the sound is
 selected in ``File > Sound notifications``; the choice applies to all of them.
 Sounds added to the folder appear in the menu the next time it is opened.
 To stop a sound that is playing, e.g., a long sound file, press ``Esc`` in any
@@ -303,6 +304,9 @@ Top level
    * - ``filename``
      - ``None`` (no sound)
      - The sound file (from ``~/.picasso/notification_sounds``) played on long-running jobs, e.g., in Localize, Render, SPINNA, Average and Simulate. See :ref:`sound-notifications` above.
+   * - ``min_duration``
+     - ``60``
+     - Minimum duration of a job, in seconds, for its end to play the sound; shorter jobs finish silently. ``0`` plays it after every job.
 
 ``Minigame``
 ^^^^^^^^^^^^

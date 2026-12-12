@@ -260,3 +260,43 @@ def test_escape_stops_sound_and_nothing_else(
         assert not dialog.isVisible()  # Escape closes it as usual
     dialog.close()
     dialog.deleteLater()
+
+
+def test_min_duration_written_with_default(sounds_dir):
+    assert notifications.min_duration() == notifications.MIN_DURATION
+    settings = io.load_user_settings()
+    assert (
+        settings["Sound_notification"]["min_duration"]
+        == notifications.MIN_DURATION
+    )
+
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [(5, 5.0), (0, 0.0), (2.5, 2.5), (-1, 60.0), ("x", 60.0), (True, 60.0)],
+)
+def test_min_duration_from_settings(sounds_dir, stored, expected):
+    settings = io.load_user_settings()
+    settings["Sound_notification"]["min_duration"] = stored
+    io.save_user_settings(settings)
+    assert notifications.min_duration() == expected
+
+
+def test_notify_finished_uses_min_duration_setting(sounds_dir, played):
+    notifications.select_sound("Bell.wav")
+    settings = io.load_user_settings()
+    settings["Sound_notification"]["min_duration"] = 5
+    io.save_user_settings(settings)
+    notifications.notify_finished(4)
+    notifications.notify_finished(6)
+    assert played == ["Bell.wav"]
+
+
+def test_menu_writes_min_duration_default(qapp, sounds_dir):
+    from PyQt6 import QtWidgets
+
+    from picasso import lib
+
+    file_menu = QtWidgets.QMenu("File")
+    lib.add_sound_notifications_menu(file_menu)
+    assert "min_duration" in io.load_user_settings()["Sound_notification"]

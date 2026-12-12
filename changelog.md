@@ -298,6 +298,7 @@ The [migration guide](https://picassosr.readthedocs.io/en/latest/migration.html)
 - Improved status dialog.
 - Sound notifications in Average and Simulate (`File > Sound notifications`).
 - A playing sound notification can be stopped with `Esc` or `File > Sound notifications > Stop sound`.
+- The minimum duration of a job that plays the sound notification (1 minute) is set by `min_duration` in the `Sound_notification` section of the user settings.
 - Added import and export of [PyME](https://python-microscopy.org) (python-microscopy, PYMEVisualize) localizations: raw fit results (`.h5r`) and saved localizations (`.hdf`) are imported, `.hdf` files are exported. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-export-pyme).
 - Added import of MINFLUX localizations processed with [pyMINFLUX](https://github.com/bsse-scf/pyMINFLUX) (`.pmx` and its `.csv` export). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-open).
 - `sqlalchemy` is no longer a dependency: the database of localized files (`~/.picasso/app_0410.db`), which Localize writes to and Picasso Server reads, uses Python's built-in `sqlite3`. Existing databases keep working; their rows added before 1.0 hold the means and the drift in camera pixels, the rows added since in nm.
