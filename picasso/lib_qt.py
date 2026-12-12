@@ -2238,6 +2238,20 @@ def image_cursors_crash() -> bool:
     )
 
 
+def mouse_position(widget: QtWidgets.QWidget) -> QtCore.QPoint | None:
+    """Position of the mouse in ``widget``'s coordinates, or None when
+    the mouse is not over the widget.
+
+    Read from the system rather than from the last mouse event, so it
+    is also correct after the widget changed without the mouse moving
+    (e.g., a keyboard shortcut or a menu action).
+    """
+    if not widget.underMouse():
+        return None
+    pos = widget.mapFromGlobal(QtGui.QCursor.pos())
+    return pos if widget.rect().contains(pos) else None
+
+
 @contextlib.contextmanager
 def wait_cursor():
     """Show the busy cursor while the ``with`` block runs.

@@ -80,6 +80,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - The XZ and YZ projections of the 3D view and of *Test clusterer* show z pointing up, with x or y to the right, as the 3D plots of picks do ([#739](https://github.com/jungmannlab/picasso/issues/739)); thanks to @boydcpeters.
 - Rectangular pick minimum length set to 5 display pixels.
 - A right click with the *Brush* pick removes the pick under the cursor, as for the other pick shapes (it undid the last stroke).
+- Multiple improvements and fixes to cursors, including large on-going circular and square picks are drawn even at large sizes.
 - *Global loc. prec.* blurs with the median localization precision of the whole channel instead of the localizations in view, so a region looks the same however it is zoomed or panned. So does `picasso.render.render` with `blur_method="convolve"`, using all the localizations passed to it.
 - *Cluster in pick (k-means)* clusters one channel at a time; the option to cluster all channels at once was removed.
 - The .yaml saved with exported images records `FOV (X, Y, Width, Height; nm)` and `Zoom (nm per screen pixel)` (was `FOV (X, Y, Width, Height)` and `Zoom`, in camera pixels).

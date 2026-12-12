@@ -72,9 +72,9 @@ is even placed. Chaining several left clicks measures a multi-segment path.
 **Right click** has two functions:
 
 * The **first** right click *freezes* the current measurement set: the
-  crosshair stops following the mouse and the measured path stays drawn on the
-  image. A new, independent set of measurements can then be started simply by
-  left-clicking again.
+  measured path stays drawn on the image and the crosshair no longer shows a
+  distance to it. A new, independent set of measurements can then be started
+  simply by left-clicking again.
 * While in this frozen state, a **further** right click *deletes* the most
   recently finalized set. Repeating it removes the previous sets one by one.
 

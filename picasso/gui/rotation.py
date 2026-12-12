@@ -1658,13 +1658,11 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         Kept separate so lines and distances are only drawn within a
         set, not across sets.
     _measure_following : bool
-        True while the cursor is followed live and left clicks extend
-        the current set. Set to False (frozen) by the first right click
-        so a new set can be started; a further right click then deletes
-        the last finalized set.
-    _measure_cursor : tuple or None
-        Live cursor position (nm) in Measure mode while the
-        cursor is followed; None otherwise.
+        True while left clicks extend the current set, with a live
+        distance from its last point to the cursor. Set to False
+        (frozen) by the first right click, which finishes the set; the
+        next left click starts a new one, a further right click deletes
+        the last finished set.
     qimage : QImage
         Current image of rendered locs, picks and other drawings.
     _R : scipy.spatial.transform.Rotation
@@ -1757,7 +1755,6 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self._points = []  # active measurement set being drawn
         self._point_sets = []  # finalized measurement sets
         self._measure_following = True  # cursor followed live while True
-        self._measure_cursor = None  # live cursor position in Measure mode
         self._pan = False
         self.block_x = False
         self.block_y = False
@@ -2854,19 +2851,28 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             )
         # draw the active set; show the live cursor cross and running
         # distance only in Measure mode while the cursor is followed
-        cursor = (
-            self._measure_cursor
-            if self._mode == "Measure" and self._measure_following
-            else None
-        )
         return render.draw_points(
             image=image,
             viewport=self.viewport,
             points=self._points,
             mark_width=mark_width,
-            cursor=cursor,
+            cursor=self._live_measure_cursor(),
             style=style,
         )
+
+    def _live_measure_cursor(self) -> tuple[float, float] | None:
+        """Position (nm) of the live measuring cross: the mouse in the
+        Measure tool, None in other tools or with the mouse off the
+        canvas.
+
+        Read from the mouse at every draw, so the cross stays under the
+        mouse after a zoom, a rotation or a cleared measurement, not
+        only after the next mouse move.
+        """
+        if self._mode != "Measure":
+            return None
+        pos = lib_qt.mouse_position(self)
+        return None if pos is None else self.map_to_movie(pos)
 
     def rotation_input(self) -> None:
         """Ask the user to input 3 rotation angles manually.
@@ -3096,8 +3102,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
             return
 
         # live update of the measuring cross and distance
-        if self._mode == "Measure" and self._measure_following:
-            self._measure_cursor = self.map_to_movie(event.pos())
+        if self._mode == "Measure":
             if len(self.locs):
                 self.update_scene(use_cache=True)
             return
@@ -3113,8 +3118,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
     def leaveEvent(self, event: QtCore.QEvent) -> None:
         """Hide the live measuring cross when the cursor leaves the
         canvas."""
-        if self._mode == "Measure" and self._measure_cursor is not None:
-            self._measure_cursor = None
+        if self._mode == "Measure":
             if len(self.locs):
                 self.update_scene(use_cache=True)
         super().leaveEvent(event)
@@ -3453,19 +3457,17 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         self._points = []
         self._point_sets = []
         self._measure_following = True
-        self._measure_cursor = None
         self.update_cursor()
         self.update_scene()
 
     def finalize_measure_set(self) -> None:
-        """Freeze the current measurement set so a new one can be
-        started. The cursor is no longer followed until the next left
-        click."""
+        """Finish the current measurement set so a new one can be
+        started with the next left click. The cross keeps following the
+        mouse, without a distance, as no set is being drawn."""
         if self._points:
             self._point_sets.append(self._points)
             self._points = []
         self._measure_following = False
-        self._measure_cursor = None
         self.update_cursor()
         self.update_scene()
 
@@ -3477,7 +3479,7 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
 
     def update_cursor(self) -> None:
         """Change the cursor according to self._mode."""
-        if self._mode == "Measure" and self._measure_following:
+        if self._mode == "Measure" and self.locs:
             # hide the OS cursor; the drawn cross marks the position
             self.setCursor(QtCore.Qt.CursorShape.BlankCursor)
         else:
@@ -3708,6 +3710,10 @@ class ViewRotation(QtWidgets.QLabel, idle.SpillableChannels):
         """
         self._mode = action.text()
         self.update_cursor()
+        # show (or remove) the live measuring cross without waiting for
+        # the mouse to move
+        if self.locs:
+            self.update_scene(use_cache=True)
 
     def adjust_viewport_to_view(
         self, viewport: tuple[tuple[float, float], tuple[float, float]]
