@@ -9988,6 +9988,10 @@ class Window(QtWidgets.QMainWindow):
         # ... and for a "Fit" batch that fits every channel (or split-FOV
         # region) on its own, see ``_fit_independent``.
         self._multi_fit = None
+        # Start (time.time()) of the run the user asked for (Identify, Fit,
+        # Localize, a calibration); its sound notification plays once, at
+        # the end of the run's last step (see _notify_job_finished).
+        self._job_t0 = None
         # Bookkeeping for "Batch localize", which opens and localizes
         # several movies in turn; None when not running.
         self._batch = None
@@ -10534,15 +10538,19 @@ class Window(QtWidgets.QMainWindow):
         analyze_menu.addSeparator()
         identify_action = analyze_menu.addAction("Identify")
         identify_action.setShortcut("Ctrl+I")
-        identify_action.triggered.connect(self.identify)
+        identify_action.triggered.connect(
+            lambda *_: self._run_job(self.identify)
+        )
         analyze_menu.addAction(identify_action)
         fit_action = analyze_menu.addAction("Fit")
         fit_action.setShortcut("Ctrl+F")
-        fit_action.triggered.connect(self.fit)
+        fit_action.triggered.connect(lambda *_: self._run_job(self.fit))
         analyze_menu.addAction(fit_action)
         localize_action = analyze_menu.addAction("Localize (Identify && Fit)")
         localize_action.setShortcut("Ctrl+L")
-        localize_action.triggered.connect(self.localize)
+        localize_action.triggered.connect(
+            lambda *_: self._run_job(self.localize)
+        )
         analyze_menu.addAction(localize_action)
         batch_localize_action = analyze_menu.addAction("Batch localize...")
         batch_localize_action.triggered.connect(self.batch_localize_dialog)
@@ -10705,11 +10713,13 @@ class Window(QtWidgets.QMainWindow):
     def calibrate_z(self) -> None:
         """Use the loaded movie to obtain z-calibration data for 3D
         fitting using astigmatism."""
+        self._job_t0 = time.time()
         self.localize(calibrate_z=True)
 
     def calibrate_z_phasor(self) -> None:
         """Use the loaded movie to obtain an astigmatic z calibration for
         the phasor model."""
+        self._job_t0 = time.time()
         self.localize(calibrate_z=True, calibration_model=PHASOR_MODEL)
 
     def calibrate_affine(self) -> None:
@@ -11309,6 +11319,7 @@ class Window(QtWidgets.QMainWindow):
 
         # identify spots first so the beads are displayed (like the
         # astigmatic 3D calibration); the calibration is built afterwards.
+        self._job_t0 = time.time()
         self.identify(calibrate_spline=True)
 
     def set_split_fov_mode(self, enabled: bool) -> None:
@@ -15325,6 +15336,31 @@ class Window(QtWidgets.QMainWindow):
         if self._active_worker is not None:
             self._active_worker.requestInterruption()
 
+    def _run_job(self, run: Callable[[], None]) -> None:
+        """Run a step the user asked for (Identify, Fit, Localize), timed
+        for the sound notification at its end (see
+        ``_notify_job_finished``)."""
+        self._job_t0 = time.time()
+        run()
+
+    def _notify_job_finished(self, elapsed: float = 0.0) -> None:
+        """Play the "finished" sound once the run the user asked for is
+        done, i.e., after its last step: Identify after identification,
+        Fit and Localize after the fit (including the z fit). A run that
+        stops for the user's input (the 3D calibrations) counts as done.
+        Batch localize notifies once, after the last movie.
+
+        The duration compared with the notification's minimum is that of
+        the whole run; ``elapsed``, the duration of the last step, stands
+        in when the run's start is unknown.
+        """
+        if self._batch is not None:
+            return
+        t0, self._job_t0 = self._job_t0, None
+        notifications.notify_finished(
+            time.time() - t0 if t0 is not None else elapsed
+        )
+
     def on_worker_aborted(self) -> None:
         """Handle the abortion of any worker thread."""
         self.task_status.set_outcome("canceled")
@@ -15577,7 +15613,8 @@ class Window(QtWidgets.QMainWindow):
             )
             self.status_bar.showMessage(message)
             self.draw_frame()
-            notifications.notify_finished(elapsed_time)
+            if calibrate_spline or not fit_afterwards:
+                self._notify_job_finished(elapsed_time)
             if calibrate_spline:
                 self.build_spline_calibration()
             elif fit_afterwards:
@@ -15671,6 +15708,10 @@ class Window(QtWidgets.QMainWindow):
             )
             # the follow-up requested by the entry point (Localize / a
             # calibration run), now that every channel is identified
+            if state["sum"] and (
+                state["calibrate_spline"] or not state["fit_afterwards"]
+            ):
+                self._notify_job_finished()
             if state["sum"]:
                 if state["calibrate_spline"]:
                     self.build_spline_calibration()
@@ -16210,7 +16251,8 @@ class Window(QtWidgets.QMainWindow):
             f"{box}; {threshold}). Ready for fit."
         )
         self.draw_frame()
-        notifications.notify_finished(elapsed_time)
+        if not state.get("fit_afterwards"):
+            self._notify_job_finished(elapsed_time)
         if state.get("fit_afterwards"):
             self.fit()
 
@@ -16911,6 +16953,7 @@ class Window(QtWidgets.QMainWindow):
         if state["skipped"]:
             message += " Skipped " + ", ".join(state["skipped"]) + "."
         self.status_bar.showMessage(message)
+        self._notify_job_finished()
 
     def _abort_independent_fit(self) -> None:
         """Give up the rest of the batch and restore the view."""
@@ -17782,7 +17825,10 @@ class Window(QtWidgets.QMainWindow):
         # after the multichannel fit made the reference channel active
         self.extra_info = info
         self.draw_frame()
-        notifications.notify_finished(elapsed_time)
+        # a fit of several channels / regions one after another notifies
+        # once, after the last one (see _finish_independent_fit)
+        if self._multi_fit is None and (calibrate_z or not fit_z):
+            self._notify_job_finished(elapsed_time)
         base = self.channel_output_base()
         if calibrate_z:
             # restore the GPU checkbox state for the selected model
@@ -17943,7 +17989,8 @@ class Window(QtWidgets.QMainWindow):
         self.locs = locs
         self.extra_info = info
         self.save_locs_after_fit()
-        notifications.notify_finished(elapsed_time)
+        if self._multi_fit is None:
+            self._notify_job_finished(elapsed_time)
 
     def attach_roi_id(self) -> None:
         """Name the ROI each localization was found in, adding a
@@ -18386,6 +18433,7 @@ class Window(QtWidgets.QMainWindow):
             "outcome": None,
             "results": [],
         }
+        self._job_t0 = time.time()
         self.batch_label.setVisible(True)
         self._batch_next()
         self._batch_timer.start()
@@ -18485,6 +18533,7 @@ class Window(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Batch localize: localized {n_saved} of {n_movies} movie(s)."
         )
+        self._notify_job_finished()
         QtWidgets.QMessageBox.information(self, "Batch localize", text)
 
     def identifications_outdated(self) -> bool:

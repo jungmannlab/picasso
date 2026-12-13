@@ -1647,6 +1647,81 @@ class TestBatchLocalize:
         assert "Wait for the running task" in messages.text("information")
 
 
+def _notified(monkeypatch):
+    """The durations the sound notification is asked to play for."""
+    durations = []
+    monkeypatch.setattr(
+        gui_localize.notifications, "notify_finished", durations.append
+    )
+    return durations
+
+
+def _analyze_action(window, text):
+    """The Analyze menu's action ``text``."""
+    for menu_action in window.menuBar().actions():
+        if menu_action.text() == "Analyze":
+            for action in menu_action.menu().actions():
+                if action.text() == text:
+                    return action
+    raise AssertionError(f"no Analyze > {text}")
+
+
+class TestSoundNotification:
+    """The sound plays once, at the end of the run the user asked for,
+    timed over the whole run."""
+
+    def test_identify_notifies_after_the_identification(
+        self, loaded, monkeypatch
+    ):
+        durations = _notified(monkeypatch)
+        _analyze_action(loaded, "Identify").trigger()
+        _wait(loaded)
+        assert len(durations) == 1
+
+    def test_localize_notifies_once_after_the_fit(
+        self, loaded, tmp_path, monkeypatch
+    ):
+        durations = _notified(monkeypatch)
+        _analyze_action(loaded, "Localize (Identify && Fit)").trigger()
+        _wait(loaded)
+        assert (tmp_path / "Channel 0_locs.hdf5").exists()
+        # not after the identification as well
+        assert len(durations) == 1
+
+    def test_the_duration_is_the_whole_run(self, loaded, monkeypatch):
+        durations = _notified(monkeypatch)
+        loaded._job_t0 = time.time() - 100
+        loaded.localize()
+        _wait(loaded)
+        assert len(durations) == 1
+        assert durations[0] >= 100
+
+    def test_a_fit_with_a_z_fit_notifies_after_the_z_fit(
+        self, loaded, monkeypatch
+    ):
+        loaded.localize()
+        _wait(loaded)
+        durations = _notified(monkeypatch)
+        fit_z = _Calls(loaded, monkeypatch, "fit_z")
+        _Calls(loaded, monkeypatch, "save_locs_after_fit")
+        locs, info = loaded.locs, list(loaded.extra_info)
+        loaded.on_fit_finished(locs, info, 1.0, True, False)
+        assert len(fit_z.calls) == 1
+        assert durations == []
+        loaded.on_fit_z_finished(locs, info, 1.0)
+        assert len(durations) == 1
+
+    def test_a_batch_notifies_once_at_the_end(
+        self, window, batch_movies, monkeypatch
+    ):
+        paths, _ = batch_movies
+        _Messages(monkeypatch)
+        durations = _notified(monkeypatch)
+        window.start_batch_localize(paths)
+        _wait_for_batch(window)
+        assert len(durations) == 1
+
+
 class TestBatchLocalizeDialog:
     def test_a_folder_adds_its_movies_once(
         self, window, tmp_path, monkeypatch
