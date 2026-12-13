@@ -401,6 +401,32 @@ more (in nm), see :ref:`Clustering <render-clustering-output>`. It opens in
 Render and Filter like localizations, and ``picasso cluster-filter`` keeps the
 clustered localizations whose clusters have a property within given limits.
 
+SPINNA
+------
+
+.. _faq-spinna-nnd:
+
+The fitted NND histograms do not match my data
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fix the right tail first, i.e., the long distances. It is set by the density
+of the molecules, not by the structures. If the simulated right tail is off,
+SPINNA tends to "compensate" with wrong proportions of structures, which shows
+as a poor fit at short distances, so do not tune the structures until the
+right tail fits.
+
+1. Check that you loaded the correct experimental data for each molecular
+   target and that the observed densities are right (see
+   :ref:`spinna-fitting`). *Run single simulation* shows the simulated and
+   experimental NND histograms for given proportions without fitting.
+2. If the right tail is still off, the density is likely not homogeneous
+   throughout the simulated area/volume. If the density fluctuations are not
+   on too small scales, a density mask can help (see
+   :ref:`spinna-mask-generation-tab`). As a rule of thumb, set the Gaussian
+   blur to 500 to 1,000 nm. Blurring spreads the mask into the empty space
+   around the molecules, which makes the simulated area too large; *Apply
+   threshold* attempts to counteracts this.
+
 Command line and scripts
 ------------------------
 

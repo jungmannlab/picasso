@@ -218,7 +218,8 @@ Within the *Fitting* box:
 
    Additionally, the fitted stoichiometry is displayed in the *Single
    simulation* box and the NND histograms are shown in the *Plotting* box, see
-   the image in :ref:`spinna-fitting-modes` below.
+   the image in :ref:`spinna-fitting-modes` below. If the fitted histograms
+   do not match the experimental ones, see :ref:`faq-spinna-nnd`.
 
 .. dropdown:: Python
    :icon: code
@@ -543,7 +544,8 @@ Mask generation tab
    The *Mask generation* tab with a 2D density mask.
 
 This tab allows the user to create a density/binary mask capable of recovering
-the heterogeneous density distribution present in the experimental data.
+the heterogeneous density distribution present in the experimental data. For
+when a mask helps and how to choose the blur, see :ref:`faq-spinna-nnd`.
 
 1. Click *Load molecules* to open the .hdf5 file with molecules/localizations
    that will be used to generate the mask.
