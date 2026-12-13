@@ -16,6 +16,7 @@ import threading
 import time
 import types
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -299,9 +300,10 @@ class TestFitStatus:
 
         monkeypatch.setattr(localize, "fit", fake_fit)
         ids = pd.DataFrame({"frame": [0, 0], "x": [1, 2], "y": [1, 2]})
+        # spots given: no movie to cut them from
         worker = gui_localize.FitWorker(
             None, [{}], {}, ids, 7, "gausslq", None, None,
-            False, False, False,
+            False, False, False, spots=np.zeros((2, 7, 7), np.uint16),
         )  # fmt: skip
         seen = []
         worker.phaseStarted.connect(lambda label, m: seen.append((label, m)))

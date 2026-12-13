@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 12-DEC-2026 CET
+Last change: 13-DEC-2026 CET
 
 ## 1.0.0
 
@@ -164,6 +164,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Fixed: ratiometric multichannel spline fitting ignored the per-pixel sCMOS variance of the camera calibration.
 - Fixed: with an sCMOS camera calibration and a CUDA GPU, spline fits of movies with more than about 1.5-2 million localizations reported wrong localization precisions (`lpx`, `lpy`, `lpz`, ...) beyond the first ~2 million, which were computed with the readout variance of other localizations.
 - The status bar shows the position and value of the movie pixel under the cursor.
+- Fitting the same identifications again (e.g., with another fit model) reuses the spots cut by the previous fit instead of cutting them again.
 - Cross markers of localizations in the GUI are thinner as you zoom in.
 - Fixed: `Height` and `Width` were swapped in the metadata of non-square `.ims` movies.
 - Fixed drift estimation when adding to database + database building.

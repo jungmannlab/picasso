@@ -9727,6 +9727,31 @@ class Window(QtWidgets.QMainWindow):
 
     DOCS_URL = docs_url("localize.html")
 
+    @property
+    def identifications(self) -> pd.DataFrame | None:
+        """The active channel's identifications, or None."""
+        return self._identifications
+
+    @identifications.setter
+    def identifications(self, value: pd.DataFrame | None) -> None:
+        # the cut spots go with the identifications they were cut for
+        if value is not self.__dict__.get("_identifications"):
+            self.spots = None
+        self._identifications = value
+
+    @property
+    def ready_for_fit(self) -> bool:
+        """Whether spots were identified and are ready to be fitted."""
+        return self._ready_for_fit
+
+    @ready_for_fit.setter
+    def ready_for_fit(self, value: bool) -> None:
+        self._ready_for_fit = value
+        # identifications that may not be fitted any more (e.g. after the
+        # identification parameters changed) need no spots
+        if not value:
+            self.spots = None
+
     def __init__(self) -> None:
         super().__init__()
         # Init GUI
@@ -9920,6 +9945,12 @@ class Window(QtWidgets.QMainWindow):
         self._link_box_counts = None
         # Dictionary of analysis parameters used for the last operation
         self.last_identification_info = None
+        # Spots (camera counts) cut by the last fit of the active channel's
+        # identifications, which the next fit of them reuses (see
+        # localize.fit). None whenever the identifications are replaced or
+        # go stale (see the identifications and ready_for_fit properties)
+        # and when a movie is loaded.
+        self.spots = None
         # Dataframe of identifcations with fields frame, x and y
         self.identifications = None
         self.identifications_info = []
@@ -12038,6 +12069,8 @@ class Window(QtWidgets.QMainWindow):
         if not movies:
             return
         self._batch_set_outcome("loaded", "opened")
+        # spots of the previous movie are of no use any more
+        self.spots = None
         names = [
             self._channel_name(
                 infos[i], paths[i], i, multi_file=self._load_multi_file
@@ -16461,7 +16494,7 @@ class Window(QtWidgets.QMainWindow):
         if method == PHASOR_CODE:
             # the phasor fit takes z from its calibration itself
             fit_z = False
-        return FitWorker(
+        worker = FitWorker(
             self.movie,
             self.identifications_info if info is None else info,
             self.camera_info,
@@ -16486,7 +16519,29 @@ class Window(QtWidgets.QMainWindow):
             ),
             vectorfit_parameters=vectorfit_parameters,
             phasor_calibration=phasor_calibration,
+            spots=self.spots if identifications is None else None,
         )
+        # only the channel's own spots are kept: those of a split-FOV
+        # region would replace each other's
+        if identifications is None:
+            worker.spotsCut.connect(self.on_spots_cut)
+        return worker
+
+    def on_spots_cut(
+        self, spots: np.ndarray, identifications: pd.DataFrame
+    ) -> None:
+        """Keep the spots a fit cut for the next fit of the same
+        identifications, unless these were replaced in the meantime.
+
+        Parameters
+        ----------
+        spots : np.ndarray
+            The spots in camera counts, see ``localize.get_spots``.
+        identifications : pd.DataFrame
+            The identifications they were cut for.
+        """
+        if identifications is self.identifications and self.ready_for_fit:
+            self.spots = spots
 
     def _spline_calibration_for_fit(self) -> dict | None:
         """The Parameters dialog's spline calibration if a single-channel
@@ -18574,6 +18629,8 @@ class FitWorker(QtCore.QThread):
     finished = QtCore.pyqtSignal(pd.DataFrame, object, float, bool, bool)
     aborted = QtCore.pyqtSignal()
     failed = QtCore.pyqtSignal(str)  # why the fit failed
+    # the spots cut (camera counts) and the identifications they belong to
+    spotsCut = QtCore.pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -18611,9 +18668,13 @@ class FitWorker(QtCore.QThread):
         camera_calibration: dict | None = None,
         vectorfit_parameters: dict | None = None,
         phasor_calibration: dict | None = None,
+        spots: np.ndarray | None = None,
     ) -> None:
         super().__init__()
         self.movie = movie
+        # the spots (camera counts) of the identifications from an earlier
+        # fit, or None
+        self.spots = spots
         # metadata of the identifications
         self.info = info
         self.camera_info = camera_info
@@ -18655,7 +18716,23 @@ class FitWorker(QtCore.QThread):
 
     def run(self) -> None:
         t0 = time.time()
+        progress = _SignalProgress(
+            on_value=self.on_progress, on_phase=self.on_phase
+        )
         try:
+            spots = self.spots
+            if spots is None:
+                # cut here rather than in localize.fit, so that the window
+                # can keep them for the next fit
+                spots = localize.get_spots(
+                    self.movie,
+                    self.identifications,
+                    box=self.box,
+                    camera_info=self.camera_info,
+                    progress=progress,
+                    photons=False,
+                )
+                self.spotsCut.emit(spots, self.identifications)
             locs, info = localize.fit(
                 self.movie,
                 self.info,
@@ -18675,10 +18752,9 @@ class FitWorker(QtCore.QThread):
                     None if self.fit_z else self.lateral_transforms
                 ),
                 parallel=True,
-                progress=_SignalProgress(
-                    on_value=self.on_progress, on_phase=self.on_phase
-                ),
+                progress=progress,
                 abort_callback=self.isInterruptionRequested,
+                spots=spots,
             )
         except Exception as e:
             # letting it escape run() kills the thread without a word - the

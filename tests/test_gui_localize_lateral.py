@@ -442,16 +442,17 @@ class TestTheFitLeavesARecord:
         monkeypatch.setattr(
             gui_localize.localize, "_validate_fit_args", lambda *a: None
         )
+        # the spots are given (counts): only their conversion is left
         monkeypatch.setattr(
             gui_localize.localize,
-            "get_spots",
+            "_counts_to_photons",
             lambda *a, **k: (None, None),
         )
         # no movie, so no frame to place the boxes of edge spots in
         monkeypatch.setattr(
             gui_localize.localize,
             "_place_boxes",
-            lambda identifications, *a: (identifications, None, 0),
+            lambda identifications, *a: (identifications, None, 0, None),
         )
         monkeypatch.setattr(
             gui_localize.localize,
@@ -475,12 +476,14 @@ class TestTheFitLeavesARecord:
             vectorfit_parameters=None,
             lateral_transforms=lateral_transforms,
             camera_calibration=None,
+            spots=np.zeros((len(locs), 7, 7), np.uint16),
             N=len(locs),
             isInterruptionRequested=lambda: False,
             on_progress=lambda n, maximum: None,
             on_phase=lambda label, maximum: None,
             progressMade=types.SimpleNamespace(emit=lambda *a: None),
             aborted=types.SimpleNamespace(emit=lambda *a: None),
+            spotsCut=types.SimpleNamespace(emit=lambda *a: None),
             failed=types.SimpleNamespace(
                 emit=lambda message: out.update(failed=message)
             ),

@@ -17633,3 +17633,99 @@ class TestEdgeSpots:
         )
         assert list(locs["frame"]) == [1]
         assert info[-1]["Edge spots not fitted"] == 1
+
+
+# ---------------------------------------------------------------------------
+# fit(spots=...): spots cut once for several fits
+# ---------------------------------------------------------------------------
+
+
+class TestFitGivenSpots:
+    """``fit(spots=...)`` fits the spots ``get_spots(..., photons=False)``
+    cut, without cutting them again, and gives the same localizations as
+    cutting them."""
+
+    @pytest.fixture
+    def cuts(self, monkeypatch):
+        """The number of spots each ``_cut_spots`` call cut."""
+        calls = []
+        cut = localize._cut_spots
+
+        def counting(movie, ids, *args, **kwargs):
+            calls.append(len(ids))
+            return cut(movie, ids, *args, **kwargs)
+
+        monkeypatch.setattr(localize, "_cut_spots", counting)
+        return calls
+
+    @staticmethod
+    def _data(picasso_movie_factory):
+        positions = [(1.2, 15.3), (15.2, 14.7)] * 3
+        movie_data = _edge_movie(positions)
+        movie = picasso_movie_factory(movie_data, _movie_info(movie_data))
+        ids = pd.DataFrame(
+            {
+                "frame": np.arange(len(positions)),
+                "x": [1, 15] * 3,
+                "y": [15, 15] * 3,
+                "net_gradient": np.ones(len(positions), dtype=np.float32),
+            }
+        )
+        return movie, ids
+
+    @pytest.mark.parametrize("camera_calibration", [False, True])
+    def test_same_localizations_without_cutting(
+        self, picasso_movie_factory, cuts, camera_calibration
+    ):
+        movie, ids = self._data(picasso_movie_factory)
+        calibration = None
+        if camera_calibration:
+            rng = np.random.default_rng(0)
+            shape = (_EDGE_SIZE, _EDGE_SIZE)
+            calibration = {
+                "offset": np.full(shape, 100, np.float32),
+                "variance": rng.uniform(1, 9, shape).astype(np.float32),
+                "gain": rng.uniform(0.8, 1.2, shape).astype(np.float32),
+            }
+        kwargs = dict(
+            camera_info=_EDGE_CAMERA_PX,
+            identifications=ids,
+            box=_EDGE_BOX,
+            camera_calibration=calibration,
+            parallel=False,
+        )
+        spots = localize.get_spots(
+            movie,
+            ids,
+            box=_EDGE_BOX,
+            camera_info=_EDGE_CAMERA_PX,
+            photons=False,
+        )
+        assert spots.dtype == np.uint16
+        # edge spots shifted (Gaussian) and left out (phasor)
+        for method in ("gaussmle", "phasor", "gausslq"):
+            expected, expected_info = localize.fit(
+                movie, fitting_method=method, **kwargs
+            )
+            n_cuts = len(cuts)
+            locs, info = localize.fit(
+                movie, fitting_method=method, spots=spots, **kwargs
+            )
+            assert len(cuts) == n_cuts
+            pd.testing.assert_frame_equal(locs, expected)
+            assert info == expected_info
+
+    def test_counts_are_the_spots_before_the_conversion(
+        self, picasso_movie_factory
+    ):
+        movie, ids = self._data(picasso_movie_factory)
+        kwargs = dict(box=_EDGE_BOX, camera_info=_EDGE_CAMERA_PX)
+        counts = localize.get_spots(movie, ids, photons=False, **kwargs)
+        np.testing.assert_array_equal(
+            localize.to_photons(counts, _EDGE_CAMERA_PX),
+            localize.get_spots(movie, ids, **kwargs),
+        )
+        with pytest.raises(ValueError, match="photons=True"):
+            localize.get_spots(
+                movie, ids, photons=False, return_variance=True, **kwargs
+            )
