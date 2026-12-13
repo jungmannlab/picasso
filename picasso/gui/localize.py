@@ -6916,8 +6916,9 @@ class ParametersDialog(lib.Dialog):
             "Same as immersion (the default): the objective is used with\n"
             "the immersion fluid it is designed for."
         )
+        # on two lines, or it alone would widen the dialog
         nominal_label = QtWidgets.QLabel(
-            "Refractive index immersion (nominal):"
+            "Refractive index immersion\n(nominal):"
         )
         nominal_label.setToolTip(nominal_tip)
         self.vectorfit_nominal_immersion = QtWidgets.QDoubleSpinBox()
@@ -6960,8 +6961,11 @@ class ParametersDialog(lib.Dialog):
         self.vectorfit_aberrations.currentIndexChanged.connect(
             self.update_vectorfit_estimate
         )
-        vectorfit_grid.addWidget(aberrations_label, row, 0)
-        vectorfit_grid.addWidget(self.vectorfit_aberrations, row, 1)
+        # the drop-down on a row of its own, below its label: next to it,
+        # its long choices would widen the dialog
+        vectorfit_grid.addWidget(aberrations_label, row, 0, 1, 3)
+        row += 1
+        vectorfit_grid.addWidget(self.vectorfit_aberrations, row, 0, 1, 3)
         row += 1
 
         # second choice: the number of spots of the estimation
