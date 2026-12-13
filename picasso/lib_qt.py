@@ -2405,9 +2405,9 @@ class Task(QtCore.QObject):
 
     def play(self) -> None:
         """Open the minigame (:mod:`picasso.gui.minigame`) in place of
-        the progress dialog: the game shows the progress and Cancel, and
-        blocks the other windows until the task ended, as the dialog
-        did. Closing the game brings the dialog back."""
+        the progress dialog: the game shows the progress and blocks the
+        other windows until the task ended, as the dialog did. Closing
+        the game brings the dialog back."""
         from picasso.gui import minigame
 
         if not self.is_running():
@@ -2420,9 +2420,7 @@ class Task(QtCore.QObject):
                 if self._parent
                 else None
             )
-            link = minigame.TaskLink(
-                self.description, window=window, cancel=self._cancel_from_game
-            )
+            link = minigame.TaskLink(self.description, window=window)
             dialog = self.dialog
             link.start_phase(dialog.description_base, dialog.maximum())
             link.set_progress(max(dialog.value(), 0))
@@ -2436,12 +2434,6 @@ class Task(QtCore.QObject):
         if self._dialog_alive():
             self.dialog.hide()
         minigame.play(self.game_link, modal=True)
-
-    def _cancel_from_game(self) -> None:
-        if self._dialog_alive():
-            self.dialog.request_cancel()  # as Cancel in the dialog
-        else:
-            self.cancel()
 
     def _on_game_detached(self) -> None:
         """The game was closed while the task runs: show the dialog."""

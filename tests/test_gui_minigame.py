@@ -448,8 +448,7 @@ def test_the_customize_dialog_previews_saves_and_cancels(qt_offscreen):
 
 
 def test_task_link_reports_progress_and_ends_once(qapp):
-    canceled = []
-    link = minigame.TaskLink("Clustering", cancel=lambda: canceled.append(1))
+    link = minigame.TaskLink("Clustering")
     ended = []
     link.ended.connect(ended.append)
     link.start_phase("Finding neighbors", 100)
@@ -461,9 +460,6 @@ def test_task_link_reports_progress_and_ends_once(qapp):
     assert link.time_remaining() == ""
     link.set_progress(60)
     assert link.time_remaining().endswith("s")
-    link.cancel()
-    link.cancel()
-    assert canceled == [1] and link.canceling
     link.end("canceled")
     link.end("finished")
     assert ended == ["canceled"]
@@ -471,20 +467,11 @@ def test_task_link_reports_progress_and_ends_once(qapp):
     assert not link.running
 
 
-def test_a_task_without_cancel_cannot_be_canceled(qapp):
-    link = minigame.TaskLink("Fitting")
-    link.set_cancelable(True)
-    assert not link.cancelable
-    link.cancel()
-    assert not link.canceling
-
-
 def test_the_strip_shows_progress_then_how_the_task_ended(qt_offscreen):
+    from PyQt6 import QtWidgets
+
     window = minigame.GameWindow(rng=np.random.default_rng(0))
-    canceled = []
-    link = minigame.TaskLink(
-        "Clustering", window=None, cancel=lambda: canceled.append(1)
-    )
+    link = minigame.TaskLink("Clustering", window=None)
     link.start_phase("Finding neighbors", 10)
     link.set_progress(4)
     window.attach(link)
@@ -492,14 +479,14 @@ def test_the_strip_shows_progress_then_how_the_task_ended(qt_offscreen):
     assert not strip.isHidden()
     assert strip.label.text() == "Finding neighbors"
     assert (strip.bar.value(), strip.bar.maximum()) == (4, 10)
-    assert strip.cancel_button.isVisibleTo(window)
-    strip.cancel_button.click()
-    assert canceled == [1]
-    assert strip.label.text() == "Canceling..."
-    assert not strip.cancel_button.isEnabled()
+    assert strip.bar.isVisibleTo(window)
+    # no Cancel: it could be mistaken for closing the game
+    assert "Cancel" not in [
+        b.text() for b in strip.findChildren(QtWidgets.QPushButton)
+    ]
     link.end("canceled")
     assert strip.label.text() == "Canceled: Clustering"
-    assert not strip.cancel_button.isVisibleTo(window)
+    assert not strip.bar.isVisibleTo(window)
     assert strip.back_button.isVisibleTo(window)
     strip.dismiss_button.click()
     assert strip.isHidden()
@@ -531,14 +518,11 @@ def test_the_game_is_modal_until_the_task_ended(qt_offscreen):
     assert minigame.game_window() is None
 
 
-def test_space_plays_and_never_cancels_the_task(qt_offscreen):
-    """The keyboard belongs to the game, also with a task above it: the
-    task bar's Cancel had the focus, so Space canceled the task instead
-    of starting the game."""
+def test_space_plays_with_a_task_shown(qt_offscreen):
+    """The keyboard belongs to the game, also with a task above it."""
     from PyQt6 import QtCore, QtTest
 
-    canceled = []
-    link = minigame.TaskLink("Clustering", cancel=lambda: canceled.append(1))
+    link = minigame.TaskLink("Clustering")
     window = minigame.play(link)
     assert window.focusWidget() is window.board
 
@@ -550,13 +534,6 @@ def test_space_plays_and_never_cancels_the_task(qt_offscreen):
     assert window.game.state == "playing"
     press_space()
     assert window.game.state == "paused"
-    assert canceled == []
-    # a click on a button does not take the keyboard from the game
-    QtTest.QTest.mouseClick(
-        window.strip.cancel_button, QtCore.Qt.MouseButton.LeftButton
-    )
-    assert canceled == [1]
-    assert window.focusWidget() is window.board
     window.close()
 
 

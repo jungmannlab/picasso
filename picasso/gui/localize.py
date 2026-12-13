@@ -9527,7 +9527,6 @@ class TaskStatusWidget(QtWidgets.QWidget):
         self._outcome: str | None = None
         self._message = ""
         self.link: minigame.TaskLink | None = None
-        window.abort_action.changed.connect(self._on_abort_changed)
         window.status_bar.messageChanged.connect(self._on_message)
         window.status_bar.installEventFilter(self)
         self.hide()
@@ -9604,12 +9603,9 @@ class TaskStatusWidget(QtWidgets.QWidget):
         window = self._window
         self._outcome = None
         self._message = window.status_bar.currentMessage()
-        self.link = minigame.TaskLink(
-            "Localize", window=window, cancel=window.abort_action.trigger
-        )
+        self.link = minigame.TaskLink("Localize", window=window)
         if self._message:
             self.link.set_label(self._message)
-        self.link.set_cancelable(window.abort_action.isEnabled())
         self._set_play_text(minigame.play_button_text())
         # read anew for every task: the user settings may have changed
         self.play_button.setVisible(minigame.offered())
@@ -9650,10 +9646,6 @@ class TaskStatusWidget(QtWidgets.QWidget):
         if self.link is not None and message:
             self._message = message
             self.link.set_label(message)
-
-    def _on_abort_changed(self) -> None:
-        if self.link is not None:
-            self.link.set_cancelable(self._window.abort_action.isEnabled())
 
     def _on_worker_finished(self, worker: QtCore.QThread) -> None:
         if worker in self._workers:

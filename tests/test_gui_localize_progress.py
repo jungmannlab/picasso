@@ -459,13 +459,10 @@ def test_the_status_bar_shows_the_running_task(window, qt_offscreen):
     window._start_worker(worker)
     assert not status.isHidden()
     link = status.link
-    assert link.cancelable
     window.on_fit_progress(25, 100)
     assert (status.bar.value(), status.bar.maximum()) == (25, 100)
     assert status.remaining.text().startswith("25 %")
     assert link.label == "Fitting spots 25 / 100 ..."
-    window.abort_action.setEnabled(False)
-    assert not link.cancelable
     release.set()
     _wait_until(qt_offscreen, status.isHidden)
     assert link.outcome == "finished"
