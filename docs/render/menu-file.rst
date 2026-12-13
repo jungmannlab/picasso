@@ -95,15 +95,31 @@ Shortcut: :kbd:`Ctrl+S`
 
 Save the localizations that are currently loaded in render to an hdf5 file.
 
+With several channels, they can be saved one by one (with a suffix you enter)
+or combined into one file. The combined file gets a new integer column
+``channel`` with the index of the channel each localization comes from (see
+:ref:`Table 1 <files-localization-columns>`), in the order of the
+``Paths to combined files`` entry of its metadata, so the ichannels can stll be
+told apart, e.g., by :ref:`rendering by property <render-properties>`
+``channel`` when the file is opened. If a channel already has a ``channel``
+column, e.g., a file that was combined before, its values are kept in the
+column ``channel_input``. Columns that not all channels have are left out.
+
 .. dropdown:: Python
    :icon: code
    :class-container: api-example
 
+   ``lib.concat_locs`` combines channels; ``source_column`` adds the
+   ``channel`` column.
+
    .. code-block:: python
 
-      from picasso import io
+      from picasso import io, lib
 
       io.save_locs("movie_locs_render.hdf5", locs, info)
+
+      combined = lib.concat_locs([locs_0, locs_1], source_column="channel")
+      io.save_locs("movie_locs_multi.hdf5", combined, info_0)
 
 
 .. _render-save-picked-localizations:
@@ -131,6 +147,11 @@ of the drawn line.) These columns can be used to plot density profiles of
 localizations along the rectangle dimensions easily. With picks of other
 shapes among them (see :ref:`render-pick-sizes`), the columns are left out,
 since they are undefined for those picks.
+
+With several channels, they can be saved one by one or combined into one file.
+As with :ref:`render-save-localizations`, the combined file gets the
+``channel`` column, with the channels in the order of the
+``Channels combined`` entry of its metadata.
 
 The picks themselves (shape, size and positions) are recorded in the metadata
 of the saved file, so they can be recovered even if they were never saved with
@@ -169,7 +190,8 @@ Like *Save picked localizations*, but saves each pick to its own file
 (``<name>_0.hdf5``, ``<name>_1.hdf5``, ...), e.g., to process single
 structures individually. With more than 10 picks, Render asks for
 confirmation first. With several channels, all channels can be saved one by
-one (with a suffix you enter) or combined into one file per pick.
+one (with a suffix you enter) or combined into one file per pick, which gets
+the ``channel`` column (see :ref:`render-save-picked-localizations`).
 
 .. dropdown:: Python
    :icon: code

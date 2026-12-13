@@ -2301,6 +2301,8 @@ def merge_locs(
     locs_list: list[pd.DataFrame],
     increment_frames: bool | list[int] = True,
     increment_groups: bool | list[int] = True,
+    *,
+    source_column: str | None = None,
 ) -> pd.DataFrame:
     """Merge localization lists into one file. Can increment frames
     to avoid overlapping frames.
@@ -2319,6 +2321,10 @@ def merge_locs(
         the maximum group number of the previous localization list. If a
         list is given, each element is an integer increment of the group
         indices for each localization list. Default is True.
+    source_column : str, optional
+        Name of a column to add that holds, for each localization, the
+        index of the localization list it comes from, see
+        ``concat_locs``. Default is None, i.e., no column is added.
 
     Returns
     -------
@@ -2360,7 +2366,9 @@ def merge_locs(
         ).tolist()
     else:
         increment_groups = [0] * len(locs_list)
-    return _merge_locs(locs_list, increment_frames, increment_groups)
+    return _merge_locs(
+        locs_list, increment_frames, increment_groups, source_column
+    )
 
 
 def net_gradient_column(identifications: pd.DataFrame) -> dict:
@@ -2388,7 +2396,11 @@ def net_gradient_column(identifications: pd.DataFrame) -> dict:
     }
 
 
-def concat_locs(locs_list: list[pd.DataFrame]) -> pd.DataFrame:
+def concat_locs(
+    locs_list: list[pd.DataFrame],
+    *,
+    source_column: str | None = None,
+) -> pd.DataFrame:
     """Concatenate localization tables into one with a new index.
 
     The tables need not have the same columns: which ones a table has
@@ -2408,14 +2420,26 @@ def concat_locs(locs_list: list[pd.DataFrame]) -> pd.DataFrame:
     ----------
     locs_list : list of pd.DataFrame
         Localization tables.
+    source_column : str, optional
+        Name of a column to add that holds, for each localization, the
+        position in ``locs_list`` of the table it comes from (0, 1,
+        ...), e.g., ``"channel"`` when combining channels. If any table
+        already has a column of that name, e.g., when combining files
+        that were combined before, its values are moved to
+        ``<source_column>_input`` (replacing an earlier one), which is -1
+        for the localizations of the tables without it. Default is None,
+        i.e., no column is added.
 
     Returns
     -------
     locs : pd.DataFrame
         All localizations, with the columns of the first table that every
-        (non-empty) table has.
+        (non-empty) table has, and ``source_column`` (and its
+        ``_input``) if given.
     """
     locs_list = list(locs_list)
+    if source_column is not None:
+        locs_list = _add_source_column(locs_list, source_column)
     filled = [locs for locs in locs_list if len(locs)]
     if not filled:
         return pd.concat(locs_list, ignore_index=True)
@@ -2442,10 +2466,32 @@ def concat_locs(locs_list: list[pd.DataFrame]) -> pd.DataFrame:
     return pd.concat(filled, ignore_index=True)
 
 
+def _add_source_column(
+    locs_list: list[pd.DataFrame], source_column: str
+) -> list[pd.DataFrame]:
+    """Copies of the tables with ``source_column`` set to their
+    position in the list; see ``concat_locs``."""
+    input_column = f"{source_column}_input"
+    had_one = any(source_column in locs.columns for locs in locs_list)
+    tables = []
+    for i, locs in enumerate(locs_list):
+        locs = locs.copy()
+        if had_one:
+            locs[input_column] = (
+                locs[source_column].to_numpy(np.int32)
+                if source_column in locs.columns
+                else np.int32(-1)
+            )
+        locs[source_column] = np.int32(i)
+        tables.append(locs)
+    return tables
+
+
 def _merge_locs(
     locs_list: list[pd.DataFrame],
     increment_frames: list[int],
     increment_groups: list[int],
+    source_column: str | None = None,
 ) -> pd.DataFrame:
     """Helper function for merge_locs. Assumes correct input types and
     values."""
@@ -2455,7 +2501,7 @@ def _merge_locs(
         if "group" in locs.columns:
             locs["group"] += increment_groups[i]
         locs_list[i] = locs
-    locs = concat_locs(locs_list)
+    locs = concat_locs(locs_list, source_column=source_column)
     locs.sort_values(by="frame", inplace=True)
     return locs
 

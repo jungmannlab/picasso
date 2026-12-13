@@ -594,6 +594,55 @@ class TestConcatLocs:
         # nothing to combine at all
         assert len(lib.concat_locs([self._locs(0), self._locs(0)])) == 0
 
+    def test_source_column_marks_each_table(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            locs = lib.concat_locs(
+                [self._locs(3), self._locs(0), self._locs(2)],
+                source_column="channel",
+            )
+        # the position in the list, empty tables included
+        assert list(locs["channel"]) == [0, 0, 0, 2, 2]
+        assert locs["channel"].dtype == np.int32
+
+    def test_source_column_keeps_an_existing_one_as_input(self):
+        # e.g., combining a file that was combined before with another
+        old = self._locs(2).assign(
+            channel=np.int32(5), channel_input=np.int32(7)
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # nothing partial is dropped
+            locs = lib.concat_locs(
+                [self._locs(1), old], source_column="channel"
+            )
+        assert list(locs["channel"]) == [0, 1, 1]
+        # the earlier input is replaced; -1 without an earlier channel
+        assert list(locs["channel_input"]) == [-1, 5, 5]
+        assert locs["channel_input"].dtype == np.int32
+
+    def test_source_column_input_only_when_needed(self):
+        locs = lib.concat_locs(
+            [self._locs(1), self._locs(2)], source_column="channel"
+        )
+        assert "channel_input" not in locs.columns
+
+    def test_merge_locs_source_column(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            merged = lib.merge_locs(
+                [self._locs(3), self._locs(2)],
+                increment_groups=False,
+                source_column="channel",
+            )
+        assert sorted(merged["channel"]) == [0, 0, 0, 1, 1]
+
+    def test_source_column_of_nothing_to_combine(self):
+        locs = lib.concat_locs(
+            [self._locs(0), self._locs(0)], source_column="channel"
+        )
+        assert len(locs) == 0
+        assert "channel" in locs.columns
+
     def test_merge_locs_keeps_every_localization(self):
         with pytest.warns(UserWarning, match="net_gradient"):
             merged = lib.merge_locs(

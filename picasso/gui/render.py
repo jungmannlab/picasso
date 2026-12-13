@@ -21584,12 +21584,17 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             Path for saving localizations.
         """
         # for each channel stack locs from all picks and combine them; the
-        # channels need not all have the same columns
+        # channels need not all have the same columns. The channel column
+        # tells them apart.
         channel_locs = [
             pd.concat(self.picked_locs(channel), ignore_index=True)
             for channel in range(len(self.locs_paths))
         ]
-        locs = lib.concat_locs(channel_locs) if channel_locs else None
+        locs = (
+            lib.concat_locs(channel_locs, source_column="channel")
+            if channel_locs
+            else None
+        )
 
         # save
         if locs is not None:
@@ -21617,9 +21622,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         locs = list(zip(*locs))
 
         # stack arrays from all channels in each pick; the channels need
-        # not all have the same columns
+        # not all have the same columns. The channel column tells them
+        # apart.
         for i in range(len(locs)):
-            locs[i] = lib.concat_locs(locs[i])
+            locs[i] = lib.concat_locs(locs[i], source_column="channel")
 
         if locs is not None:
             areas = self.pick_areas()
@@ -24553,8 +24559,10 @@ class Window(QtWidgets.QMainWindow):
                 )
                 if path:
                     # combine locs from all channels, keeping the columns
-                    # they all have
-                    all_locs = lib.concat_locs(self.view.locs)
+                    # they all have; the channel column tells them apart
+                    all_locs = lib.concat_locs(
+                        self.view.locs, source_column="channel"
+                    )
                     all_locs.sort_values(
                         kind="quicksort",
                         by="frame",

@@ -2246,6 +2246,7 @@ def _join(files: list[str], keep_index: bool = True) -> None:
         [load_locs(file)[0] for file in files],
         increment_frames=(not keep_index),
         increment_groups=False,
+        source_column="channel",
     )
     join_info = {
         **lib.step_info("Join"),

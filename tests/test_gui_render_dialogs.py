@@ -1495,6 +1495,9 @@ def test_save_localizations_combined(window2, answers, tmp_path):
     assert len(locs) == sum(len(locs) for locs in window2.view.locs)
     assert np.all(np.diff(locs["frame"]) >= 0)
     assert info[-1]["Paths to combined files"] == window2.view.locs_paths
+    assert list(np.bincount(locs["channel"])) == [
+        len(channel) for channel in window2.view.locs
+    ]
 
 
 @pytest.mark.parametrize("cancel", ["channel", "path", "suffix"])

@@ -4217,8 +4217,11 @@ class RotationWindow(QtWidgets.QMainWindow):
                 )
                 if path:
                     # combine locs from all channels, which need not all
-                    # have the same columns
-                    all_locs = lib.concat_locs(self.window.view.locs)
+                    # have the same columns; the channel column tells
+                    # them apart
+                    all_locs = lib.concat_locs(
+                        self.window.view.locs, source_column="channel"
+                    )
                     all_locs.sort_values(
                         kind="quicksort",
                         by="frame",
