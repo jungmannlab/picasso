@@ -1006,7 +1006,7 @@ class TestWithVectorFit:
         assert seen["max_it"] == 7
         assert seen["n"] <= 60  # a fifth, outliers removed
 
-    def test_abort(self):
+    def test_abort(self, tmp_path):
         import vectorfit_py
 
         rng = np.random.default_rng(0)
@@ -1020,6 +1020,7 @@ class TestWithVectorFit:
             (64, 64),
             rng,
         )
+        plot_path = tmp_path / "aberrations.png"
         assert (
             va.estimate_aberrations(
                 spots,
@@ -1028,9 +1029,210 @@ class TestWithVectorFit:
                 pixelsize=100.0,
                 image_shape=(64, 64),
                 abort_callback=lambda: True,
+                plot_path=plot_path,
             )
             is None
         )
+        assert not plot_path.exists()
+
+    @pytest.mark.parametrize("model", ["2D", "3D"])
+    def test_model_zernikes_match_vectorfit(self, model):
+        params = vectorfit.fit_params(
+            vectorfit.parameters_with_defaults(
+                {"Fit model": model, "Estimate aberrations": True}
+            ),
+            model="xyz_constaberrations",
+            box=9,
+            pixelsize=100.0,
+            image_shape=(64, 64),
+            n_threads=1,
+        )
+        orders = [
+            (int(radial), int(azimuthal))
+            for radial, azimuthal, _ in params.InitialAberrationOrders
+        ]
+        assert orders == list(va.MODEL_ZERNIKES)
+        assert {(r, a) for r, a, _ in va.PLOTTED_ZERNIKES} == set(
+            va.MODEL_ZERNIKES
+        ) - {(2, 0)}
+
+    def test_zernike_surfaces(self):
+        """In mlambda, over the field of view in um; VectorFit's first
+        field coordinate is Picasso's y."""
+        gammas = np.zeros(13)
+        gammas[4] = 67.0  # constant vertical astigmatism
+        gammas[1] = 10.0  # defocus, linear in VectorFit's x
+        x, y, surfaces = va.zernike_surfaces(
+            gammas,
+            wavelength=670.0,
+            pixelsize=100.0,
+            image_shape=(200, 300),
+            grid_size=5,
+        )
+        assert x.shape == y.shape == (5, 5)
+        np.testing.assert_allclose(x[0], np.linspace(0, 30, 5))
+        np.testing.assert_allclose(y[:, 0], np.linspace(0, 20, 5))
+        np.testing.assert_allclose(surfaces[(2, 2)], 100.0)
+        defocus = surfaces[(2, 0)]
+        # along y (first axis) only, odd about the center
+        np.testing.assert_allclose(defocus, defocus[:, :1].repeat(5, 1))
+        np.testing.assert_allclose(defocus[0], -defocus[-1])
+        assert defocus[-1, 0] > 0
+        for zernike in [(2, -2), (3, -1), (3, 1), (4, 0)]:
+            np.testing.assert_array_equal(surfaces[zernike], 0)
+
+    def test_plot_aberrations(self, tmp_path):
+        gammas = np.zeros(13)
+        gammas[4:] = [70.0, 10.0, 15.0, -10.0, 8.0, 20.0, -15.0, 10.0, -15.0]
+        path = va.plot_aberrations(
+            gammas,
+            tmp_path / "aberrations.png",
+            wavelength=670.0,
+            pixelsize=100.0,
+            image_shape=(256, 512),
+        )
+        assert path == str(tmp_path / "aberrations.png")
+        with open(path, "rb") as file:
+            assert file.read(8) == b"\x89PNG\r\n\x1a\n"
+
+    def test_plot_aberrations_checks_the_gammas(self, tmp_path):
+        with pytest.raises(ValueError, match="13 Legendre"):
+            va.plot_aberrations(
+                np.zeros(5),
+                tmp_path / "aberrations.png",
+                wavelength=670.0,
+                pixelsize=100.0,
+                image_shape=(64, 64),
+            )
+
+    def test_estimate_saves_the_plot(self, tmp_path, monkeypatch):
+        import vectorfit_py
+
+        seen = {}
+
+        def record(gammas, path, **kwargs):
+            seen.update(gammas=np.array(gammas), path=path, **kwargs)
+            return str(path)
+
+        monkeypatch.setattr(va, "plot_aberrations", record)
+        rng = np.random.default_rng(0)
+        spots, roi, *_ = _simulate(
+            vectorfit_py, {}, np.zeros(13), 60, 9, 100.0, (64, 96), rng
+        )
+        estimate = va.estimate_aberrations(
+            spots,
+            roi,
+            parameters={"Wavelength": 600.0},
+            pixelsize=100.0,
+            image_shape=(64, 96),
+            max_total_iterations=1,
+            plot_path=tmp_path / "aberrations.png",
+        )
+        np.testing.assert_array_equal(seen["gammas"], estimate["gammas"])
+        assert seen["path"] == tmp_path / "aberrations.png"
+        assert seen["wavelength"] == 600.0
+        assert seen["pixelsize"] == 100.0
+        assert seen["image_shape"] == (64, 96)
+
+
+class TestGuiAberrationPlot:
+    """The Localize window saves the figure of the estimated aberrations
+    next to the localizations, read from the fit's metadata."""
+
+    @pytest.fixture(autouse=True)
+    def _app(self, qt_offscreen):
+        """``lib_qt.wait_cursor`` needs the QApplication."""
+
+    @staticmethod
+    def _window(extra_info):
+        from picasso.gui import localize as localize_gui
+
+        messages = []
+        window = types.SimpleNamespace(
+            extra_info=extra_info,
+            status_bar=types.SimpleNamespace(showMessage=messages.append),
+            ABERRATION_PLOT_SETTING=(
+                localize_gui.Window.ABERRATION_PLOT_SETTING
+            ),
+        )
+        return localize_gui.Window.save_aberration_plot, window, messages
+
+    @staticmethod
+    def _info(estimated=True):
+        gammas = np.arange(13, dtype=np.float64)
+        fit = {
+            "Fit method": "vectorfit",
+            "VectorFit Wavelength": 600.0,
+            "Pixelsize": 110.0,
+        }
+        if estimated:
+            fit[vectorfit.ESTIMATED_ABERRATIONS_KEY] = dict(
+                zip(vectorfit.LEGENDRE_LABELS, gammas)
+            )
+        return [{"Height": 64, "Width": 96}, fit, {"Step": "Undrift"}]
+
+    @pytest.fixture
+    def calls(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            va,
+            "plot_aberrations",
+            lambda gammas, path, **kwargs: calls.append(
+                (list(gammas), path, kwargs)
+            ),
+        )
+        return calls
+
+    def test_saved_by_default(self, calls, tmp_path):
+        from picasso import io
+
+        save, window, _ = self._window(self._info())
+        save(window, str(tmp_path / "movie_aberrations.png"))
+        assert calls == [
+            (
+                list(range(13)),
+                str(tmp_path / "movie_aberrations.png"),
+                dict(
+                    wavelength=600.0,
+                    pixelsize=110.0,
+                    image_shape=(64, 96),
+                ),
+            )
+        ]
+        # the default is written, so that it shows in the settings file
+        settings = io.load_user_settings()
+        assert settings["Localize"]["Save aberration plot"] is True
+
+    def test_switched_off_in_the_settings(self, calls, tmp_path):
+        from picasso import io
+
+        settings = io.load_user_settings()
+        settings["Localize"]["Save aberration plot"] = False
+        io.save_user_settings(settings)
+        save, window, _ = self._window(self._info())
+        save(window, str(tmp_path / "movie_aberrations.png"))
+        assert calls == []
+
+    @pytest.mark.parametrize("info", [[], [{"Fit method": "gausslq"}]])
+    def test_nothing_without_an_estimate(self, calls, tmp_path, info):
+        from picasso import io
+
+        save, window, _ = self._window(info)
+        save(window, str(tmp_path / "movie_aberrations.png"))
+        assert calls == []
+        # nor is the setting written for fits that cannot use it
+        assert (
+            "Save aberration plot" not in io.load_user_settings()["Localize"]
+        )
+
+    def test_failure_is_reported_not_raised(self, monkeypatch, tmp_path):
+        def fail(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(va, "plot_aberrations", fail)
+        save, window, messages = self._window(self._info())
+        save(window, str(tmp_path / "movie_aberrations.png"))
+        assert messages == ["Could not save the aberration plot: disk full"]
 
 
 # ---------------------------------------------------------------------------
@@ -1136,3 +1338,93 @@ def test_too_few_identifications_stop_before_cutting(monkeypatch, movie):
             fitting_method="vectorfit",
             vectorfit_parameters={"Estimate aberrations": True},
         )
+
+
+class TestPlotEstimatedAberrations:
+    """``plot_estimated_aberrations``, shared by the GUI and the command
+    line, reads the inputs of the figure from the fit's metadata."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch):
+        calls = []
+
+        def record(gammas, path, **kwargs):
+            calls.append((list(gammas), path, kwargs))
+            return str(path)
+
+        monkeypatch.setattr(va, "plot_aberrations", record)
+        return calls
+
+    def test_from_the_last_fit(self, calls):
+        info = TestGuiAberrationPlot._info()
+        assert va.plot_estimated_aberrations(info, "a.png") == "a.png"
+        assert calls == [
+            (
+                list(range(13)),
+                "a.png",
+                dict(wavelength=600.0, pixelsize=110.0, image_shape=(64, 96)),
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        "info",
+        [
+            [],
+            None,
+            [{"Fit method": "gausslq"}],
+            TestGuiAberrationPlot._info(estimated=False),
+        ],
+    )
+    def test_none_without_an_estimate(self, calls, info):
+        assert va.plot_estimated_aberrations(info, "a.png") is None
+        assert calls == []
+
+    def test_a_later_fit_without_estimate_wins(self, calls):
+        """Only the last fit's estimate counts, e.g., after a refit."""
+        info = TestGuiAberrationPlot._info() + [{"Fit method": "gausslq"}]
+        assert va.plot_estimated_aberrations(info, "a.png") is None
+
+
+class TestCliAberrationPlot:
+    def _finish(self, monkeypatch, tmp_path, *flags, info=None):
+        from picasso import __main__ as cli
+        from picasso import io
+
+        monkeypatch.setattr(io, "save_locs", lambda *args, **kwargs: None)
+        written = []
+        monkeypatch.setattr(
+            va,
+            "plot_aberrations",
+            lambda gammas, path, **kwargs: written.append(path) or path,
+        )
+        parser = argparse.ArgumentParser()
+        cli._add_vectorfit_args(parser)
+        args = parser.parse_args(list(flags))
+        args.fit_method = "vectorfit"
+        args.suffix = ""
+        args.drift = 0
+        cli._localize_finish(
+            pd.DataFrame({"x": [1.0]}),
+            TestGuiAberrationPlot._info() if info is None else info,
+            str(tmp_path / "movie.ome.tif"),
+            args,
+            None,
+            None,
+            None,
+            suffix="_ref",
+        )
+        return written
+
+    def test_saved_next_to_the_localizations(self, monkeypatch, tmp_path):
+        written = self._finish(monkeypatch, tmp_path)
+        assert written == [str(tmp_path / "movie.ome_ref_aberrations.png")]
+
+    def test_switched_off(self, monkeypatch, tmp_path):
+        assert (
+            self._finish(monkeypatch, tmp_path, "--vf-no-aberration-plot")
+            == []
+        )
+
+    def test_nothing_without_an_estimate(self, monkeypatch, tmp_path):
+        info = [{"Fit method": "gausslq"}]
+        assert self._finish(monkeypatch, tmp_path, info=info) == []

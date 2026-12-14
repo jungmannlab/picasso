@@ -736,15 +736,39 @@ def contrast_slider_setting(section: str, default: bool) -> bool:
     show : bool
         True if the slider is shown.
     """
+    return bool_setting(section, "contrast_slider", default)
+
+
+def bool_setting(section: str, key: str, default: bool) -> bool:
+    """An on/off user setting of a module.
+
+    Reads ``key`` from the module's section of the user settings; a
+    missing key is written with ``default`` (as the other settings are,
+    so that it is visible in the file), unless the file on disk could
+    not be read.
+
+    Parameters
+    ----------
+    section : str
+        The module's section of the settings, e.g., ``"Render"``.
+    key : str
+        The setting, e.g., ``"contrast_slider"``.
+    default : bool
+        Used if the key is missing or not a boolean.
+
+    Returns
+    -------
+    value : bool
+    """
     settings = io.load_user_settings()
     module_settings = settings[section]
     if not isinstance(module_settings, dict):
         return default
-    value = module_settings.get("contrast_slider")
+    value = module_settings.get(key)
     if isinstance(value, bool):
         return value
     if value is None and not io.settings_file_is_broken():
-        module_settings["contrast_slider"] = default
+        module_settings[key] = default
         io.save_user_settings(settings)
     return default
 

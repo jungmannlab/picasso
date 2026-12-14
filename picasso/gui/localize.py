@@ -18015,6 +18015,7 @@ class Window(QtWidgets.QMainWindow):
         # restore the GPU checkbox state for the selected model
         self.parameters_dialog.on_fit_optimizer_changed()
         self.status_bar.showMessage(f"Saved {len(self.locs):,} localizations.")
+        self.save_aberration_plot(base + "_aberrations.png")
 
         # apply drift if requested
         aim_check = self.parameters_dialog.aim_undrift_checkbox.isChecked()
@@ -18275,6 +18276,36 @@ class Window(QtWidgets.QMainWindow):
         fit and the steps after it returned them."""
         self.select_locs_columns()  # save only selected columns
         io.save_locs(path, self.locs, self.extra_info)
+
+    #: User setting (``Localize`` section): whether a fit that estimated
+    #: the VectorFit aberrations saves a figure of them next to the
+    #: localizations.
+    ABERRATION_PLOT_SETTING = "Save aberration plot"
+
+    def save_aberration_plot(self, path: str) -> None:
+        """Save a figure of the aberrations the last fit estimated
+        (``vectorfit_aberrations.plot_estimated_aberrations``), unless
+        that fit estimated none or the user settings switch it off
+        (``ABERRATION_PLOT_SETTING``, on by default)."""
+        info = self.extra_info or []
+        # (the setting is only read, and so written, for an estimate)
+        if not any(vectorfit.ESTIMATED_ABERRATIONS_KEY in e for e in info):
+            return
+        if not lib_qt.bool_setting(
+            "Localize", self.ABERRATION_PLOT_SETTING, True
+        ):
+            return
+        from .. import vectorfit_aberrations
+
+        try:
+            with lib_qt.wait_cursor():
+                vectorfit_aberrations.plot_estimated_aberrations(info, path)
+        except Exception as error:
+            # the localizations are saved; a missing figure must not stop
+            # the steps after the fit
+            self.status_bar.showMessage(
+                f"Could not save the aberration plot: {error}"
+            )
 
     def save_locs_dialog(self) -> None:
         """Get the path to save localizations."""
