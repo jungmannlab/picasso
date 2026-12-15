@@ -214,6 +214,41 @@ class TestWgpuParity:
         assert img_gpu.shape == img_cpu.shape
         assert not img_gpu.any()
 
+    @pytest.mark.parametrize("ang", [None, ANG])
+    @pytest.mark.parametrize(
+        "blur", ["gaussian", "gaussian_iso", None, "smooth", "convolve"]
+    )
+    def test_empty_channels_stay_black(self, gpu, locs_3d, blur, ang):
+        """A channel without localizations, e.g., a color that no value of
+        the property falls into, is black, and the channel next to it
+        renders as it does alone."""
+        empty = locs_3d.iloc[:0]
+        columns = [
+            render._extract_render_columns(channel, blur, ang)
+            for channel in (empty, locs_3d, empty)
+        ]
+        before, (n, image), after = gpu.render_channels(
+            columns, [INFO] * 3, blur_method=blur, **dict(KWARGS, ang=ang)
+        )
+        ((n_alone, alone),) = _gpu(gpu, locs_3d, blur, ang=ang)
+        assert n == n_alone > 0
+        _assert_parity(image, alone)
+        for n_empty, black in (before, after):
+            assert n_empty == 0
+            assert black.shape == alone.shape and black.dtype == alone.dtype
+            assert not black.any()
+
+    def test_only_empty_channels(self, gpu, locs):
+        columns = _columns(locs.iloc[:0], "gaussian") * 2
+        renderings = gpu.render_channels(
+            columns, [INFO] * 2, blur_method="gaussian", **KWARGS
+        )
+        ((_, img_cpu),) = _cpu(locs.iloc[:0], "gaussian")
+        assert len(renderings) == 2
+        for n, image in renderings:
+            assert n == 0
+            np.testing.assert_array_equal(image, img_cpu)
+
 
 #: the ways a shader compiler may evaluate a footprint edge
 #: ``os * x + sign * 3 * (os * lp)``: rounding every operation on its
@@ -833,6 +868,29 @@ class TestSeamSettings:
         ((n_cpu, img_cpu),) = _cpu(flat, "convolve", ang=ANG)
         assert n_conv == n_cpu
         np.testing.assert_array_equal(img_conv, img_cpu)
+
+    def test_colors_without_localizations_stay_on_the_gpu(
+        self, gpu, locs, monkeypatch
+    ):
+        """Rendering by a property with an outlier leaves the colors below
+        it without localizations, which must not send the render to the
+        CPU."""
+        self._settings(monkeypatch, {"enabled": "on"})
+        monkeypatch.setattr(backend_mod, "_gpu_singleton", gpu)
+        monkeypatch.setattr(backend_mod, "_gpu_unavailable", False)
+        monkeypatch.setattr(backend_mod, "_gpu_adapter", "high-performance")
+        photons = np.linspace(500.0, 5000.0, len(locs))
+        photons[-1] = 50_000.0
+        colors = render.split_locs_by_property(
+            locs.assign(photons=photons), property_name="photons"
+        )
+        assert sum(len(color) == 0 for color in colors) > 20
+        renderings = render._render_channels(
+            colors, [INFO] * len(colors), blur_method="gaussian", **KWARGS
+        )
+        assert backend_mod.last_fallback() is None  # on the GPU
+        ((n_cpu, _),) = _cpu(locs, "gaussian")
+        assert sum(n for n, _ in renderings) == n_cpu
 
     def test_off_selects_cpu(self, monkeypatch):
         from picasso.render.splat import CpuBackend
