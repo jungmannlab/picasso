@@ -5,7 +5,7 @@ The logic of the estimation (spot selection, initial values, the
 symmetry bookkeeping of the global update, the likelihood derivatives) and
 its wiring into ``localize``, the command line and the GUI are tested
 without VectorFit. The tests that evaluate the model need VectorFit
-bindings with ``Fitter.evaluate`` (vectorfit-py 0.5.0) and are skipped
+bindings with ``Fitter.evaluate`` (vectorfit-py 0.6.0) and are skipped
 without them.
 
 :author: Thomas Bonte, 2026
@@ -36,8 +36,7 @@ def _estimation_supported() -> bool:
 
 requires_evaluate = pytest.mark.skipif(
     not _estimation_supported(),
-    reason="needs VectorFit bindings with Fitter.evaluate (vectorfit-py "
-    ">= 0.5.0)",
+    reason="needs vectorfit-py >= 0.6.0",
 )
 
 
@@ -256,14 +255,14 @@ def test_spots_per_global_update(n_spots, expected):
 
 
 def test_normalized_fov_matches_vectorfit():
-    """``(roixy*pixelsize + x)*2/(pixelsize*size) - 1``."""
+    """``((roixy*pixelsize + x)*2 - fov) / longest side of fov``."""
     roi = np.array([[1.0, 64.0], [32.0, 1.0]])
     positions = np.array([[0.0, 0.0], [-50.0, 100.0]])
     fov = va.normalized_fov(roi, positions, 100.0, (64, 128))
     np.testing.assert_allclose(
         fov,
         [
-            [2 * 100 / 6400 - 1, 2 * (6400 - 50) / 6400 - 1],
+            [(2 * 100 - 6400) / 12800, (2 * (6400 - 50) - 6400) / 12800],
             [2 * 3200 / 12800 - 1, 2 * (100 + 100) / 12800 - 1],
         ],
     )
@@ -405,13 +404,20 @@ class TestGlobalUpdate:
         assert trial[9] == pytest.approx(3.0)  # coma unchanged
 
 
-def test_check_supported_needs_evaluate(monkeypatch):
-    fake = types.SimpleNamespace(
-        Fitter=type("Fitter", (), {}), __version__="0.3.2"
-    )
+@pytest.mark.parametrize("version", ["0.3.2", "0.5.0"])
+def test_check_supported_refuses_old_versions(monkeypatch, version):
+    """Up to 0.5.0, VectorFit scales the field coordinates differently."""
+    fake = types.SimpleNamespace(__version__=version)
     monkeypatch.setattr(vectorfit, "_import_vectorfit", lambda: fake)
-    with pytest.raises(ImportError, match="0.5.0"):
+    with pytest.raises(ImportError, match="0.6.0 or newer"):
         va.check_supported()
+
+
+@pytest.mark.parametrize("version", ["0.6.0", "0.10.1", "1.0"])
+def test_check_supported_accepts_newer_versions(monkeypatch, version):
+    fake = types.SimpleNamespace(__version__=version)
+    monkeypatch.setattr(vectorfit, "_import_vectorfit", lambda: fake)
+    va.check_supported()
 
 
 @pytest.mark.parametrize("model", ["2D", "3D"])
@@ -595,7 +601,7 @@ class TestLocalizeWiring:
         self, monkeypatch, movie
     ):
         def unsupported():
-            raise ImportError("needs vectorfit-py 0.5.0")
+            raise ImportError("needs vectorfit-py 0.6.0")
 
         monkeypatch.setattr(va, "check_supported", unsupported)
         monkeypatch.setattr(
@@ -603,7 +609,7 @@ class TestLocalizeWiring:
             "get_spots",
             lambda *args, **kwargs: pytest.fail("spots were cut"),
         )
-        with pytest.raises(ImportError, match="0.5.0"):
+        with pytest.raises(ImportError, match="0.6.0"):
             localize.fit(
                 movie,
                 camera_info={
@@ -867,6 +873,51 @@ class TestWithVectorFit:
                 fd, dmu[..., k], atol=1e-6 * np.abs(dmu[..., k]).max()
             )
 
+    @pytest.mark.parametrize("shape", [(64, 64), (40, 120), (120, 40)])
+    def test_field_coordinates_are_those_of_the_fitter(self, shape):
+        """The fitter gives each spot the Zernike coefficients of
+        ``normalized_fov``, also in a field that is not square."""
+        import vectorfit_py
+
+        params = vectorfit.fit_params(
+            {"Estimate aberrations": True},
+            model="xyz_constaberrations",
+            box=9,
+            pixelsize=100.0,
+            image_shape=shape,
+        )
+        orders = np.array(params.InitialAberrationOrders, dtype=np.float64)
+        # three corners and the center of the frame
+        roi = vectorfit.box_centers(
+            pd.DataFrame(
+                {
+                    "x": [0, 0, shape[1] - 1, shape[1] / 2],
+                    "y": [0, shape[0] - 1, 0, shape[0] / 2],
+                }
+            )
+        )
+        theta = np.zeros((4, 5 + len(orders)))
+        theta[:, :2] = [[0, 0], [30, -20], [-40, 10], [5, 5]]
+        theta[:, 3:5] = [1000.0, 10.0]
+        fov = va.normalized_fov(roi, theta[:, :2], 100.0, shape)
+        gammas = np.arange(1.0, 14.0)
+        fitter = vectorfit_py.Fitter(
+            vectorfit_py.doubleArray4D(np.ones((4, 9, 9, 1))),
+            vectorfit_py.doubleArray2D(roi),
+            params,
+            "cpu",
+        )
+        fitter.set_theta(vectorfit_py.doubleArray2D(theta))
+        fitter.update_zernike_coefficients(
+            vectorfit_py.doubleArray1D(gammas),
+            vectorfit._aberrations(vectorfit_py, orders),
+        )
+        np.testing.assert_allclose(
+            np.array(fitter.theta())[:, 5:],
+            va.zernike_jacobian(vectorfit_py, fov, orders) @ gammas,
+            atol=1e-9,
+        )
+
     def test_set_theta_checks_the_shape(self):
         import vectorfit_py
 
@@ -902,7 +953,8 @@ class TestWithVectorFit:
         )
 
     @pytest.mark.slow
-    def test_recovers_field_dependent_aberrations_3d(self):
+    @pytest.mark.parametrize("shape", [(512, 512), (300, 900)])
+    def test_recovers_field_dependent_aberrations_3d(self, shape):
         import vectorfit_py
 
         rng = np.random.default_rng(0)
@@ -910,14 +962,14 @@ class TestWithVectorFit:
         true[4:] = [70.0, 10.0, 15.0, -10.0, 8.0, 20.0, -15.0, 10.0, -15.0]
         parameters = {"Fit model": "3D", "Estimate aberrations": True}
         spots, roi, *_ = _simulate(
-            vectorfit_py, parameters, true, 1500, 11, 100.0, (512, 512), rng
+            vectorfit_py, parameters, true, 1500, 11, 100.0, shape, rng
         )
         estimate = va.estimate_aberrations(
             spots,
             roi,
             parameters=parameters,
             pixelsize=100.0,
-            image_shape=(512, 512),
+            image_shape=shape,
             n_spots=600,
             n_threads=8,
         )

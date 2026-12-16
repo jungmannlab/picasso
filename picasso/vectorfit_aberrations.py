@@ -56,6 +56,7 @@ https://doi.org/10.1364/OPTICA.560721
 
 from __future__ import annotations
 
+import re
 from typing import Callable, Literal
 
 import numpy as np
@@ -103,6 +104,11 @@ INITIAL_LEVEL = 1.0
 INITIAL_ASTIGMATISM_3D = 150.0
 INITIAL_ASTIGMATISM_2D = 50.0
 MAX_CANDIDATES = 100_000
+
+#: Oldest VectorFit version the estimation works with: the first that
+#: scales the field coordinates as :func:`normalized_fov` does. With an
+#: older one, the estimate would be wrong in a field that is not square.
+MIN_VERSION = (0, 6, 0)
 
 #: Fewest spots an estimation accepts: 9 gammas are fitted.
 MIN_SPOTS = 50
@@ -239,8 +245,11 @@ def normalized_fov(
     pixelsize: float,
     image_shape: tuple[int, int],
 ) -> np.ndarray:
-    """Normalized field coordinates in [-1, 1] of fitted spots, as
-    VectorFit computes them (``Fitter::get_normalized_fov_coordinates``).
+    """Normalized field coordinates of fitted spots, as VectorFit
+    computes them (``Fitter::get_normalized_fov_coordinates``): centered
+    on the field of view, both axes scaled by its longest side, which
+    spans [-1, 1]. Scaling each axis by its own side would stretch a
+    field that is not square, which the model cannot describe.
 
     Parameters
     ----------
@@ -261,7 +270,7 @@ def normalized_fov(
         ``(2, n)``.
     """
     size = np.asarray(image_shape, dtype=np.float64)[:, None] * pixelsize
-    return (roi * pixelsize + positions.T) * 2.0 / size - 1.0
+    return ((roi * pixelsize + positions.T) * 2.0 - size) / size.max()
 
 
 def zernike_jacobian(
@@ -482,18 +491,14 @@ def spots_per_global_update(n_spots: int) -> int:
 
 
 def check_supported() -> None:
-    """Raise an ImportError if VectorFit is missing or its bindings cannot
-    evaluate the model at given parameters (``Fitter.evaluate``), which
-    the estimation needs."""
-    vectorfit_py = vectorfit._import_vectorfit()
-    if not all(
-        hasattr(vectorfit_py.Fitter, name)
-        for name in ("evaluate", "set_theta")
-    ) or not hasattr(vectorfit_py, "doubleView5D"):
+    """Raise an ImportError if VectorFit is missing or older than
+    ``MIN_VERSION``, which the estimation needs."""
+    version = str(vectorfit._import_vectorfit().__version__)
+    if tuple(int(_) for _ in re.findall(r"\d+", version)[:3]) < MIN_VERSION:
         raise ImportError(
-            "Estimating aberrations needs a VectorFit version with "
-            "Fitter.evaluate and Fitter.set_theta (vectorfit-py 0.5.0 or "
-            f"newer); the installed one is {vectorfit_py.__version__}."
+            "Estimating aberrations needs vectorfit-py "
+            f"{'.'.join(map(str, MIN_VERSION))} or newer; the installed one "
+            f"is {version}."
         )
 
 
@@ -596,7 +601,7 @@ def estimate_aberrations(
     ValueError
         If there are fewer than ``MIN_SPOTS`` spots.
     ImportError
-        If the VectorFit bindings lack ``Fitter.evaluate``.
+        If VectorFit is older than ``MIN_VERSION``.
     RuntimeError
         If ``use_gpu`` but VectorFit cannot fit on the GPU.
     """

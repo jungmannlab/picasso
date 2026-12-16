@@ -4778,9 +4778,6 @@ def fit(
         - "NA": numerical aperture, default 1.5;
         - "Refractive index medium", "Refractive index cover slip",
           "Refractive index immersion": defaults 1.406, 1.525, 1.515;
-        - "Refractive index immersion (nominal)": of the immersion fluid
-          the objective is designed for (e.g. 1.52 for an oil objective
-          used with water), default None, i.e. the immersion index;
         - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
           "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1),
           "Spherical aberration" (Z_4^0): fixed primary aberrations in

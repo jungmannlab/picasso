@@ -248,7 +248,6 @@
   "--vf-model",
   "--vf-n-coverslip",
   "--vf-n-immersion",
-  "--vf-n-immersion-nominal",
   "--vf-n-medium",
   "--vf-na",
   "--vf-oblique-astigmatism",

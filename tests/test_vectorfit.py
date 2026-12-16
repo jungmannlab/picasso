@@ -1171,11 +1171,8 @@ class TestCommandLine:
             flag = next((_ for _ in action.option_strings if _ in flags), None)
             if flag is None:
                 continue
-            default = vectorfit.DEFAULT_PARAMETERS[flags[flag]]
-            if default is None:  # the nominal immersion index
-                assert "(default: --vf-n-immersion)" in action.help
-                continue
             stated = re.search(r"default (\S+)\)", action.help).group(1)
+            default = vectorfit.DEFAULT_PARAMETERS[flags[flag]]
             if isinstance(default, str):
                 assert stated == default
             else:
@@ -1461,7 +1458,6 @@ class TestGui:
             "Refractive index medium": 1.33,
             "Refractive index cover slip": 1.52,
             "Refractive index immersion": 1.33,
-            "Refractive index immersion (nominal)": 1.52,
             "Vertical astigmatism": -60.5,
             "Oblique astigmatism": 30.0,
             "Horizontal coma": -12.0,
@@ -1605,7 +1601,8 @@ class TestFit:
         assert params.Lambda == pytest.approx(600)
         assert params.Mx == params.My == 9
         assert params.NPupil == vectorfit.N_PUPIL[9]
-        assert (params.imgSizeY, params.imgSizeX) == (40, 50)
+        # VectorFit's x is the first axis of the frame
+        assert (params.imgSizeX, params.imgSizeY) == (40, 50)
         assert params.PixelSizeX == params.PixelSizeY == PIXELSIZE
         assert params.Tollim == pytest.approx(1e-4)
         assert params.NiterMax == 12
@@ -1902,92 +1899,6 @@ class TestFit:
         # and the console says so, as Vermeer does
         printed = capsys.readouterr().out
         assert f"VectorFit discarded {n_outliers:,} outliers" in printed
-
-
-# ---------------------------------------------------------------------------
-# Nominal refractive index of the immersion fluid
-# ---------------------------------------------------------------------------
-
-NOMINAL = "Refractive index immersion (nominal)"
-
-
-class TestNominalImmersion:
-    def test_default_is_the_immersion_index(self):
-        assert vectorfit.DEFAULT_PARAMETERS[NOMINAL] is None
-        assert vectorfit.parameters_with_defaults(None)[NOMINAL] is None
-
-    def test_value_passes(self):
-        parameters = vectorfit.parameters_with_defaults({NOMINAL: 1.52})
-        assert parameters[NOMINAL] == 1.52
-
-    @pytest.mark.parametrize("value", [0, -1.5, True, "1.52"])
-    def test_invalid_value_is_rejected(self, value):
-        with pytest.raises(ValueError, match="nominal"):
-            vectorfit.parameters_with_defaults({NOMINAL: value})
-
-    @requires_vectorfit
-    def test_fit_params_follow_the_immersion_index_by_default(self):
-        params = vectorfit.fit_params(
-            {"Refractive index immersion": 1.33},
-            box=BOX,
-            pixelsize=PIXELSIZE,
-            image_shape=(32, 32),
-        )
-        assert params.RefImm == pytest.approx(1.33)
-        assert params.RefImmNom == pytest.approx(1.33)
-
-    @requires_vectorfit
-    def test_fit_params_take_the_nominal_index(self):
-        """E.g. an oil objective used with water."""
-        params = vectorfit.fit_params(
-            {"Refractive index immersion": 1.33, NOMINAL: 1.52},
-            box=BOX,
-            pixelsize=PIXELSIZE,
-            image_shape=(32, 32),
-        )
-        assert params.RefImm == pytest.approx(1.33)
-        assert params.RefImmNom == pytest.approx(1.52)
-
-    def test_command_line(self):
-        from picasso import __main__ as cli
-
-        parser = argparse.ArgumentParser()
-        cli._add_vectorfit_args(parser)
-        given = cli._vectorfit_parameters_from_args(
-            parser.parse_args(["--vf-n-immersion-nominal", "1.52"])
-        )
-        assert given[NOMINAL] == 1.52
-        default = cli._vectorfit_parameters_from_args(parser.parse_args([]))
-        assert NOMINAL not in default
-
-    @pytest.mark.gui
-    def test_gui_same_as_immersion(self, monkeypatch, qt_offscreen):
-        from PyQt6 import QtWidgets
-        from picasso.gui import localize as localize_gui
-
-        monkeypatch.setattr(vectorfit, "VECTORFIT_AVAILABLE", True)
-
-        class _StubWindow(QtWidgets.QMainWindow):
-            movie = None
-
-            def draw_frame(self):
-                pass
-
-        dialog = localize_gui.ParametersDialog(_StubWindow())
-        try:
-            spinbox = dialog.vectorfit_nominal_immersion
-            assert spinbox.text() == "Same as immersion"
-            assert dialog.vectorfit_parameters()[NOMINAL] is None
-            dialog.set_vectorfit_parameters({NOMINAL: 1.52})
-            assert dialog.vectorfit_parameters()[NOMINAL] == 1.52
-            dialog.set_vectorfit_parameters({NOMINAL: None})
-            assert dialog.vectorfit_parameters()[NOMINAL] is None
-            assert spinbox.text() == "Same as immersion"
-            # one step up from "Same as immersion" is a real index, 1.0 (air)
-            spinbox.stepBy(1)
-            assert dialog.vectorfit_parameters()[NOMINAL] == pytest.approx(1.0)
-        finally:
-            dialog.deleteLater()
 
 
 # ---------------------------------------------------------------------------

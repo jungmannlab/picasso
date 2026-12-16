@@ -5548,9 +5548,6 @@ class ParametersDialog(lib.Dialog):
     ROI_URL = docs_url("localize/identification.html#localize-rois")
     SPLINE_URL = docs_url("localize/spline.html#localize-spline")
     VECTORFIT_URL = docs_url("localize/vectorfit.html#localize-vectorfit")
-    #: Value of the nominal immersion index spin box that stands for "the
-    #: immersion index" (None), shown as "Same as immersion".
-    VECTORFIT_SAME_AS_IMMERSION = 0.99
     #: Choices of the VectorFit Aberrations drop-down; the second one sets
     #: "Estimate aberrations".
     VECTORFIT_ABERRATION_MODES = (
@@ -6901,35 +6898,6 @@ class ParametersDialog(lib.Dialog):
         for key, text, (low, high), decimals, step, tip in spinboxes:
             if key not in vectorfit._PRIMARY_ABERRATIONS:
                 add_spinbox(key, text, low, high, decimals, step, tip)
-        # the nominal immersion index; its lowest value stands for "the
-        # immersion index" (None)
-        nominal_tip = (
-            "Refractive index of the immersion fluid the objective is\n"
-            "designed for, e.g. 1.52 for an oil objective used with water.\n"
-            "Same as immersion (the default): the objective is used with\n"
-            "the immersion fluid it is designed for."
-        )
-        nominal_label = QtWidgets.QLabel(
-            "Refractive index immersion (nominal):"
-        )
-        nominal_label.setToolTip(nominal_tip)
-        self.vectorfit_nominal_immersion = QtWidgets.QDoubleSpinBox()
-        # 0.99 stands for "Same as immersion"; real indices from 1 (air)
-        self.vectorfit_nominal_immersion.setRange(
-            self.VECTORFIT_SAME_AS_IMMERSION, 3
-        )
-        self.vectorfit_nominal_immersion.setDecimals(3)
-        self.vectorfit_nominal_immersion.setSingleStep(0.01)
-        self.vectorfit_nominal_immersion.setSpecialValueText(
-            "Same as immersion"
-        )
-        self.vectorfit_nominal_immersion.setToolTip(nominal_tip)
-        self._set_vectorfit_nominal_immersion(
-            defaults["Refractive index immersion (nominal)"]
-        )
-        vectorfit_grid.addWidget(nominal_label, row, 0)
-        vectorfit_grid.addWidget(self.vectorfit_nominal_immersion, row, 1)
-        row += 1
 
         # aberrations: set by hand, or estimated from the data (VectorFit's
         # nodal aberration theory estimation), see update_vectorfit_estimate
@@ -7646,10 +7614,6 @@ class ParametersDialog(lib.Dialog):
         parameters = {"Fit model": self.vectorfit_model.currentText()}
         for key, spinbox in self.vectorfit_spinboxes.items():
             parameters[key] = spinbox.value()
-        nominal = self.vectorfit_nominal_immersion.value()
-        parameters["Refractive index immersion (nominal)"] = (
-            None if nominal == self.VECTORFIT_SAME_AS_IMMERSION else nominal
-        )
         parameters["Discard outliers"] = (
             self.vectorfit_outliers_checkbox.isChecked()
         )
@@ -7687,9 +7651,6 @@ class ParametersDialog(lib.Dialog):
         # the aberrations first: they decide whether 3D can be selected
         for key, spinbox in self.vectorfit_spinboxes.items():
             spinbox.setValue(parameters[key])
-        self._set_vectorfit_nominal_immersion(
-            parameters["Refractive index immersion (nominal)"]
-        )
         self.vectorfit_aberrations.setCurrentIndex(
             int(parameters["Estimate aberrations"])
         )
@@ -7715,13 +7676,6 @@ class ParametersDialog(lib.Dialog):
             parameters["Mirror z after fitting"]
         )
         self.update_vectorfit_mirror_z()
-
-    def _set_vectorfit_nominal_immersion(self, value: float | None) -> None:
-        """Show the nominal immersion index, None as "Same as
-        immersion"."""
-        self.vectorfit_nominal_immersion.setValue(
-            self.VECTORFIT_SAME_AS_IMMERSION if value is None else value
-        )
 
     def update_vectorfit_mirror_z(self, _text: str = "") -> None:
         """Enable "Mirror z after fitting" only for the 3D model."""

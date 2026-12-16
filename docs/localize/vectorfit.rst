@@ -13,7 +13,7 @@ Theory
 **Vectorial model.** At high numerical aperture, the scalar (and Gaussian) approximations of the PSF break down: the polarization of the emitted light and the refraction at the interfaces between sample medium, cover slip and immersion fluid shape the spot. The vectorial model propagates the field of the emitter, a freely rotating dipole, through the objective's pupil and images it onto the camera. It depends on:
 
 - the numerical aperture and the emission wavelength,
-- the refractive indices of the medium, the cover slip and the immersion fluid, and that of the immersion fluid the objective is designed for (the *nominal* immersion index, the same as the immersion fluid's unless the objective is used with another fluid),
+- the refractive indices of the medium, the cover slip and the immersion fluid,
 - the camera pixel size and the fit box size,
 - the aberrations of the system, described in the pupil by Zernike modes.
 
@@ -51,7 +51,7 @@ VectorFit runs on the CPU and is an optional dependency:
 
    pip install picassosr[vectorfit]
 
-Picasso needs VectorFit 0.5.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
+Picasso needs VectorFit 0.6.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
 
 .. _localize-vectorfit-gpu:
 
@@ -76,7 +76,7 @@ Picasso checks the driver and the GPU before fitting, because VectorFit's GPU bu
 1. Identify the spots as usual (see :ref:`localize-identification`). The **box size** must be one VectorFit supports: an odd size from 5 to 21, or 27.
 2. Make sure the **pixel size** of the camera is right: the model is computed in nm.
 3. Open ``Analyze`` > ``Parameters`` and set **Model** to ``Vectorial PSF (VectorFit)``; it is listed only where VectorFit is installed. There is no optimizer to choose. Tick **Use GPU** to fit on the GPU (see above).
-4. In the **Vectorial PSF (VectorFit)** box, set the **Fit model** (``2D`` or ``3D``), the emission wavelength, the NA and the three refractive indices of your setup. If the objective is used with another immersion fluid than the one it is designed for (e.g. an oil objective with water), set the index of the fluid it is designed for as **Refractive index immersion (nominal)**; by default it is the same as the immersion fluid's.
+4. In the **Vectorial PSF (VectorFit)** box, set the **Fit model** (``2D`` or ``3D``), the emission wavelength, the NA and the three refractive indices of your setup.
 5. Choose how the aberrations are set with **Aberrations**: ``Define aberrations manually`` (below) or ``Estimate field-dependent aberrations`` (see :ref:`localize-vectorfit-estimate`), which shows the settings of the estimation instead of the aberrations. When defining them manually, set the aberrations you know. For 3D imaging with a cylindrical lens, enter its astigmatism. The ``3D`` fit model can only be selected once the vertical or oblique astigmatism or the spherical aberration is set: an aberration-free PSF is symmetric about focus, so ``z`` above and below focus cannot be told apart. Coma alone does not help, as it only mirrors the spot sideways. The command line and the Python API stop with an error if ``3D`` is asked for without one of these aberrations. When the aberrations are estimated from the data, ``3D`` needs none of them.
 6. Run ``Analyze`` > ``Localize (Identify & Fit)`` (or ``Fit`` for already-identified spots).
 
@@ -96,7 +96,7 @@ In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``
              --vf-model 3D --vf-wavelength 670 --vf-na 1.49 \
              --vf-vertical-astigmatism 80
 
-      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``, ``--vf-n-immersion-nominal``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-mirror-z`` multiplies ``z`` by −1 (see :ref:`localize-vectorfit-z-sign`). ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
+      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-mirror-z`` multiplies ``z`` by −1 (see :ref:`localize-vectorfit-z-sign`). ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
 
    .. tab-item:: Python
 
@@ -159,4 +159,4 @@ The fits of the spots during the estimation use the **Convergence criterion** an
 
 **Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. The estimated vertical astigmatism is kept positive: of the two equally good solutions (see :ref:`localize-vectorfit-z-sign`), this picks one, and so the orientation of ``z``. If it is upside down for your setup, tick **Mirror z after fitting**.
 
-**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, from −1 to 1: ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.
+**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, zero at the center of the field of view and scaled by its longest side, which spans −1 to 1 (a shorter side spans less): ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.

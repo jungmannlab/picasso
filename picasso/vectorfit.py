@@ -106,9 +106,6 @@ _MODELS = {"2D": "xy_constaberrations", "3D": "xyz_constaberrations"}
 #: - "Refractive index medium", "Refractive index cover slip",
 #:   "Refractive index immersion": of the sample medium, the cover slip
 #:   and the immersion fluid.
-#: - "Refractive index immersion (nominal)": of the immersion fluid the
-#:   objective is designed for (e.g. 1.52 for an oil objective used with
-#:   water); None, the default, takes "Refractive index immersion".
 #: - "Vertical astigmatism" (Z_2^2), "Oblique astigmatism" (Z_2^-2),
 #:   "Horizontal coma" (Z_3^1), "Vertical coma" (Z_3^-1), "Spherical
 #:   aberration" (Z_4^0): fixed primary aberrations (nm).
@@ -145,7 +142,6 @@ DEFAULT_PARAMETERS = {
     "Refractive index medium": 1.406,
     "Refractive index cover slip": 1.525,
     "Refractive index immersion": 1.515,
-    "Refractive index immersion (nominal)": None,
     "Vertical astigmatism": 0.0,
     "Oblique astigmatism": 0.0,
     "Horizontal coma": 0.0,
@@ -182,9 +178,10 @@ _N_LEGENDRE = 13
 
 #: What each of VectorFit's Legendre coefficients ("gammas") describes:
 #: the Zernike aberration it contributes to and how that varies over the
-#: normalized field coordinates (x, y in [-1, 1]; VectorFit's x is the
-#: first axis of the frame, i.e. Picasso's y). Constant ones are the
-#: average aberration over the field of view.
+#: normalized field coordinates (x, y; the longest side of the field of
+#: view spans [-1, 1], see ``vectorfit_aberrations.normalized_fov``;
+#: VectorFit's x is the first axis of the frame, i.e. Picasso's y).
+#: Constant ones are the average aberration over the field of view.
 LEGENDRE_LABELS = (
     "Defocus",
     "Defocus, linear in x",
@@ -553,18 +550,6 @@ def parameters_with_defaults(parameters: dict | None = None) -> dict:
     ):
         if not parameters[key] > 0:
             raise ValueError(f"VectorFit '{key}' must be positive.")
-    nominal = parameters["Refractive index immersion (nominal)"]
-    if nominal is not None:
-        if (
-            isinstance(nominal, bool)
-            or not isinstance(nominal, numbers.Real)
-            or not nominal > 0
-        ):
-            raise ValueError(
-                "VectorFit 'Refractive index immersion (nominal)' must be "
-                "positive, or None for the immersion index."
-            )
-        parameters["Refractive index immersion (nominal)"] = float(nominal)
     if not isinstance(parameters["Mirror z after fitting"], (bool, np.bool_)):
         raise ValueError(
             "VectorFit 'Mirror z after fitting' must be True or False."
@@ -711,15 +696,15 @@ def fit_params(
             _MODELS[parameters["Fit model"]] if model is None else model
         )
     )
-    params.imgSizeY, params.imgSizeX = (int(_) for _ in image_shape)
+    # VectorFit's x is the first axis of the frame (see ``box_centers``)
+    params.imgSizeX, params.imgSizeY = (int(_) for _ in image_shape)
 
     # optics
     params.NA = parameters["NA"]
     params.RefMed = parameters["Refractive index medium"]
     params.RefCov = parameters["Refractive index cover slip"]
     params.RefImm = parameters["Refractive index immersion"]
-    nominal = parameters["Refractive index immersion (nominal)"]
-    params.RefImmNom = params.RefImm if nominal is None else nominal
+    params.RefImmNom = params.RefImm
     params.Depth = 0
     params.Lambda = parameters["Wavelength"]
     params.PupilSize = params.NA / params.Lambda
