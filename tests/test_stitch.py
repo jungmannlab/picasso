@@ -385,12 +385,12 @@ class TestHelpers:
         # the test data: a larger stage X lies left, a larger Y above
         assert (
             stitch.describe_orientation("-x, -y")
-            == "stage X -> left, stage Y -> up"
+            == "stage X → left, stage Y → up"
         )
         # swapped axes: the stage X axis runs along the image y axis
         assert (
             stitch.describe_orientation("-y, x")
-            == "stage X -> down, stage Y -> left"
+            == "stage X → down, stage Y → left"
         )
         descriptions = {
             stitch.describe_orientation(key) for key in stitch.ORIENTATIONS

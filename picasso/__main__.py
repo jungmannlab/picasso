@@ -2328,10 +2328,12 @@ def _print_stitch_report(report: dict, paths: list[str]) -> None:
         for i in (i for i, tile in enumerate(tiles) if tile == t):
             print(f"    {paths[i]}")
     if report["orientation"] is not None:
+        # no arrows: Windows encodes redirected output as, e.g., cp1252,
+        # which has none
+        description = stitch.describe_orientation(report["orientation"])
         print(
-            f"Stage orientation: {report['orientation']} ("
-            + stitch.describe_orientation(report["orientation"])
-            + ")"
+            f"Stage orientation: {report['orientation']} "
+            f"({description.replace('→', '->')})"
         )
     print("Overlaps:")
     for pair in report["pairs"]:
