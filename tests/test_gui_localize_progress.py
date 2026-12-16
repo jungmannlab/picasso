@@ -382,7 +382,11 @@ def test_aborting_an_avg_fit_leaves_the_window_usable(
                 if abort and label == "Fitting spots":
                     window.abort()
 
-            worker.phaseStarted.connect(on_phase)
+            # called in the worker's thread: a queued call could come only
+            # after the few spots are fitted
+            worker.phaseStarted.connect(
+                on_phase, QtCore.Qt.ConnectionType.DirectConnection
+            )
             worker.aborted.connect(lambda: events.update(aborted=True))
             worker.failed.connect(
                 lambda message: events.update(failed=message)
