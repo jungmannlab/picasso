@@ -114,14 +114,14 @@ formats = [
 # Vectorial PSF fitting ('vectorfit' fit method) with the VectorFit
 # library, CPU build.
 vectorfit = [
-    "vectorfit-py>=0.5.0",
+    "vectorfit-py>=0.6.0",
 ]
 # The same on the GPU ('vectorfit-gpu' fit method), with VectorFit's CUDA
 # build. Both builds install the same module, so install one or the other.
 # Built with CUDA 12: needs an NVIDIA driver 525+ and a GPU of compute
 # capability >= 6.0.
 vectorfit-gpu = [
-    "vectorfit-py-cu12>=0.5.0",
+    "vectorfit-py-cu12>=0.6.0",
 ]
 # Not for general use: the installer* extras exist only to build the
 # one-click installers, where every version is pinned exactly so the frozen
@@ -167,7 +167,7 @@ installer_base = [
 installer = [
     "picassosr[installer_base]",
     # VectorFit's CPU build. No macOS wheels.
-    "vectorfit-py==0.5.0; sys_platform=='win32' or sys_platform=='linux'",
+    "vectorfit-py==0.6.0; sys_platform=='win32' or sys_platform=='linux'",
 ]
 # CUDA 12 build (create_installer_windows_cuda12.bat): the CPU installer
 # plus the CUDA 12 runtime (GPU rendering via wgpu is in all builds; this
@@ -183,8 +183,9 @@ installer_cuda12 = [
     "cuda-bindings==12.9.9",
     "cuda-core==1.2.1",
     "cuda-pathfinder==1.8.2",
-    "vectorfit-py-cu12==0.5.0; sys_platform=='win32'",
+    "vectorfit-py-cu12==0.6.0; sys_platform=='win32'",
 ]
+
 [project.urls]
 Homepage = "https://picassosr.readthedocs.io/en/latest/"
 Documentation = "https://picassosr.readthedocs.io/en/latest/"

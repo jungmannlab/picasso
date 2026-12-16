@@ -57,6 +57,7 @@ https://doi.org/10.1364/OPTICA.560721
 from __future__ import annotations
 
 import os
+import re
 from typing import Callable, Literal
 
 import numpy as np
@@ -105,6 +106,11 @@ INITIAL_ASTIGMATISM_3D = 150.0
 INITIAL_ASTIGMATISM_2D = 50.0
 MAX_CANDIDATES = 100_000
 
+#: Oldest VectorFit version the estimation works with: the first that
+#: scales the field coordinates as :func:`normalized_fov` does. With an
+#: older one, the estimate would be wrong in a field that is not square.
+MIN_VERSION = (0, 6, 0)
+
 #: Fewest spots an estimation accepts: 9 gammas are fitted.
 MIN_SPOTS = 50
 
@@ -124,7 +130,7 @@ _AZIMUTHAL_ORDER = np.array([0, 0, 0, 0, 2, -2, 2, 2, 2, 1, -1, 1, 0])
 SYMMETRY = np.where(_AZIMUTHAL_ORDER % 2 == 0, -1.0, 1.0)
 
 #: Sum of the squared NAT weights of each gamma, so that the RMS
-#: aberration over the field of view is ``sqrt(sum(MULTIPLEX *
+#: aberration over a square field of view is ``sqrt(sum(MULTIPLEX *
 #: gammas**2))`` (``params.multiplex_factors``).
 MULTIPLEX = np.array(
     [1, 1, 1, 2, 1, 1, 2, 2, 1.4, 1, 1, 2, 1], dtype=np.float64
@@ -157,8 +163,8 @@ PLOT_GRID_SIZE = 50
 
 
 def system_aberration(gammas: np.ndarray, wavelength: float) -> float:
-    """RMS aberration over the field of view (mlambda) of ``gammas``
-    (nm), see ``MULTIPLEX``."""
+    """RMS aberration over a square field of view (mlambda) of
+    ``gammas`` (nm), see ``MULTIPLEX``."""
     gammas = np.asarray(gammas, dtype=np.float64)
     return float(np.sqrt(np.sum(MULTIPLEX * gammas**2)) * 1e3 / wavelength)
 
@@ -260,8 +266,11 @@ def normalized_fov(
     pixelsize: float,
     image_shape: tuple[int, int],
 ) -> np.ndarray:
-    """Normalized field coordinates in [-1, 1] of fitted spots, as
-    VectorFit computes them (``Fitter::get_normalized_fov_coordinates``).
+    """Normalized field coordinates of fitted spots, as VectorFit
+    computes them (``Fitter::get_normalized_fov_coordinates``): centered
+    on the field of view, both axes scaled by its longest side, which
+    spans [-1, 1]. Scaling each axis by its own side would stretch a
+    field that is not square, which the model cannot describe.
 
     Parameters
     ----------
@@ -282,7 +291,7 @@ def normalized_fov(
         ``(2, n)``.
     """
     size = np.asarray(image_shape, dtype=np.float64)[:, None] * pixelsize
-    return (roi * pixelsize + positions.T) * 2.0 / size - 1.0
+    return ((roi * pixelsize + positions.T) * 2.0 - size) / size.max()
 
 
 def zernike_jacobian(
@@ -542,10 +551,15 @@ def zernike_surfaces(
     if gammas.shape != (N_GAMMAS,):
         raise ValueError(f"gammas must be {N_GAMMAS} Legendre coefficients.")
     vectorfit_py = vectorfit._import_vectorfit()
-    normalized = np.linspace(-1.0, 1.0, grid_size)
+    size = np.asarray(image_shape, dtype=np.float64) * pixelsize * 1e-3
+    extent = size / size.max()  # the longest side spans [-1, 1]
     # VectorFit's first field coordinate runs along the height (Picasso's
     # y), see ``normalized_fov``
-    fov_y, fov_x = np.meshgrid(normalized, normalized, indexing="ij")
+    fov_y, fov_x = np.meshgrid(
+        np.linspace(-extent[0], extent[0], grid_size),
+        np.linspace(-extent[1], extent[1], grid_size),
+        indexing="ij",
+    )
     orders = np.array(
         [(radial, azimuthal, 0.0) for radial, azimuthal in MODEL_ZERNIKES]
     )
@@ -558,9 +572,8 @@ def zernike_surfaces(
         )
     )
     coefficients = coefficients * 1e3 / wavelength
-    size = np.asarray(image_shape, dtype=np.float64) * pixelsize * 1e-3
-    x = (fov_x + 1.0) / 2.0 * size[1]
-    y = (fov_y + 1.0) / 2.0 * size[0]
+    x = (fov_x * size.max() + size[1]) / 2.0
+    y = (fov_y * size.max() + size[0]) / 2.0
     surfaces = {
         zernike: coefficients[:, i].reshape(fov_x.shape)
         for i, zernike in enumerate(MODEL_ZERNIKES)
@@ -635,9 +648,11 @@ def plot_aberrations(
         axes.set_ylabel("y (µm)")
         axes.set_zlabel("Zernike coefficient (mλ)")
         axes.set_title(f"{name}\n$A_{{{radial},{azimuthal}}}$")
+    # from the surfaces: ``system_aberration`` averages over a square field
+    rms = np.sqrt(sum(np.mean(surface**2) for surface in surfaces.values()))
     figure.suptitle(
         "Estimated aberrations (VectorFit): RMS over the field of view "
-        f"{system_aberration(gammas, wavelength):.0f} mλ"
+        f"{rms:.0f} mλ"
     )
     figure.subplots_adjust(left=0.02, right=0.97, bottom=0.05, top=0.82)
     path = os.fspath(path)
@@ -688,18 +703,14 @@ def plot_estimated_aberrations(
 
 
 def check_supported() -> None:
-    """Raise an ImportError if VectorFit is missing or its bindings cannot
-    evaluate the model at given parameters (``Fitter.evaluate``), which
-    the estimation needs."""
-    vectorfit_py = vectorfit._import_vectorfit()
-    if not all(
-        hasattr(vectorfit_py.Fitter, name)
-        for name in ("evaluate", "set_theta")
-    ) or not hasattr(vectorfit_py, "doubleView5D"):
+    """Raise an ImportError if VectorFit is missing or older than
+    ``MIN_VERSION``, which the estimation needs."""
+    version = str(vectorfit._import_vectorfit().__version__)
+    if tuple(int(_) for _ in re.findall(r"\d+", version)[:3]) < MIN_VERSION:
         raise ImportError(
-            "Estimating aberrations needs a VectorFit version with "
-            "Fitter.evaluate and Fitter.set_theta (vectorfit-py 0.5.0 or "
-            f"newer); the installed one is {vectorfit_py.__version__}."
+            "Estimating aberrations needs vectorfit-py "
+            f"{'.'.join(map(str, MIN_VERSION))} or newer; the installed one "
+            f"is {version}."
         )
 
 
@@ -807,7 +818,7 @@ def estimate_aberrations(
     ValueError
         If there are fewer than ``MIN_SPOTS`` spots.
     ImportError
-        If the VectorFit bindings lack ``Fitter.evaluate``.
+        If VectorFit is older than ``MIN_VERSION``.
     RuntimeError
         If ``use_gpu`` but VectorFit cannot fit on the GPU.
     """

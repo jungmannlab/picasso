@@ -2668,7 +2668,6 @@ _VECTORFIT_ARGS = {
     "vf_n_medium": "Refractive index medium",
     "vf_n_coverslip": "Refractive index cover slip",
     "vf_n_immersion": "Refractive index immersion",
-    "vf_n_immersion_nominal": "Refractive index immersion (nominal)",
     "vf_vertical_astigmatism": "Vertical astigmatism",
     "vf_oblique_astigmatism": "Oblique astigmatism",
     "vf_horizontal_coma": "Horizontal coma",
@@ -2701,12 +2700,6 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
         (
             "--vf-n-immersion",
             "refractive index of the immersion fluid (default 1.515)",
-        ),
-        (
-            "--vf-n-immersion-nominal",
-            "refractive index of the immersion fluid the objective is "
-            "designed for, e.g. 1.52 for an oil objective used with water "
-            "(default: --vf-n-immersion)",
         ),
         (
             "--vf-vertical-astigmatism",
