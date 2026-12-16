@@ -1,12 +1,11 @@
 REM CUDA 12 edition: the CPU installer plus the CUDA 12 runtime for GPU
 REM (numba.cuda) fitting, with VectorFit's GPU build ('vectorfit-gpu' fit
 REM method, compute capability >= 6.0) in place of its CPU build. Runs on any
-REM CUDA-capable NVIDIA GPU with a driver for CUDA 12 (R525+).
-REM create_installer_windows_cuda13.bat builds the CUDA 13 edition; keep the
-REM two scripts in step. The edition's name (-CUDA12) is how the in-app
-REM updater (picasso/updater.py, find_installer) tells the two apart in a
-REM release, so keep "CUDA12" in the file names. The smoke test does not use
-REM the GPU: check the GPU (numba.cuda and VectorFit GPU) fitting on a PC
+REM CUDA-capable NVIDIA GPU with a driver for CUDA 12 or newer (R525+), so no
+REM CUDA 13 edition is needed. The edition's name (-CUDA12) is how the in-app
+REM updater (picasso/updater.py, find_installer) tells it from the standard
+REM edition in a release, so keep "CUDA12" in the file names. The smoke test
+REM does not use the GPU: check the GPU (numba.cuda and VectorFit GPU) fitting on a PC
 REM with an NVIDIA GPU before releasing.
 call DEL /F/Q/S build_cuda12 > NUL
 call DEL /F/Q/S dist_cuda12 > NUL
@@ -51,8 +50,8 @@ REM                              bundle the cuda_bindings.libs / cuda_core.libs
 REM                              DLLs (delvewheel-vendored msvcp140); without them
 REM                              the app fails with "DLL load failed while
 REM                              importing runtime".
-REM   --hidden-import vectorfit_py : VectorFit (GPU build, as in the CUDA 13
-REM                              installer) is imported dynamically;
+REM   --hidden-import vectorfit_py : VectorFit (GPU build) is imported
+REM                              dynamically;
 REM                              hook-vectorfit_py.py adds its extension,
 REM                              metadata and vectorfit_py_cu12.libs DLLs.
 REM Note: numba-cuda redirects "numba.cuda" to its own target via a

@@ -649,10 +649,10 @@ def _app_bundle() -> str | None:
 
 def _cuda_edition() -> int:
     """The CUDA version (major) of this edition of the Windows
-    installer: 12 or 13, or 0 for the standard (CPU) edition.
+    installer, e.g., 12, or 0 for the standard (CPU) edition.
 
-    The CUDA editions bundle numba-cuda with NVIDIA's CUDA binding
-    (``cuda-bindings``) of their CUDA version, whose metadata they ship.
+    A CUDA edition bundles numba-cuda with NVIDIA's CUDA binding
+    (``cuda-bindings``) of its CUDA version, whose metadata it ships.
     """
     if importlib.util.find_spec("numba_cuda") is None:
         return 0
@@ -682,8 +682,8 @@ def find_installer(
 
     The assets are recognized by name, as the release scripts in
     ``release/`` name them: "windows" in the Windows installers, with
-    "cuda12" or "cuda13" for the CUDA editions ("cuda" or "gpu" in
-    older releases, both CUDA 12), and "mac" or "apple" in the macOS
+    "cuda12" in the CUDA 12 edition ("cuda" or "gpu" in older
+    releases), and "mac" or "apple" in the macOS
     one. The installer itself is preferred to a zip of it.
 
     Parameters
@@ -694,8 +694,8 @@ def find_installer(
     platform : str, optional
         ``sys.platform`` of the build. Default None, the running one.
     cuda : int, optional
-        The CUDA version (major) of the edition wanted (Windows): 12 or
-        13, or 0 for the standard edition. Default None, the running
+        The CUDA version (major) of the edition wanted (Windows), e.g.
+        12, or 0 for the standard edition. Default None, the running
         edition.
 
     Returns

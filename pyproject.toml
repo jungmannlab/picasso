@@ -185,24 +185,6 @@ installer_cuda12 = [
     "cuda-pathfinder==1.8.2",
     "vectorfit-py-cu12==0.5.0; sys_platform=='win32'",
 ]
-# CUDA 13 build: CUDA fitting with the CUDA 13 runtime, plus VectorFit's
-# GPU build as in installer_cuda12 (its own CUDA 12 runtime runs on CUDA 13
-# drivers too). Needs an NVIDIA driver R580+ and a Turing or newer GPU
-# (compute capability >= 7.5); installer_cuda12 covers older drivers and
-# GPUs. Windows only (create_installer_windows_cuda13.bat).
-installer_cuda13 = [
-    "picassosr[installer_base]",
-    "numba-cuda[cu13]==0.30.2",
-    # pinned for the same reason as in installer_cuda12; cuda-toolkit pins
-    # the exact versions of the nvidia-* runtime wheels it pulls
-    "cuda-bindings==13.5.0",
-    "cuda-core==1.2.2",
-    "cuda-pathfinder==1.8.6",
-    "cuda-toolkit==13.5.0",
-    "nvidia-nvjitlink==13.5.37",
-    "vectorfit-py-cu12==0.5.0; sys_platform=='win32'",
-]
-
 [project.urls]
 Homepage = "https://picassosr.readthedocs.io/en/latest/"
 Documentation = "https://picassosr.readthedocs.io/en/latest/"
