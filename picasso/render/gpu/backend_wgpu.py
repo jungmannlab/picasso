@@ -794,26 +794,37 @@ class WgpuBackend(SplatBackend):
         tiled_layout = device.create_pipeline_layout(
             bind_group_layouts=[self._tiled_group0_layout, self._group1_layout]
         )
-        self._pipelines = {
-            "cs_hist": device.create_compute_pipeline(
-                layout=scatter_layout,
-                compute={"module": scatter_module, "entry_point": "cs_hist"},
-            )
-        }
-        for entry in (
-            "cs_bin_count",
-            "cs_scan",
-            "cs_px_count",
-            "cs_px_scan",
-            "cs_px_tile_scan",
-            "cs_bin_scatter",
-            "cs_gather",
-            "cs_whales",
-        ):
-            self._pipelines[entry] = device.create_compute_pipeline(
-                layout=tiled_layout,
-                compute={"module": tiled_module, "entry_point": entry},
-            )
+        # the driver compiles the shaders here; e.g., Direct3D 12's FXC
+        # compiler rejects cs_gather's barriers in a data-dependent loop
+        try:
+            self._pipelines = {
+                "cs_hist": device.create_compute_pipeline(
+                    layout=scatter_layout,
+                    compute={
+                        "module": scatter_module,
+                        "entry_point": "cs_hist",
+                    },
+                )
+            }
+            for entry in (
+                "cs_bin_count",
+                "cs_scan",
+                "cs_px_count",
+                "cs_px_scan",
+                "cs_px_tile_scan",
+                "cs_bin_scatter",
+                "cs_gather",
+                "cs_whales",
+            ):
+                self._pipelines[entry] = device.create_compute_pipeline(
+                    layout=tiled_layout,
+                    compute={"module": tiled_module, "entry_point": entry},
+                )
+        except Exception as error:
+            device.destroy()
+            raise SplatBackendError(
+                f"shader compilation failed: {error}"
+            ) from error
 
         self._uniforms = device.create_buffer(
             size=_UNIFORM_BYTES,
