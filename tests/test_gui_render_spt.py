@@ -150,13 +150,13 @@ def test_track_in_place(window, qt_offscreen, track_params):
 
 def test_tracking_is_undone(window, qt_offscreen, track_params):
     view = window.view
-    before = view.locs[0]
+    before = view.locs[0].copy()
     n_info = len(view.infos[0])
     _track(window, qt_offscreen)
     tracked = view.locs[0].copy()
     assert view.history.undo_label == "Track particles"
     view.undo()  # File > Undo
-    assert view.locs[0] is before
+    pd.testing.assert_frame_equal(view.locs[0], before)
     assert len(view.infos[0]) == n_info
     assert not spt.is_tracked(view.locs[0], view.infos[0])
     view.redo()

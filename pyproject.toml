@@ -36,7 +36,10 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "PyQt6>=6.10.2,<7",  # prevent backward incompatible changes
+    # <7: prevent backward incompatible changes. PyQt6 6.12.0 and 6.12.1
+    # crash when a dialog that is deleted holds the last reference to its
+    # parent window
+    "PyQt6>=6.10.2,!=6.12.0,!=6.12.1,<7",
     # Qt 6.11.0 and 6.11.1 crash on macOS when they show a cursor drawn
     # from an image, e.g., the busy cursor (QTBUG-147602)
     "PyQt6-Qt6!=6.11.0,!=6.11.1",

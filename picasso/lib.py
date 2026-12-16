@@ -1959,7 +1959,7 @@ def plot_cumulative_exponential_fit(
         r"$Fit: {:.2f}\cdot(1-exp(-t/{:.2f}))+{:.2f}$".format(a, t, c)
     )
     data = data.copy()
-    data.sort_values(inplace=True)
+    data = data.sort_values()
     y = np.arange(1, len(data) + 1)
     ax.semilogx(data, y, label="data")
     ax.semilogx(
@@ -2502,7 +2502,7 @@ def _merge_locs(
             locs["group"] += increment_groups[i]
         locs_list[i] = locs
     locs = concat_locs(locs_list, source_column=source_column)
-    locs.sort_values(by="frame", inplace=True)
+    locs = locs.sort_values(by="frame")
     return locs
 
 

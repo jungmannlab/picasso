@@ -2768,7 +2768,7 @@ def identifications_from_futures(
     # stable sort: frames are processed by racing threads, so rows can
     # arrive in a scheduling-dependent order; a non-stable sort would let
     # that non-determinism leak into the relative order of same-frame spots
-    ids.sort_values(by="frame", kind="stable", inplace=True)
+    ids = ids.sort_values(by="frame", kind="stable")
     return ids
 
 
@@ -2947,7 +2947,7 @@ def _identify_serial(
         progress.set_value(i + 1)
     progress.set_value(N)
     ids = pd.concat(identifications, ignore_index=True)
-    ids.sort_values(by="frame", kind="stable", inplace=True)
+    ids = ids.sort_values(by="frame", kind="stable")
     return ids
 
 
@@ -3719,9 +3719,8 @@ def _picks_to_identifications(
             "n_id": [item[4] for item in data],
         }
     )
-    identifications.sort_values(
+    identifications = identifications.sort_values(
         by="frame",
-        inplace=True,
         kind="quicksort",
     )
     return identifications
@@ -5345,9 +5344,7 @@ def _dispatch_fit_placed(
             return None
         parts.append(locs)
     locs = pd.concat(parts, ignore_index=True)
-    locs.sort_values(
-        by="frame", kind="stable", inplace=True, ignore_index=True
-    )
+    locs = locs.sort_values(by="frame", kind="stable", ignore_index=True)
     return locs
 
 
@@ -6423,9 +6420,9 @@ def locs_from_fits_gauss(
         # the spline path does - a multichannel fit needs every channel's
         # localizations in the same order to pair them up.
         locs["n_id"] = np.asarray(identifications["n_id"]).astype(np.uint32)
-        locs.sort_values(by="n_id", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="n_id", kind="quicksort")
     else:
-        locs.sort_values(by="frame", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="frame", kind="quicksort")
     return locs
 
 
@@ -6866,9 +6863,9 @@ def locs_from_fits_gauss_multichannel(
     locs = pd.DataFrame(_lengths_to_nm(columns, pixelsize))
     if "n_id" in identifications.columns:
         locs["n_id"] = np.asarray(identifications["n_id"]).astype(np.uint32)
-        locs.sort_values(by="n_id", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="n_id", kind="quicksort")
     else:
-        locs.sort_values(by="frame", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="frame", kind="quicksort")
     return locs
 
 
@@ -8260,7 +8257,7 @@ def _locs_from_fits_spline_link_xyz(
         )
     )
     locs = pd.DataFrame(_lengths_to_nm(columns, pixelsize))
-    locs.sort_values(by="frame", kind="quicksort", inplace=True)
+    locs = locs.sort_values(by="frame", kind="quicksort")
     return locs
 
 
@@ -8538,7 +8535,7 @@ def _locs_from_fits_spline(
         )
     )
     locs = pd.DataFrame(_lengths_to_nm(columns, pixelsize))
-    locs.sort_values(by="frame", kind="quicksort", inplace=True)
+    locs = locs.sort_values(by="frame", kind="quicksort")
     if precision._spline_n_channels(calibration) > 1:
         return locs
     return lib.apply_lateral_transforms(locs, calibration)
@@ -10031,7 +10028,7 @@ def _fit_spline_multichannel_ratiometric(
 
     locs = pd.concat(parts) if parts else pd.DataFrame()
     if len(locs):
-        locs.sort_values(by="frame", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="frame", kind="quicksort")
     return locs
 
 

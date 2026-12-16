@@ -508,7 +508,8 @@ def _subpixel_bead_positions(
     off too, which the linked multichannel fit then reads as a constant
     lateral offset between the channels.
     """
-    xy = beads[["x", "y"]].to_numpy(dtype=np.float64)
+    # a copy: it is written to below, and pandas 3 returns read-only views
+    xy = beads[["x", "y"]].to_numpy(dtype=np.float64, copy=True)
     if len(xy) == 0:
         return xy
     bead_x = np.asarray(beads["x"], dtype=np.int64)
