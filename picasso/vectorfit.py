@@ -178,9 +178,10 @@ _N_LEGENDRE = 13
 
 #: What each of VectorFit's Legendre coefficients ("gammas") describes:
 #: the Zernike aberration it contributes to and how that varies over the
-#: normalized field coordinates (x, y in [-1, 1]; VectorFit's x is the
-#: first axis of the frame, i.e. Picasso's y). Constant ones are the
-#: average aberration over the field of view.
+#: normalized field coordinates (x, y; the longest side of the field of
+#: view spans [-1, 1], see ``vectorfit_aberrations.normalized_fov``;
+#: VectorFit's x is the first axis of the frame, i.e. Picasso's y).
+#: Constant ones are the average aberration over the field of view.
 LEGENDRE_LABELS = (
     "Defocus",
     "Defocus, linear in x",
@@ -695,7 +696,8 @@ def fit_params(
             _MODELS[parameters["Fit model"]] if model is None else model
         )
     )
-    params.imgSizeY, params.imgSizeX = (int(_) for _ in image_shape)
+    # VectorFit's x is the first axis of the frame (see ``box_centers``)
+    params.imgSizeX, params.imgSizeY = (int(_) for _ in image_shape)
 
     # optics
     params.NA = parameters["NA"]

@@ -51,7 +51,7 @@ VectorFit runs on the CPU and is an optional dependency:
 
    pip install picassosr[vectorfit]
 
-Picasso needs VectorFit 0.5.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
+Picasso needs VectorFit 0.6.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
 
 .. _localize-vectorfit-gpu:
 
@@ -159,4 +159,4 @@ The fits of the spots during the estimation use the **Convergence criterion** an
 
 **Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. The estimated vertical astigmatism is kept positive: of the two equally good solutions (see :ref:`localize-vectorfit-z-sign`), this picks one, and so the orientation of ``z``. If it is upside down for your setup, tick **Mirror z after fitting**.
 
-**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, from −1 to 1: ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.
+**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, zero at the center of the field of view and scaled by its longest side, which spans −1 to 1 (a shorter side spans less): ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.

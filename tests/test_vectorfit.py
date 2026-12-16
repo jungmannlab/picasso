@@ -1601,7 +1601,8 @@ class TestFit:
         assert params.Lambda == pytest.approx(600)
         assert params.Mx == params.My == 9
         assert params.NPupil == vectorfit.N_PUPIL[9]
-        assert (params.imgSizeY, params.imgSizeX) == (40, 50)
+        # VectorFit's x is the first axis of the frame
+        assert (params.imgSizeX, params.imgSizeY) == (40, 50)
         assert params.PixelSizeX == params.PixelSizeY == PIXELSIZE
         assert params.Tollim == pytest.approx(1e-4)
         assert params.NiterMax == 12
