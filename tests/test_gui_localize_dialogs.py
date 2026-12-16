@@ -62,25 +62,28 @@ def _wait(window, timeout=120.0):
     """Let every worker the window started finish and deliver its
     signals - also the ones a finished worker starts in turn.
 
-    A batch fit (``_multi_fit``) starts its next fit from the previous
-    fit's signal, so no worker running is not enough: under load the next
-    fit can finish before its signal is delivered, and the batch is only
-    done once ``_multi_fit`` is cleared."""
+    A batch over the channels (``_multi_identify``, ``_multi_fit``) and
+    the fit after an identification start the next worker from the
+    previous one's signal, so no worker running is not enough: under load
+    the next worker can finish before its own signal is delivered. The
+    window is done once delivering the signals of finished workers starts
+    no new one."""
     names = ("identification_worker", "fit_worker", "fit_z_worker")
+    batches = ("_multi_identify", "_multi_fit")
+
+    def workers():
+        return [getattr(window, name, None) for name in names]
+
     deadline = time.monotonic() + timeout
     while True:
-        for name in names:
-            worker = getattr(window, name, None)
+        waited = workers()
+        for worker in waited:
             if isinstance(worker, QtCore.QThread):
                 worker.wait()
         QtWidgets.QApplication.processEvents()
-        running = getattr(window, "_multi_fit", None) is not None
-        for name in names:
-            worker = getattr(window, name, None)
-            if isinstance(worker, QtCore.QThread) and worker.isRunning():
-                running = True
-        if not running:
-            QtWidgets.QApplication.processEvents()
+        if all(a is b for a, b in zip(waited, workers())) and all(
+            getattr(window, name, None) is None for name in batches
+        ):
             return
         if time.monotonic() > deadline:
             raise AssertionError(f"the window's workers ran past {timeout} s")
