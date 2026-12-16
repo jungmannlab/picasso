@@ -3089,9 +3089,8 @@ def _next_frame_neighbor_distance_histogram(
     dnfl : lib.FloatArray1D
         Distance histogram of next frame neighbors.
     """
-    # sort a copy: callers (e.g. the Render GUI) hold position-aligned
-    # arrays such as group colors that an in-place sort would scramble
-    locs = locs.sort_values(kind="quicksort", by="frame")
+    # no sorting here: ``_nfndh`` sorts copies of the arrays, so the
+    # caller's (e.g. the Render GUI's position-aligned) data stay as is
     frame = locs["frame"].to_numpy()
     x = locs["x"].to_numpy()
     y = locs["y"].to_numpy()
@@ -3113,67 +3112,136 @@ def _nfndh(
     bin_size: float,
     progress: lib.Progress,
 ) -> tuple[lib.FloatArray1D, lib.FloatArray1D]:
-    """Calculate the next frame neighbor distance histogram (NFNDH) of
-    localizations sorted by frame.
+    """Calculate the next frame neighbor distance histogram (NFNDH).
 
-    All localizations are processed, in up to 100 chunks; ``progress``
-    reports "Calculating NeNA" over the localizations after each chunk.
+    The localizations are sorted by frame and, within a frame, by x, so
+    that each localization only scans the next-frame localizations
+    within ``d_max`` in x (binary search) instead of the whole next
+    frame. All localizations are processed, in up to 100 chunks (each
+    spread over threads); ``progress`` reports "Calculating NeNA" over
+    the localizations after each chunk.
     """
     N = len(frame)
     bins = np.arange(0, d_max, bin_size)
-    dnfl = np.zeros(len(bins))
     lib.start_phase(progress, "Calculating NeNA", N, unit="loc")
     progress.set_value(0)
+    frame = np.asarray(frame)
+    if N > 1 and np.any(frame[1:] < frame[:-1]):
+        order = np.argsort(frame, kind="stable")  # radix sort for ints
+        frame = frame[order]
+    else:
+        order = np.arange(N)
+    # segments of equal frame; [next_start, next_stop) is the next
+    # frame of each localization (empty if that frame has no locs)
+    seg_bounds = np.flatnonzero(np.diff(frame)) + 1
+    seg_start = np.concatenate(([0], seg_bounds)).astype(np.int64)
+    seg_stop = np.concatenate((seg_bounds, [N])).astype(np.int64)
+    if N:
+        seg_frame = frame[seg_start].astype(np.int64)
+        has_next = np.zeros(len(seg_start), dtype=bool)
+        has_next[:-1] = seg_frame[1:] == seg_frame[:-1] + 1
+        seg_next_start = np.where(has_next, np.roll(seg_start, -1), 0)
+        seg_next_stop = np.where(has_next, np.roll(seg_stop, -1), 0)
+        seg_len = seg_stop - seg_start
+        next_start = np.repeat(seg_next_start, seg_len)
+        next_stop = np.repeat(seg_next_stop, seg_len)
+        x = np.asarray(x)
+        _sort_by_x_within_segments(x[order], seg_start, seg_stop, order)
+    else:
+        next_start = next_stop = np.zeros(0, dtype=np.int64)
+    x = np.ascontiguousarray(x[order])
+    y = np.ascontiguousarray(np.asarray(y)[order])
+    group = np.ascontiguousarray(np.asarray(group)[order])
+    local = np.zeros((numba.get_num_threads(), len(bins)))
     bounds = np.linspace(0, N, min(N, 100) + 1).astype(np.int64)
     for start, stop in zip(bounds[:-1], bounds[1:]):
-        for i in range(start, stop):
-            _fill_dnfl(N, frame, x, y, group, i, d_max, dnfl, bin_size)
+        _fill_dnfl(
+            start,
+            stop,
+            next_start,
+            next_stop,
+            x,
+            y,
+            group,
+            d_max,
+            bin_size,
+            local,
+        )
         progress.set_value(int(stop))
     progress.set_value(N)
+    dnfl = local.sum(axis=0)
     bin_centers = bins + bin_size / 2
     return bin_centers, dnfl
 
 
-@numba.jit(nopython=True)
+@numba.njit(parallel=True, nogil=True, cache=True)
+def _sort_by_x_within_segments(
+    x: lib.FloatArray1D,
+    seg_start: lib.IntArray1D,
+    seg_stop: lib.IntArray1D,
+    order: lib.IntArray1D,
+) -> None:
+    """Reorder ``order`` (and ``x``, which is ``x[order]``) in place so
+    that each segment ``[seg_start[k], seg_stop[k])`` is sorted by x."""
+    for k in numba.prange(len(seg_start)):
+        a = seg_start[k]
+        b = seg_stop[k]
+        if b - a < 2:
+            continue
+        idx = np.argsort(x[a:b])
+        order[a:b] = order[a:b][idx]
+
+
+@numba.njit(parallel=True, nogil=True, cache=True)
 def _fill_dnfl(
-    N: int,
-    frame: lib.IntArray1D,
+    start: int,
+    stop: int,
+    next_start: lib.IntArray1D,
+    next_stop: lib.IntArray1D,
     x: lib.FloatArray1D,
     y: lib.FloatArray1D,
     group: lib.IntArray1D,
-    i: int,
     d_max: float,
-    dnfl: lib.FloatArray1D,
     bin_size: float,
+    local: np.ndarray,
 ) -> None:
-    """Fill the next frame neighbor distance histogram (NFNDH) for a
-    single localization."""
-    frame_i = frame[i]
-    x_i = x[i]
-    y_i = y[i]
-    group_i = group[i]
-    # locs are sorted by frame: [min_index, max_index) is the next frame
-    next_frame = frame_i + 1
-    min_index = i + 1
-    while min_index < N and frame[min_index] < next_frame:
-        min_index += 1
-    max_index = min_index
-    while max_index < N and frame[max_index] <= next_frame:
-        max_index += 1
+    """Add the next frame neighbor distances of localizations
+    ``[start, stop)`` to the per-thread histograms ``local``.
+
+    Localizations are sorted by frame, then x."""
+    n_threads = local.shape[0]
+    n_bins = local.shape[1]
     d_max_2 = d_max**2
-    for j in range(min_index, max_index):
-        if group[j] == group_i:
-            dx2 = (x_i - x[j]) ** 2
-            if dx2 <= d_max_2:
-                dy2 = (y_i - y[j]) ** 2
-                if dy2 <= d_max_2:
-                    d = np.sqrt(dx2 + dy2)
-                    # the last bin ends below d_max; numba does not
-                    # check the index, so a distance of d_max wrote
-                    # outside the histogram
-                    bin = int(d / bin_size)
-                    if d < d_max and bin < dnfl.shape[0]:
-                        dnfl[bin] += 1
+    # widen the x window by a margin so that float32 rounding of the
+    # window edges never drops a neighbor; the checks below decide
+    window = d_max * 1.01 + 1.0
+    chunk = (stop - start + n_threads - 1) // n_threads
+    for t in numba.prange(n_threads):
+        t_start = start + t * chunk
+        t_stop = min(t_start + chunk, stop)
+        for i in range(t_start, t_stop):
+            lo = next_start[i]
+            hi = next_stop[i]
+            if lo == hi:
+                continue
+            x_i = x[i]
+            y_i = y[i]
+            group_i = group[i]
+            j = lo + np.searchsorted(x[lo:hi], x_i - window)
+            x_end = x_i + window
+            while j < hi and x[j] <= x_end:
+                if group[j] == group_i:
+                    dx2 = (x_i - x[j]) ** 2
+                    if dx2 <= d_max_2:
+                        dy2 = (y_i - y[j]) ** 2
+                        if dy2 <= d_max_2:
+                            d = np.sqrt(dx2 + dy2)
+                            # the last bin ends below d_max; numba does
+                            # not check the index
+                            bin = int(d / bin_size)
+                            if d < d_max and bin < n_bins:
+                                local[t, bin] += 1
+                j += 1
 
 
 #: Largest side length (pixels) of the images that ``frc`` and

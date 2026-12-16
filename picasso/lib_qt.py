@@ -736,15 +736,39 @@ def contrast_slider_setting(section: str, default: bool) -> bool:
     show : bool
         True if the slider is shown.
     """
+    return bool_setting(section, "contrast_slider", default)
+
+
+def bool_setting(section: str, key: str, default: bool) -> bool:
+    """An on/off user setting of a module.
+
+    Reads ``key`` from the module's section of the user settings; a
+    missing key is written with ``default`` (as the other settings are,
+    so that it is visible in the file), unless the file on disk could
+    not be read.
+
+    Parameters
+    ----------
+    section : str
+        The module's section of the settings, e.g., ``"Render"``.
+    key : str
+        The setting, e.g., ``"contrast_slider"``.
+    default : bool
+        Used if the key is missing or not a boolean.
+
+    Returns
+    -------
+    value : bool
+    """
     settings = io.load_user_settings()
     module_settings = settings[section]
     if not isinstance(module_settings, dict):
         return default
-    value = module_settings.get("contrast_slider")
+    value = module_settings.get(key)
     if isinstance(value, bool):
         return value
     if value is None and not io.settings_file_is_broken():
-        module_settings["contrast_slider"] = default
+        module_settings[key] = default
         io.save_user_settings(settings)
     return default
 
@@ -2238,6 +2262,20 @@ def image_cursors_crash() -> bool:
     )
 
 
+def mouse_position(widget: QtWidgets.QWidget) -> QtCore.QPoint | None:
+    """Position of the mouse in ``widget``'s coordinates, or None when
+    the mouse is not over the widget.
+
+    Read from the system rather than from the last mouse event, so it
+    is also correct after the widget changed without the mouse moving
+    (e.g., a keyboard shortcut or a menu action).
+    """
+    if not widget.underMouse():
+        return None
+    pos = widget.mapFromGlobal(QtGui.QCursor.pos())
+    return pos if widget.rect().contains(pos) else None
+
+
 @contextlib.contextmanager
 def wait_cursor():
     """Show the busy cursor while the ``with`` block runs.
@@ -2391,9 +2429,9 @@ class Task(QtCore.QObject):
 
     def play(self) -> None:
         """Open the minigame (:mod:`picasso.gui.minigame`) in place of
-        the progress dialog: the game shows the progress and Cancel, and
-        blocks the other windows until the task ended, as the dialog
-        did. Closing the game brings the dialog back."""
+        the progress dialog: the game shows the progress and blocks the
+        other windows until the task ended, as the dialog did. Closing
+        the game brings the dialog back."""
         from picasso.gui import minigame
 
         if not self.is_running():
@@ -2406,9 +2444,7 @@ class Task(QtCore.QObject):
                 if self._parent
                 else None
             )
-            link = minigame.TaskLink(
-                self.description, window=window, cancel=self._cancel_from_game
-            )
+            link = minigame.TaskLink(self.description, window=window)
             dialog = self.dialog
             link.start_phase(dialog.description_base, dialog.maximum())
             link.set_progress(max(dialog.value(), 0))
@@ -2422,12 +2458,6 @@ class Task(QtCore.QObject):
         if self._dialog_alive():
             self.dialog.hide()
         minigame.play(self.game_link, modal=True)
-
-    def _cancel_from_game(self) -> None:
-        if self._dialog_alive():
-            self.dialog.request_cancel()  # as Cancel in the dialog
-        else:
-            self.cancel()
 
     def _on_game_detached(self) -> None:
         """The game was closed while the task runs: show the dialog."""
@@ -4616,6 +4646,12 @@ class ContrastBar(QtWidgets.QWidget):
         # paints the background of its style sheet (a plain QWidget
         # does not), see ``set_background``
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        # keeps its height when the window grows; all extra height goes
+        # to the image above it
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(4)
@@ -5285,6 +5321,26 @@ def adjust_widget_size(
     widget.resize(intended_width, intended_height)
 
 
+def fit_button_labels(widget: QtWidgets.QWidget) -> None:
+    """Keep the labels of the push buttons in ``widget`` whole.
+
+    The theme's stylesheet gives the buttons of dialogs a minimum
+    width, which Qt layouts use instead of the width of the label; a
+    message box, which takes the smallest width of its layout, then
+    cuts long labels off. Call this after adding the buttons and before
+    showing ``widget``.
+
+    Parameters
+    ----------
+    widget : QtWidgets.QWidget
+        The message box or dialog.
+    """
+    for button in widget.findChildren(QtWidgets.QPushButton):
+        # sizeHint polishes the button first, which applies the
+        # stylesheet's minimum width that is replaced here
+        button.setMinimumWidth(button.sizeHint().width())
+
+
 def _confirm_overwrite(parent: QtWidgets.QWidget | None, path: str) -> bool:
     """Ask whether to overwrite the existing file or folder ``path``."""
     box = QtWidgets.QMessageBox(parent)
@@ -5475,12 +5531,65 @@ def get_save_filename_ext_dialog(
     return selected_path, selected_filter
 
 
+class _StopSoundOnEscape(QtCore.QObject):
+    """Application-wide event filter: Escape stops a playing
+    notification sound and nothing else.
+
+    While a sound plays, the Escape key events are consumed, so a
+    dialog is not closed and no Escape shortcut fires. The key stays
+    consumed until it is released, so holding it does not close a
+    dialog once the sound has stopped.
+    """
+
+    def __init__(self, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self._held = False
+
+    def eventFilter(self, obj, event):
+        event_type = event.type()
+        if (
+            event_type
+            not in (
+                QtCore.QEvent.Type.ShortcutOverride,
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.QEvent.Type.KeyRelease,
+            )
+            or event.key() != QtCore.Qt.Key.Key_Escape
+        ):
+            return False
+        if event_type == QtCore.QEvent.Type.KeyRelease:
+            if self._held and not event.isAutoRepeat():
+                self._held = False
+                return True
+            return self._held
+        if not (self._held or notifications.is_playing()):
+            return False
+        if event_type == QtCore.QEvent.Type.ShortcutOverride:
+            # accepting the override keeps Escape shortcuts from firing;
+            # the key press that follows stops the sound
+            event.accept()
+            return True
+        notifications.stop()
+        self._held = True
+        return True
+
+
+def _install_stop_sound_on_escape() -> None:
+    """Install :class:`_StopSoundOnEscape` on the application, once."""
+    app = QtWidgets.QApplication.instance()
+    if app is None or app.findChild(_StopSoundOnEscape) is not None:
+        return
+    app.installEventFilter(_StopSoundOnEscape(app))
+
+
 def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
     """Add the ``Sound notifications`` submenu to a menu.
 
     The submenu lists "None" and the sound files in the notification
     sounds directory, with the selected one checked; choosing one saves
     it (see :mod:`picasso.notifications`) and plays it as a preview.
+    ``Stop sound`` stops the sound that is playing, e.g., a long file;
+    so does Escape in any Picasso window, without closing a dialog.
     The entries are updated each time the submenu opens, so sounds
     added to the folder, or a choice made in another window, show up
     without a restart. Entries are never deleted (a toolbar may hold
@@ -5529,6 +5638,12 @@ def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
             action.setChecked(filename == selected)
 
     separator = sounds_menu.addSeparator()
+    # always enabled so that a keyboard shortcut assigned to it works
+    # while the menu is closed; does nothing if no sound is playing
+    stop_action = sounds_menu.addAction("Stop sound")
+    stop_action.setToolTip("Stop the notification sound that is playing.")
+    stop_action.triggered.connect(notifications.stop)
+    sounds_menu.addSeparator()
     open_action = sounds_menu.addAction("Open notification sounds folder...")
     open_action.setIcon(theme.icon("open"))
     open_action.triggered.connect(
@@ -5539,4 +5654,6 @@ def add_sound_notifications_menu(menu: QtWidgets.QMenu) -> QtWidgets.QMenu:
     group.triggered.connect(select)
     sounds_menu.aboutToShow.connect(update)
     update()
+    _install_stop_sound_on_escape()
+    notifications.min_duration()  # write the default into the file
     return sounds_menu

@@ -379,6 +379,8 @@ def test_right_click_keeps_measuring_in_measure_mode(view):
     assert not view._pan
     view.mouseReleaseEvent(_Mouse(160, 120, button=Btn.RightButton))
     assert not view._measure_following  # frozen
+    # the measure cursor stays (the drawn cross, no system cursor)
+    assert view.cursor().shape() == QtCore.Qt.CursorShape.BlankCursor
     assert len(view._point_sets) == 1
     view.mousePressEvent(_Mouse(160, 120, button=Btn.RightButton))
     view.mouseReleaseEvent(_Mouse(160, 120, button=Btn.RightButton))

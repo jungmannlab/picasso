@@ -182,6 +182,20 @@ def test_closing_after_reorder(window):
     assert _row_checks(dialog) == dialog.checks
 
 
+def test_channel_added_while_the_dialog_is_open_fits_its_row(window, tmp_path):
+    dialog = window.dataset_dialog
+    dialog.show()
+    QtWidgets.QApplication.processEvents()
+    _add(window, tmp_path, 3)
+    QtWidgets.QApplication.processEvents()
+    table = dialog.table
+    heights = [table.rowHeight(row) for row in range(table.rowCount())]
+    assert heights[-1] == heights[0]
+    for column in range(table.columnCount()):
+        cell = table.cellWidget(table.rowCount() - 1, column)
+        assert heights[-1] >= cell.sizeHint().height()
+
+
 def test_invalid_order_raises(window):
     with pytest.raises(ValueError):
         window.dataset_dialog.reorder_channels([0, 0, 1])

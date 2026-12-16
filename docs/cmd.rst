@@ -1080,6 +1080,11 @@ Columns that not all files have (e.g., ``z`` when joining 2D and 3D files, or
 ``net_gradient`` when only some were identified by their net gradient) are
 dropped with a warning, so that no localizations are lost.
 
+The joined file gets a new integer column ``channel`` with the index of the
+file each localization comes from (0 for ``file1``, 1 for ``file2``, ...), in
+the order of the ``Files`` entry of its metadata (see
+:ref:`Table 1 <files-localization-columns>`).
+
 .. _cmd-stitch:
 
 stitch

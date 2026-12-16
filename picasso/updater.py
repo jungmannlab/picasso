@@ -417,7 +417,7 @@ def show_plugin_updates(
     """
     from PyQt6 import QtWidgets
 
-    from . import plugins
+    from . import lib_qt, plugins
 
     box = QtWidgets.QMessageBox(
         QtWidgets.QMessageBox.Icon.Information,
@@ -447,6 +447,7 @@ def show_plugin_updates(
         "Skip These Versions", QtWidgets.QMessageBox.ButtonRole.ActionRole
     )
     box.addButton(QtWidgets.QMessageBox.StandardButton.Close)
+    lib_qt.fit_button_labels(box)
     box.exec()
     if review_btn is not None and box.clickedButton() is review_btn:
         from .gui import plugins_loader
@@ -517,6 +518,8 @@ def setup_gui_update_check(  # noqa: C901
     def _show_dialog(latest_version):
         import webbrowser
 
+        from . import lib_qt
+
         msg = get_update_url()
         # if one-click-installer is used, allow the user to open the release
         # page
@@ -550,6 +553,7 @@ def setup_gui_update_check(  # noqa: C901
                 QtWidgets.QMessageBox.ButtonRole.ActionRole,
             )
             box.addButton(QtWidgets.QMessageBox.StandardButton.Close)
+            lib_qt.fit_button_labels(box)
             box.exec()
             if install_btn is not None and box.clickedButton() == install_btn:
                 install_update_from_gui(parent)
@@ -645,10 +649,10 @@ def _app_bundle() -> str | None:
 
 def _cuda_edition() -> int:
     """The CUDA version (major) of this edition of the Windows
-    installer: 12 or 13, or 0 for the standard (CPU) edition.
+    installer, e.g., 12, or 0 for the standard (CPU) edition.
 
-    The CUDA editions bundle numba-cuda with NVIDIA's CUDA binding
-    (``cuda-bindings``) of their CUDA version, whose metadata they ship.
+    A CUDA edition bundles numba-cuda with NVIDIA's CUDA binding
+    (``cuda-bindings``) of its CUDA version, whose metadata it ships.
     """
     if importlib.util.find_spec("numba_cuda") is None:
         return 0
@@ -678,8 +682,8 @@ def find_installer(
 
     The assets are recognized by name, as the release scripts in
     ``release/`` name them: "windows" in the Windows installers, with
-    "cuda12" or "cuda13" for the CUDA editions ("cuda" or "gpu" in
-    older releases, both CUDA 12), and "mac" or "apple" in the macOS
+    "cuda12" in the CUDA 12 edition ("cuda" or "gpu" in older
+    releases), and "mac" or "apple" in the macOS
     one. The installer itself is preferred to a zip of it.
 
     Parameters
@@ -690,8 +694,8 @@ def find_installer(
     platform : str, optional
         ``sys.platform`` of the build. Default None, the running one.
     cuda : int, optional
-        The CUDA version (major) of the edition wanted (Windows): 12 or
-        13, or 0 for the standard edition. Default None, the running
+        The CUDA version (major) of the edition wanted (Windows), e.g.
+        12, or 0 for the standard edition. Default None, the running
         edition.
 
     Returns
@@ -1328,6 +1332,8 @@ def report_unfinished_install(parent=None) -> None:
 
     from PyQt6 import QtWidgets
 
+    from . import lib_qt
+
     box = QtWidgets.QMessageBox(
         QtWidgets.QMessageBox.Icon.Warning,
         "Update not installed",
@@ -1341,6 +1347,7 @@ def report_unfinished_install(parent=None) -> None:
         "Open in Browser", QtWidgets.QMessageBox.ButtonRole.ActionRole
     )
     box.addButton(QtWidgets.QMessageBox.StandardButton.Close)
+    lib_qt.fit_button_labels(box)
     box.exec()
     if box.clickedButton() == open_button:
         webbrowser.open(URL_LATEST_RELEASE)

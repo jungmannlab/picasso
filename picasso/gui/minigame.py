@@ -27,7 +27,10 @@ or a string of beads, and its colors, the dots and the field can be
 chosen.
 
 The task the player waits for is shown above the game, with its
-progress and a Cancel button. The game never closes itself: when the
+progress. The game has no Cancel button, which could be mistaken for
+closing the game; closing the game while a ``run_task`` task runs
+brings its progress dialog back, with Cancel. The game never closes
+itself: when the
 task ends, the bar above the game says so and the player stops
 whenever they like. While a ``run_task`` task runs, the game window
 is application-modal like the progress dialog it replaces, so
@@ -46,7 +49,6 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -360,7 +362,7 @@ class TaskLink(QtCore.QObject):
 
     The owner of the task reports its progress (``set_progress``,
     ``start_phase``, ``set_label``) and its end (``end``); the game
-    shows them and may ask to ``cancel``. ``detached`` tells the owner
+    shows them. ``detached`` tells the owner
     that the game no longer shows the running task (its window was
     closed, or it shows another task), e.g., to show its own progress
     display again.
@@ -372,11 +374,9 @@ class TaskLink(QtCore.QObject):
     window : QtWidgets.QWidget, optional
         The window the task belongs to, raised by "Back to Picasso".
         Default None.
-    cancel : callable, optional
-        Asks the task to stop. None (default) if it cannot be canceled.
     """
 
-    #: The progress, label or cancelability changed.
+    #: The progress or label changed.
     changed = QtCore.pyqtSignal()
     #: The task ended: "finished", "canceled" or "failed".
     ended = QtCore.pyqtSignal(str)
@@ -387,7 +387,6 @@ class TaskLink(QtCore.QObject):
         self,
         description: str,
         window: QtWidgets.QWidget | None = None,
-        cancel: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.description = description
@@ -397,9 +396,6 @@ class TaskLink(QtCore.QObject):
         self.outcome: str | None = None
         self.message = ""
         self.window = window
-        self._cancel = cancel
-        self.cancelable = cancel is not None
-        self.canceling = False
         # when the time estimate started, and the progress at that time
         self._t0: float | None = None
         self._v0 = 0
@@ -457,21 +453,6 @@ class TaskLink(QtCore.QObject):
             self._v0 = self.value
         self.changed.emit()
 
-    def set_cancelable(self, cancelable: bool) -> None:
-        """Whether ``cancel`` can stop the task now."""
-        cancelable = bool(cancelable) and self._cancel is not None
-        if cancelable != self.cancelable:
-            self.cancelable = cancelable
-            self.changed.emit()
-
-    def cancel(self) -> None:
-        """Ask the task to stop, if it can be."""
-        if not (self.running and self.cancelable) or self.canceling:
-            return
-        self.canceling = True
-        self.changed.emit()
-        self._cancel()
-
     def time_remaining(self) -> str:
         """Estimated time until the current phase is done, e.g.,
         "03m:12s", or "" while it cannot be estimated. The rate is
@@ -513,7 +494,7 @@ class TaskLink(QtCore.QObject):
 
 class TaskStrip(QtWidgets.QFrame):
     """The task the player waits for, above the game: what it does, its
-    progress, the time left and Cancel; once it ended, how, with "Back
+    progress and the time left; once it ended, how, with "Back
     to Picasso" and "Dismiss"."""
 
     _OUTCOMES = {
@@ -536,19 +517,12 @@ class TaskStrip(QtWidgets.QFrame):
         self.bar.setTextVisible(False)
         self.bar.setFixedWidth(160)
         self.remaining = QtWidgets.QLabel()
-        self.cancel_button = QtWidgets.QPushButton("Cancel")
-        self.cancel_button.clicked.connect(self._cancel)
         self.back_button = QtWidgets.QPushButton("Back to Picasso")
         self.back_button.clicked.connect(self._back)
         self.dismiss_button = QtWidgets.QPushButton("Dismiss")
         self.dismiss_button.clicked.connect(self.hide)
-        # reached with Tab, but a click leaves the keyboard to the game:
-        # Space on a focused Cancel would cancel the task
-        for button in (
-            self.cancel_button,
-            self.back_button,
-            self.dismiss_button,
-        ):
+        # reached with Tab, but a click leaves the keyboard to the game
+        for button in (self.back_button, self.dismiss_button):
             button.setFocusPolicy(QtCore.Qt.FocusPolicy.TabFocus)
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
@@ -557,7 +531,6 @@ class TaskStrip(QtWidgets.QFrame):
         for widget in (
             self.bar,
             self.remaining,
-            self.cancel_button,
             self.back_button,
             self.dismiss_button,
         ):
@@ -595,17 +568,12 @@ class TaskStrip(QtWidgets.QFrame):
         if running:
             self.icon.hide()
             text = (link.label or link.description).splitlines()[0]
-            if link.canceling:
-                text = "Canceling..."
             maximum = max(link.maximum, 0)
             self.bar.setRange(0, maximum)
             if maximum:
                 self.bar.setValue(min(link.value, maximum))
             remaining = link.time_remaining()
             self.remaining.setText(f"{remaining} left" if remaining else "")
-            self.cancel_button.setEnabled(
-                link.cancelable and not link.canceling
-            )
         else:
             from . import theme
 
@@ -618,17 +586,13 @@ class TaskStrip(QtWidgets.QFrame):
             text = f"{title}: {link.message.splitlines()[0]}"
         self.label.setText(text)
         self.label.setToolTip(text)
-        for widget in (self.bar, self.remaining, self.cancel_button):
+        for widget in (self.bar, self.remaining):
             widget.setVisible(running)
         for widget in (self.back_button, self.dismiss_button):
             widget.setVisible(not running)
         self.back_button.setEnabled(
             link.window is not None and not sip.isdeleted(link.window)
         )
-
-    def _cancel(self) -> None:
-        if self.link is not None:
-            self.link.cancel()
 
     def _back(self) -> None:
         if self.link is not None:

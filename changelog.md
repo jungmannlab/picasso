@@ -1,6 +1,6 @@
 # Changelog
 
-Last change: 09-DEC-2026 CET
+Last change: 16-DEC-2026 CET
 
 ## 1.0.0
 
@@ -60,12 +60,12 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Editable appearance of the tools (e.g., picks), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/tools.html#render-tools-settings).
 - `View > Slice...` shows a continuous range of z.
 - Additionally, any numeric property can be sliced by (e.g., frame or photons), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-view.html#render-slice) ([#732](https://github.com/jungmannlab/picasso/issues/732)); thanks to @boydcpeters.
-- XYZ clipping in the 3D view, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/3d.html#render-3d-clipping) ([#734](https://github.com/jungmannlab/picasso/issues/743)); thanks to @boydcpeters
+- XYZ clipping in the 3D view, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/3d.html#render-3d-clipping) ([#734](https://github.com/jungmannlab/picasso/issues/734)); thanks to @boydcpeters
 - Per-channel contrast for multichannel data in `View > Files...`, replacing the relative intensity. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-view.html#render-channel-contrast).
 - Smooth transitions in 3D animations: the motion eases in and out and passes through the positions without sharp turns, see the [documentation](https://picassosr.readthedocs.io/en/latest/render/3d.html#render-animation). The animation dialog stops at each position by default; *Constant speed* moves as before.
 - Faster circular picking of localizations.
 - Undrifting from picked localizations is fast and memory-efficient for many picks.
-- Faster FRC.
+- Faster FRC and NeNA.
 - FRC in several random ROIs (*Info* dialog, *FRC in several ROIs*). ([#729](https://github.com/jungmannlab/picasso/issues/729)); thanks to @boydcpeters.
 - FRC links localizations into binding events before splitting them into two halves, so that the localizations of one binding event do not correlate the halves and inflate the resolution. Already linked localizations are used as they are. FRC in several ROIs shows the bin size used (was labeled *NeNA*).
 - Resolution by decorrelation analysis (Descloux et al., *Nat. Methods* 2019), see the [documentation](https://picassosr.readthedocs.io/en/latest/render/display-settings.html#render-info-decorrelation). As for the FRC, unlinked localizations are linked into binding events first (`picasso.postprocess.decorrelation`'s `r_max` and `max_dark_time`; `picasso decorrelation -d` and `-t`).
@@ -80,6 +80,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - The XZ and YZ projections of the 3D view and of *Test clusterer* show z pointing up, with x or y to the right, as the 3D plots of picks do ([#739](https://github.com/jungmannlab/picasso/issues/739)); thanks to @boydcpeters.
 - Rectangular pick minimum length set to 5 display pixels.
 - A right click with the *Brush* pick removes the pick under the cursor, as for the other pick shapes (it undid the last stroke).
+- Multiple improvements and fixes to cursors, including large on-going circular and square picks are drawn even at large sizes.
 - *Global loc. prec.* blurs with the median localization precision of the whole channel instead of the localizations in view, so a region looks the same however it is zoomed or panned. So does `picasso.render.render` with `blur_method="convolve"`, using all the localizations passed to it.
 - *Cluster in pick (k-means)* clusters one channel at a time; the option to cluster all channels at once was removed.
 - The .yaml saved with exported images records `FOV (X, Y, Width, Height; nm)` and `Zoom (nm per screen pixel)` (was `FOV (X, Y, Width, Height)` and `Zoom`, in camera pixels).
@@ -106,6 +107,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - *Align channels* can align from the displacements between the localizations, without rendering images and with the uncertainty of each shift. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-postprocess.html#render-align-channels).
 - Plot profile (rectangular) allows for lower bin size.
 - *Unfold groups/picks (square grid)* works with several channels.
+- Saving several channels combined into one file and `picasso join` add a `channel` column.
 - *Show metadata...* (Ctrl+Shift+M) moved from the View menu to the File menu, where Localize, Filter and Average have it.
 - Render remembers the blur method used last and selects it in the next session (`Render method` in the [user settings](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file)).
 - Optional confirmation before `File > Remove all localizations`, turned on with the user setting `Confirm removing all localizations` (off by default). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-remove-all-localizations).
@@ -163,6 +165,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - Fixed: ratiometric multichannel spline fitting ignored the per-pixel sCMOS variance of the camera calibration.
 - Fixed: with an sCMOS camera calibration and a CUDA GPU, spline fits of movies with more than about 1.5-2 million localizations reported wrong localization precisions (`lpx`, `lpy`, `lpz`, ...) beyond the first ~2 million, which were computed with the readout variance of other localizations.
 - The status bar shows the position and value of the movie pixel under the cursor.
+- Fitting the same identifications again (e.g., with another fit model) reuses the spots cut by the previous fit instead of cutting them again.
 - Cross markers of localizations in the GUI are thinner as you zoom in.
 - Fixed: `Height` and `Width` were swapped in the metadata of non-square `.ims` movies.
 - Fixed drift estimation when adding to database + database building.
@@ -188,6 +191,7 @@ Picasso 1.0 is the largest update since Picasso was first published. The highlig
 - PSF filter for spot identification: every frame is filtered with the PSF of the loaded spline calibration before identifying (`PSF filter (spline calibration)` in the `Filters (identification only)` section of the `Identification` group, `localize.PSFFilter`, `picasso localize --psf-filter`). For a PSF of several lobes, such as a double helix, the boxes are then centered on the emitter instead of on one of the lobes, see the [documentation](https://picassosr.readthedocs.io/en/latest/localize/identification.html#localize-psf-filter).
 - Fixed: spline calibrations of a PSF of several lobes (e.g., double helix) were built around one of the lobes, several pixels off the center of the box. The PSF is now centered on the center of the PSF summed over z, and the beads' boxes are moved there when the bead detection placed them more than half a pixel off.
 - The spline calibration can cut the beads' boxes where the spots shown were identified (`Use the identified spots as bead boxes` in the `Calibrate spline PSF` dialog, `bead_positions` in `spline.calibrate_spline` and the multichannel calibrations), with all identification settings and filters.
+- The sound notification in Localize plays once, when the requested run is done, not after each substep (identification, spot cutting, etc).
 - Clearer `Identification` group in the Parameters dialog: the settings line up in one column with their help buttons on the right, the temporal median, Gaussian and PSF filters form a `Filters (identification only)` section in the order they are applied, whose header lists the filters that are on while it is collapsed, and `Preview` sits at the bottom.
 
 ### Filter
@@ -233,7 +237,7 @@ The [migration guide](https://picassosr.readthedocs.io/en/latest/migration.html)
 - For developers: `picasso.deprecation` declares deprecations with the version that may remove them, and `tests/test_stability.py` compares the public names and the command line with snapshots and fails once a deprecated name is due for removal. See the [documentation](https://picassosr.readthedocs.io/en/latest/versioning.html#versioning-developers).
 - The spatial index stored in localization .hdf5 files (`/render_index`). See the [documentation](https://picassosr.readthedocs.io/en/latest/files.html#spatial-index).
 - The user settings file (`~/.picasso/settings.yaml`) is no longer lost when it cannot be read. Also, the [documentation](https://picassosr.readthedocs.io/en/latest/others.html#user-settings-file) has been added.
-- The Windows one-click installer's *GPU* edition is renamed *CUDA12*, similarly the installed folders were renamed etc. A new *CUDA13* edition bundles the CUDA 13 runtime. Both CUDA editions include VectorFit's GPU build (vectorial PSF fitting on the GPU, CUDA 12 driver or newer). It installs beside the *GPU* edition of earlier versions, which has to be uninstalled (otherwise `picasso` in a terminal still runs the old version).
+- The Windows one-click installer's *GPU* edition is renamed *CUDA12*, similarly the installed folders were renamed etc. It installs beside the *GPU* edition of earlier versions, which has to be uninstalled (otherwise `picasso` in a terminal still runs the old version).
 - Fixed: the `picasso` command added to the `PATH` by the Windows one-click installer was found only after signing out and in again, and uninstalling left it on the `PATH`. With the macOS one-click installer, `picasso` can be added to the Terminal, see [documentation](https://picassosr.readthedocs.io/en/latest/getting-started/installation.html#installation-command-line).
 - Fixed: combining localizations whose columns differ (e.g. with and without `net_gradient`, spherical and elliptical, least-squares and MLE fits, or 2D and 3D data) silently deleted all localizations of the files lacking a column when saving. `picasso join`, RESI, and the multi-channel saves of Render (picked localizations, also per pick) and its 3D window now drop the columns not all of them have, with a warning.
 - Fixed Nanotron's PyQt6 information dialogs.
@@ -297,6 +301,8 @@ The [migration guide](https://picassosr.readthedocs.io/en/latest/migration.html)
 - Improved navigation in the SPINNA mask tab.
 - Improved status dialog.
 - Sound notifications in Average and Simulate (`File > Sound notifications`).
+- A playing sound notification can be stopped with `Esc` or `File > Sound notifications > Stop sound`.
+- The minimum duration of a job that plays the sound notification (1 minute) is set by `min_duration` in the `Sound_notification` section of the user settings.
 - Added import and export of [PyME](https://python-microscopy.org) (python-microscopy, PYMEVisualize) localizations: raw fit results (`.h5r`) and saved localizations (`.hdf`) are imported, `.hdf` files are exported. See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-export-pyme).
 - Added import of MINFLUX localizations processed with [pyMINFLUX](https://github.com/bsse-scf/pyMINFLUX) (`.pmx` and its `.csv` export). See the [documentation](https://picassosr.readthedocs.io/en/latest/render/menu-file.html#render-open).
 - `sqlalchemy` is no longer a dependency: the database of localized files (`~/.picasso/app_0410.db`), which Localize writes to and Picasso Server reads, uses Python's built-in `sqlite3`. Existing databases keep working; their rows added before 1.0 hold the means and the drift in camera pixels, the rows added since in nm.

@@ -4531,6 +4531,7 @@ def get_spots(
     progress: lib.Progress | Literal["console"] | None = None,
     camera_calibration: dict | None = None,
     return_variance: bool = False,
+    photons: bool = True,
 ) -> lib.FloatArray3D | tuple[lib.FloatArray3D, lib.FloatArray3D | None]:
     """Extract the spots from a movie based on the identified positions
     and convert camera signal to photon counts.
@@ -4568,7 +4569,12 @@ def get_spots(
     return_variance : bool, optional
         Also return the per-spot readout variance in photoelectrons squared,
         cut from the same ROIs as the spots. None when no calibration was
-        given. Default is False.
+        given. Not with ``photons=False``. Default is False.
+    photons : bool, optional
+        Convert the spots to photons. If False, they are returned in camera
+        counts, in the data type of the movie, and ``camera_info`` and
+        ``camera_calibration`` are ignored; :func:`fit` takes such spots
+        as ``spots``. Default is True.
 
     Returns
     -------
@@ -4578,6 +4584,11 @@ def get_spots(
     variance : lib.FloatArray3D or None
         Only if ``return_variance``.
     """
+    if return_variance and not photons:
+        raise ValueError(
+            "The readout variance is in photons: return_variance needs "
+            "photons=True."
+        )
     with lib.tracked_progress(progress, "Cutting spots", "spot") as progress:
         lib.start_phase(
             progress, "Cutting spots", len(identifications), unit="spot"
@@ -4590,6 +4601,7 @@ def get_spots(
             progress,
             camera_calibration=camera_calibration,
             return_variance=return_variance,
+            photons=photons,
         )
         progress.set_value(len(identifications))
     return result
@@ -4604,18 +4616,46 @@ def _get_spots(
     camera_calibration: dict | None = None,
     return_variance: bool = False,
     progress_offset: int = 0,
+    photons: bool = True,
 ) -> lib.FloatArray3D | tuple[lib.FloatArray3D, lib.FloatArray3D | None]:
     """The work of :func:`get_spots`, reporting ``progress_offset`` plus the
     spots cut so far to the running phase of ``progress`` (a normalized
     tracker), which the caller starts and ends."""
     # spots at the frame edge are cut from boxes shifted into the frame
     # (a no-op for the spots ``fit`` placed already)
-    identifications, _, _ = _place_boxes(
+    identifications, _, _, _ = _place_boxes(
         identifications, box, movie, int(box) // 2
     )
     spots = _cut_spots(
         movie, identifications, box, progress, offset=progress_offset
     )
+    if not photons:
+        return spots
+    spots, variance = _counts_to_photons(
+        spots,
+        identifications,
+        box,
+        camera_info,
+        camera_calibration,
+        return_variance=return_variance,
+    )
+    if return_variance:
+        return spots, variance
+    return spots
+
+
+def _counts_to_photons(
+    spots: lib.IntArray3D,
+    identifications: pd.DataFrame,
+    box: int,
+    camera_info: dict,
+    camera_calibration: dict | None,
+    return_variance: bool = True,
+) -> tuple[lib.FloatArray3D, lib.FloatArray3D | None]:
+    """Convert spots in camera counts, cut at the (placed) boxes of
+    ``identifications``, to photons, and, if ``return_variance``, cut the
+    readout variance of ``camera_calibration`` (photoelectrons squared,
+    None without one) at the same boxes."""
     offset = gain_patch = variance = None
     if camera_calibration is not None:
         offset = _cut_map(camera_calibration["offset"], identifications, box)
@@ -4632,9 +4672,7 @@ def _get_spots(
     spots = to_photons(
         spots, camera_info, offset=offset, gain_patch=gain_patch
     )
-    if return_variance:
-        return spots, variance
-    return spots
+    return spots, variance
 
 
 def fit(
@@ -4675,6 +4713,7 @@ def fit(
     parallel: bool = True,
     progress: lib.Progress | Literal["console"] | None = None,
     abort_callback: Callable[[], bool] | None = None,
+    spots: lib.IntArray3D | None = None,
 ) -> tuple[pd.DataFrame | None, list[dict]]:
     """Fit 2D localizations to a movie, given positions of the detected
     spots (identifications).
@@ -4855,16 +4894,24 @@ def fit(
         Progress tracker, see ``picasso.lib.Progress``: e.g. a
         ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
         or None for no reporting. Reports the phases
-        "Cutting spots" over the identifications, "Fitting spots" over the
-        spots finished (per chunk on the GPU) and, for the "spline*"
-        methods, "Computing spline CRLB" over the localizations. Default
-        is None.
+        "Cutting spots" over the identifications (unless ``spots`` are
+        given), "Fitting spots" over the spots finished (per chunk on the
+        GPU) and, for the "spline*" methods, "Computing spline CRLB" over
+        the localizations. Default is None.
     abort_callback : callable or None, optional
         A callable for aborting the fit, e.g., from the GUI. If a
         callable provided, it must accept no input and return a boolean
         indicating whether the fitting should be aborted. Polled after the
         spots are cut and throughout the fit, by every method. Default is
         None.
+    spots : lib.IntArray3D or None, optional
+        The spots of ``identifications`` in camera counts, as cut by
+        ``get_spots(..., box=box, photons=False)``, e.g. kept from an
+        earlier fit of the same identifications. The fit then skips
+        cutting them and converts them to photons with ``camera_info``
+        and ``camera_calibration``. They are not checked against the
+        identifications. Default is None, i.e., the spots are cut from
+        ``movie``.
 
     Returns
     -------
@@ -4924,22 +4971,29 @@ def fit(
                     f"{vectorfit_aberrations.MIN_SPOTS} spots, got "
                     f"{len(identifications)}."
                 )
-    identifications, box_offsets, n_edge_dropped = _place_boxes(
+    identifications, box_offsets, n_edge_dropped, kept = _place_boxes(
         identifications,
         box,
         movie,
         _edge_shift_limit(fitting_method, box, spline_calibration),
     )
     with lib.tracked_progress(progress, "Fitting spots", "spot") as progress:
-        spots, variance = get_spots(
-            movie,
-            identifications,
-            box=box,
-            camera_info=camera_info,
-            progress=progress,
-            camera_calibration=camera_calibration,
-            return_variance=True,
-        )
+        if spots is None:
+            spots, variance = get_spots(
+                movie,
+                identifications,
+                box=box,
+                camera_info=camera_info,
+                progress=progress,
+                camera_calibration=camera_calibration,
+                return_variance=True,
+            )
+        else:
+            if kept is not None:  # the spots this method cannot fit
+                spots = spots[kept]
+            spots, variance = _counts_to_photons(
+                spots, identifications, box, camera_info, camera_calibration
+            )
         em = camera_info["Gain"] > 1
         gauss_flags = parse_gauss_code(fitting_method)
         # counts some backends report for the metadata
@@ -5200,7 +5254,7 @@ def _place_boxes(
     box: int,
     movie: MovieLike,
     max_shift: int,
-) -> tuple[pd.DataFrame, np.ndarray | None, int]:
+) -> tuple[pd.DataFrame, np.ndarray | None, int, np.ndarray | None]:
     """Shift the boxes of spots at the frame edge inward until they lie in
     the frame.
 
@@ -5231,6 +5285,9 @@ def _place_boxes(
         center, or None when every kept spot is centered.
     n_dropped : int
         Number of spots dropped.
+    kept : np.ndarray or None
+        Indices of the rows of ``identifications`` that are kept, or None
+        when every row is.
     """
     half = int(box) // 2
     height, width = _frame_shape(movie)
@@ -5241,7 +5298,7 @@ def _place_boxes(
     dx = x - box_x
     dy = y - box_y
     if not (dx.any() or dy.any()):
-        return identifications, None, 0
+        return identifications, None, 0, None
     keep = np.flatnonzero(
         (np.abs(dx) <= max_shift) & (np.abs(dy) <= max_shift)
     )
@@ -5249,7 +5306,13 @@ def _place_boxes(
     placed["x"] = box_x[keep].astype(identifications["x"].dtype)
     placed["y"] = box_y[keep].astype(identifications["y"].dtype)
     offsets = np.column_stack([dx[keep], dy[keep]])
-    return placed, (offsets if offsets.any() else None), len(x) - len(keep)
+    n_dropped = len(x) - len(keep)
+    return (
+        placed,
+        (offsets if offsets.any() else None),
+        n_dropped,
+        (keep if n_dropped else None),
+    )
 
 
 def _dispatch_fit_placed(

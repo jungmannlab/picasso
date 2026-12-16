@@ -56,6 +56,7 @@ https://doi.org/10.1364/OPTICA.560721
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Callable, Literal
 
@@ -129,7 +130,7 @@ _AZIMUTHAL_ORDER = np.array([0, 0, 0, 0, 2, -2, 2, 2, 2, 1, -1, 1, 0])
 SYMMETRY = np.where(_AZIMUTHAL_ORDER % 2 == 0, -1.0, 1.0)
 
 #: Sum of the squared NAT weights of each gamma, so that the RMS
-#: aberration over the field of view is ``sqrt(sum(MULTIPLEX *
+#: aberration over a square field of view is ``sqrt(sum(MULTIPLEX *
 #: gammas**2))`` (``params.multiplex_factors``).
 MULTIPLEX = np.array(
     [1, 1, 1, 2, 1, 1, 2, 2, 1.4, 1, 1, 2, 1], dtype=np.float64
@@ -140,10 +141,30 @@ MULTIPLEX = np.array(
 #: positive (``params.idx_pos``).
 REFERENCE = (4, 1.0)
 
+#: The Zernike aberrations (radial order, azimuthal order) of VectorFit's
+#: model (``params.aberrations``), whose coefficients the gammas set.
+MODEL_ZERNIKES = ((2, -2), (2, 0), (2, 2), (3, -1), (3, 1), (4, 0))
+
+#: The Zernike aberrations :func:`plot_aberrations` shows (radial order,
+#: azimuthal order, name): all of the model's but defocus, which the z of
+#: each spot absorbs.
+PLOTTED_ZERNIKES = (
+    (2, -2, "Oblique astigmatism"),
+    (2, 2, "Vertical astigmatism"),
+    (3, -1, "Vertical coma"),
+    (3, 1, "Horizontal coma"),
+    (4, 0, "Spherical aberration"),
+)
+
+#: Points of the field of view along each axis at which
+#: :func:`plot_aberrations` evaluates the aberrations
+#: (``get_NAT_inversion.m``).
+PLOT_GRID_SIZE = 50
+
 
 def system_aberration(gammas: np.ndarray, wavelength: float) -> float:
-    """RMS aberration over the field of view (mlambda) of ``gammas``
-    (nm), see ``MULTIPLEX``."""
+    """RMS aberration over a square field of view (mlambda) of
+    ``gammas`` (nm), see ``MULTIPLEX``."""
     gammas = np.asarray(gammas, dtype=np.float64)
     return float(np.sqrt(np.sum(MULTIPLEX * gammas**2)) * 1e3 / wavelength)
 
@@ -490,6 +511,197 @@ def spots_per_global_update(n_spots: int) -> int:
     )
 
 
+def zernike_surfaces(
+    gammas: np.ndarray,
+    *,
+    wavelength: float,
+    pixelsize: float,
+    image_shape: tuple[int, int],
+    grid_size: int = PLOT_GRID_SIZE,
+) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], np.ndarray]]:
+    """Zernike coefficients that ``gammas`` give over the field of view,
+    on a regular grid, by VectorFit's own evaluation of the NAT model.
+
+    Parameters
+    ----------
+    gammas : np.ndarray
+        The 13 Legendre coefficients (nm), see
+        ``vectorfit.LEGENDRE_LABELS``.
+    wavelength : float
+        Emission wavelength (nm).
+    pixelsize : float
+        Camera pixel size (nm).
+    image_shape : tuple of int
+        ``(height, width)`` of the movie frames (camera pixels).
+    grid_size : int, optional
+        Grid points along each axis. Default ``PLOT_GRID_SIZE``.
+
+    Returns
+    -------
+    x, y : np.ndarray
+        ``(grid_size, grid_size)`` position in the field of view (um),
+        Picasso's x (along the width) and y (along the height); y
+        changes along the first axis.
+    surfaces : dict
+        ``(grid_size, grid_size)`` coefficient (mlambda) of each Zernike
+        aberration of ``MODEL_ZERNIKES``, keyed by (radial order,
+        azimuthal order).
+    """
+    gammas = np.asarray(gammas, dtype=np.float64)
+    if gammas.shape != (N_GAMMAS,):
+        raise ValueError(f"gammas must be {N_GAMMAS} Legendre coefficients.")
+    vectorfit_py = vectorfit._import_vectorfit()
+    size = np.asarray(image_shape, dtype=np.float64) * pixelsize * 1e-3
+    extent = size / size.max()  # the longest side spans [-1, 1]
+    # VectorFit's first field coordinate runs along the height (Picasso's
+    # y), see ``normalized_fov``
+    fov_y, fov_x = np.meshgrid(
+        np.linspace(-extent[0], extent[0], grid_size),
+        np.linspace(-extent[1], extent[1], grid_size),
+        indexing="ij",
+    )
+    orders = np.array(
+        [(radial, azimuthal, 0.0) for radial, azimuthal in MODEL_ZERNIKES]
+    )
+    coefficients = np.array(
+        vectorfit_py.compute_xy_gamma_legendre(
+            vectorfit_py.doubleArray1D(np.ascontiguousarray(fov_y.ravel())),
+            vectorfit_py.doubleArray1D(np.ascontiguousarray(fov_x.ravel())),
+            vectorfit_py.doubleArray1D(gammas),
+            vectorfit._aberrations(vectorfit_py, orders),
+        )
+    )
+    coefficients = coefficients * 1e3 / wavelength
+    x = (fov_x * size.max() + size[1]) / 2.0
+    y = (fov_y * size.max() + size[0]) / 2.0
+    surfaces = {
+        zernike: coefficients[:, i].reshape(fov_x.shape)
+        for i, zernike in enumerate(MODEL_ZERNIKES)
+    }
+    return x, y, surfaces
+
+
+def plot_aberrations(
+    gammas: np.ndarray,
+    path: str | os.PathLike,
+    *,
+    wavelength: float,
+    pixelsize: float,
+    image_shape: tuple[int, int],
+) -> str:
+    """Save a figure of the field-dependent aberrations ``gammas`` give:
+    the coefficient of each Zernike aberration of ``PLOTTED_ZERNIKES``
+    as a surface over the field of view, as VectorFit's MATLAB pipeline
+    shows them (``get_NAT_inversion.m``).
+
+    Parameters
+    ----------
+    gammas : np.ndarray
+        The 13 Legendre coefficients (nm), e.g., the "gammas" of
+        :func:`estimate_aberrations`.
+    path : str or os.PathLike
+        Image file to write; its extension sets the format, e.g., .png.
+    wavelength : float
+        Emission wavelength (nm).
+    pixelsize : float
+        Camera pixel size (nm).
+    image_shape : tuple of int
+        ``(height, width)`` of the movie frames (camera pixels).
+
+    Returns
+    -------
+    path : str
+        The file written.
+    """
+    # the non-interactive Agg canvas, no pyplot: this also runs outside
+    # the GUI thread and without a display
+    from matplotlib.figure import Figure
+
+    x, y, surfaces = zernike_surfaces(
+        gammas,
+        wavelength=wavelength,
+        pixelsize=pixelsize,
+        image_shape=image_shape,
+    )
+    figure = Figure(figsize=(4.2 * len(PLOTTED_ZERNIKES), 4.6))
+    for i, (radial, azimuthal, name) in enumerate(PLOTTED_ZERNIKES):
+        axes = figure.add_subplot(
+            1, len(PLOTTED_ZERNIKES), i + 1, projection="3d"
+        )
+        surface = surfaces[(radial, azimuthal)]
+        axes.plot_surface(
+            x,
+            y,
+            surface,
+            color="#FF8800",
+            alpha=0.7,
+            linewidth=0,
+            antialiased=True,
+        )
+        # include zero, so that a constant aberration reads as such, not
+        # as a flat plane of any height
+        low = min(0.0, float(surface.min()))
+        high = max(0.0, float(surface.max()))
+        margin = max(0.1 * (high - low), 5.0)
+        axes.set_zlim(low - margin, high + margin)
+        axes.set_xlabel("x (µm)")
+        axes.set_ylabel("y (µm)")
+        axes.set_zlabel("Zernike coefficient (mλ)")
+        axes.set_title(f"{name}\n$A_{{{radial},{azimuthal}}}$")
+    # from the surfaces: ``system_aberration`` averages over a square field
+    rms = np.sqrt(sum(np.mean(surface**2) for surface in surfaces.values()))
+    figure.suptitle(
+        "Estimated aberrations (VectorFit): RMS over the field of view "
+        f"{rms:.0f} mλ"
+    )
+    figure.subplots_adjust(left=0.02, right=0.97, bottom=0.05, top=0.82)
+    path = os.fspath(path)
+    figure.savefig(path, dpi=150)
+    return path
+
+
+def plot_estimated_aberrations(
+    info: list[dict], path: str | os.PathLike
+) -> str | None:
+    """Save a figure of the aberrations a VectorFit fit estimated (see
+    :func:`plot_aberrations`), read from the metadata of its
+    localizations: the estimate (``vectorfit.ESTIMATED_ABERRATIONS_KEY``),
+    the wavelength and the pixel size of the last fit, and the size of
+    the field of view.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata of the localizations, as ``localize.fit`` returns it.
+    path : str or os.PathLike
+        Image file to write; its extension sets the format, e.g., .png.
+
+    Returns
+    -------
+    path : str or None
+        The file written; None if the last fit estimated no aberrations.
+    """
+    fit_entry = next(
+        (entry for entry in reversed(info or []) if "Fit method" in entry),
+        None,
+    )
+    if fit_entry is None:
+        return None
+    estimate = fit_entry.get(vectorfit.ESTIMATED_ABERRATIONS_KEY)
+    if not estimate:
+        return None
+    return plot_aberrations(
+        [estimate[label] for label in vectorfit.LEGENDRE_LABELS],
+        path,
+        wavelength=fit_entry["VectorFit Wavelength"],
+        pixelsize=fit_entry["Pixelsize"],
+        image_shape=(
+            lib.get_from_metadata(info, "Height", raise_error=True),
+            lib.get_from_metadata(info, "Width", raise_error=True),
+        ),
+    )
+
+
 def check_supported() -> None:
     """Raise an ImportError if VectorFit is missing or older than
     ``MIN_VERSION``, which the estimation needs."""
@@ -523,6 +735,7 @@ def estimate_aberrations(
     use_gpu: bool = False,
     progress: lib.Progress | Literal["console"] | None = None,
     abort_callback: Callable[[], bool] | None = None,
+    plot_path: str | os.PathLike | None = None,
 ) -> dict | None:
     """Estimate the field-dependent aberrations (gammas) of the VectorFit
     model from the spots, see the module docstring.
@@ -576,6 +789,10 @@ def estimate_aberrations(
     abort_callback : callable or None, optional
         Checked before every alternation; returning True stops the
         estimation.
+    plot_path : str, os.PathLike or None, optional
+        Image file (e.g., .png) to save a figure of the estimated
+        aberrations to, see :func:`plot_aberrations`. Default is None,
+        i.e., no figure.
 
     Returns
     -------
@@ -752,6 +969,14 @@ def estimate_aberrations(
                     converged = True
                     break
         progress.set_value(max_total_iterations)
+    if plot_path is not None:
+        plot_aberrations(
+            gammas,
+            plot_path,
+            wavelength=parameters["Wavelength"],
+            pixelsize=pixelsize,
+            image_shape=image_shape,
+        )
     return {
         "gammas": gammas,
         "initial_gammas": initial,

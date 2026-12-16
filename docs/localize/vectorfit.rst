@@ -38,6 +38,8 @@ Because the refractive-index mismatch is part of the model, the fitted ``z`` nee
    * - Spherical aberration
      - Z\ :sub:`4`\ :sup:`0`
 
+The names of the two comas follow VectorFit's axes, whose ``x`` is Picasso's ``y``: horizontal coma distorts the spot along the vertical axis of the image, and vertical coma along the horizontal one.
+
 By default they are **fixed**: the same for every spot across the field of view, and not fitted. Alternatively, they can be estimated from the data, varying over the field of view (see :ref:`localize-vectorfit-estimate`).
 
 **Fit.** Each spot is fitted by maximum likelihood under Poisson noise, with Levenberg-Marquardt iterations started from a phasor-based estimate of the position. The *2D* model fits ``x``, ``y``, photons and background; the *3D* model fits ``z`` as well, within ±1000 nm of the focal plane. The localization precisions (``lpx``, ``lpy``, ``lpz``, ``photons_unc``, ``bg_unc``) are the Cramér-Rao lower bounds at the fitted parameters.
@@ -51,7 +53,7 @@ VectorFit runs on the CPU and is an optional dependency:
 
    pip install picassosr[vectorfit]
 
-Picasso needs VectorFit 0.6.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA editions its GPU build, so nothing needs to be installed there.
+Picasso needs VectorFit 0.6.0 or newer. VectorFit is available for **Windows and Linux** (x86-64) only, not for macOS. The Windows one-click installers include it, the standard edition its CPU build and the CUDA12 edition its GPU build, so nothing needs to be installed there.
 
 .. _localize-vectorfit-gpu:
 
@@ -61,7 +63,7 @@ Picasso needs VectorFit 0.6.0 or newer. VectorFit is available for **Windows and
 
    pip install picassosr[vectorfit-gpu]
 
-The GPU build (vectorfit-py-cu12) is built with CUDA 12 and brings its own CUDA runtime, so it needs an NVIDIA driver of version **525 or newer** (any driver that supports CUDA 12 or 13) and a GPU of compute capability **6.0** (Pascal, e.g., GTX 10xx) or higher. On GPUs newer than the Ampere and Ada generations (compute capability 9.0 and higher: Hopper, Blackwell), the driver compiles VectorFit's GPU code for the GPU, which needs a driver that supports CUDA 12.5 or newer (version 555 or newer). ``nvidia-smi`` shows the driver version, the highest CUDA version it supports and the compute capability, see :ref:`Which CUDA build does my PC support? <installation-check-cuda>`.
+The GPU build (vectorfit-py-cu12) is built with CUDA 12 and brings its own CUDA runtime, so it needs an NVIDIA driver of version **525 or newer** (any driver that supports CUDA 12 or 13) and a GPU of compute capability **6.0** (Pascal, e.g., GTX 10xx) or higher. On GPUs newer than the Ampere and Ada generations (compute capability 9.0 and higher: Hopper, Blackwell), the driver compiles VectorFit's GPU code for the GPU, which needs a driver that supports CUDA 12.5 or newer (version 555 or newer). ``nvidia-smi`` shows the driver version, the highest CUDA version it supports and the compute capability, see :ref:`Does my PC support the CUDA12 build? <installation-check-cuda>`.
 
 
 Both builds install the same Python module, so install **one or the other**: with both installed, the one installed last is used, and uninstalling either one removes the other's files too. To switch from the CPU build to the GPU build, uninstall both, then install the GPU build:
@@ -96,7 +98,7 @@ In addition to the usual columns, VectorFit fits report ``lpx``, ``lpy`` (and ``
              --vf-model 3D --vf-wavelength 670 --vf-na 1.49 \
              --vf-vertical-astigmatism 80
 
-      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-mirror-z`` multiplies ``z`` by −1 (see :ref:`localize-vectorfit-z-sign`). ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence.
+      ``--fit-method vectorfit-gpu`` fits on the GPU. The ``--vf-*`` options set the optics (``--vf-wavelength``, ``--vf-na``, ``--vf-n-medium``, ``--vf-n-coverslip``, ``--vf-n-immersion``) and the aberrations (``--vf-vertical-astigmatism``, ``--vf-oblique-astigmatism``, ``--vf-horizontal-coma``, ``--vf-vertical-coma``, ``--vf-spherical-aberration``). ``--vf-keep-outliers`` keeps the outliers. ``--vf-mirror-z`` multiplies ``z`` by −1 (see :ref:`localize-vectorfit-z-sign`). ``--vf-estimate-aberrations`` estimates the field-dependent aberrations from the data, from ``--vf-estimation-spots`` spots (default 1000), with ``--vf-estimation-total-iterations``, ``--vf-estimation-total-tolerance`` and ``--vf-estimation-global-iterations`` setting its convergence. It also saves a figure of the estimated aberrations, ``_aberrations.png``, unless ``--vf-no-aberration-plot`` is given (see :ref:`localize-vectorfit-estimate`).
 
    .. tab-item:: Python
 
@@ -159,4 +161,8 @@ The fits of the spots during the estimation use the **Convergence criterion** an
 
 **Initial values and the sign of z.** No aberrations need to be set: the manual aberrations are not used. The estimation starts from 150 mλ (3D) or 50 mλ (2D) of vertical astigmatism, with small random values of the other aberrations; from zero astigmatism, the PSF would be symmetric about focus, the sign of each spot's ``z`` arbitrary, and the estimation would stall. The estimated vertical astigmatism is kept positive: of the two equally good solutions (see :ref:`localize-vectorfit-z-sign`), this picks one, and so the orientation of ``z``. If it is upside down for your setup, tick **Mirror z after fitting**.
 
-**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, zero at the center of the field of view and scaled by its longest side, which spans −1 to 1 (a shorter side spans less): ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones. The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.
+**Result.** The estimated coefficients are saved in the metadata as ``VectorFit estimated aberrations``, with how many spots and iterations were used and whether the estimation converged. In their names, ``x`` and ``y`` are the normalized field coordinates of VectorFit, zero at the center of the field of view and scaled by its longest side, which spans −1 to 1 (a shorter side spans less): ``x`` along the rows of the image (Picasso's ``y``) and ``y`` along its columns (Picasso's ``x``). The metadata records only the settings that apply: with estimated aberrations, not the manual ones.
+
+**Aberration plot.** Localize also saves a figure of the estimated aberrations next to the localizations, ``<movie>_aberrations.png``: for each aberration (oblique and vertical astigmatism, vertical and horizontal coma, spherical aberration), its Zernike coefficient in mλ as a surface over the field of view. To switch it off, set ``Save aberration plot`` to ``False`` in the ``Localize`` section of the :ref:`user settings <user-settings-file>`; on the command line, give ``--vf-no-aberration-plot``. In Python, pass ``plot_path`` to ``vectorfit_aberrations.estimate_aberrations``, or plot the estimate of fitted localizations from their metadata with ``vectorfit_aberrations.plot_estimated_aberrations``.
+
+The estimation needs at least 50 spots; with 1000 spots it adds a few minutes on the CPU. It works for 2D data as well as for 3D (astigmatic) data; the spots should cover the field of view.

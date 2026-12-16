@@ -321,8 +321,9 @@ def test_play_button_sits_left_of_cancel(qt_offscreen, parent, game_offered):
 
 def test_play_hands_the_task_to_the_game(qt_offscreen, parent, game_offered):
     """Play replaces the progress dialog by the game, which shows the
-    progress, takes input while the task runs, cancels it, and stays
-    open, no longer modal, once the task ended."""
+    progress while the task runs and stays open, no longer modal, once
+    the task ended. The game has no Cancel; closing it brings the
+    dialog back, whose Cancel stops the task."""
     from picasso.gui import minigame
 
     release = threading.Event()
@@ -342,9 +343,12 @@ def test_play_hands_the_task_to_the_game(qt_offscreen, parent, game_offered):
     _wait_until(qt_offscreen, lambda: link.value > 10)
     assert link.label == "Crunching" and link.maximum == 1000
     assert window.strip.bar.value() > 0
-    # input reaches the game while the task blocks the other windows
-    _click(window.strip.cancel_button)
+    window.close()  # the dialog comes back, with Cancel
+    assert task.dialog.isVisible()
+    task.dialog.request_cancel()
     assert task.progress.canceled
+    task.play()  # back to the game
+    window = minigame.game_window()
     release.set()
     _wait_until(qt_offscreen, lambda: not task.is_running())
     assert calls == ["canceled"]

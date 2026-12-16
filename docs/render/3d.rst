@@ -173,7 +173,7 @@ View
 
 ``Show/hide legend`` (:kbd:`Ctrl+L`), ``Show/hide rotation angles``
    Toggle the overlays: the channel legend of multichannel data and the
-   rotation angles in degrees (see :ref:`render-3d-angles`).
+   :ref:`rotation angles <render-3d-angles>` in degrees.
 
 ``Color vision preview``
    Shows the main and the 3D window as people with color blindness see them,

@@ -6,9 +6,12 @@ Settings and Customization
 Sound notifications
 -------------------
 Picasso supports sound notifications for processes running longer than 1
-minute. In Localize, Render, SPINNA, Average and Simulate, the sound is
+minute (``min_duration`` in the ``Sound_notification`` section of the
+:ref:`user settings <user-settings-file>`). In Localize, Render, SPINNA, Average and Simulate, the sound is
 selected in ``File > Sound notifications``; the choice applies to all of them.
 Sounds added to the folder appear in the menu the next time it is opened.
+To stop a sound that is playing, e.g., a long sound file, press ``Esc`` in any
+Picasso window or click ``File > Sound notifications > Stop sound``.
 
 - The available files are read from ``~/.picasso/notification_sounds``.
   ``.mp3`` and ``.wav`` files are supported.
@@ -42,9 +45,8 @@ dialog and, in Localize, in the status bar next to the progress bar. It opens
 Serpentine: steer a line with :kbd:`W`, :kbd:`A`, :kbd:`S` and :kbd:`D` or
 the arrow keys to the dots; each dot makes it longer and faster, and the game
 ends when it runs into a wall or into itself. :kbd:`Space` starts a game and
-pauses it, as does switching to another window. The progress of the task and
-its Cancel button move above the game, and the game stays open when the task
-is done, until you close it.
+pauses it, as does switching to another window. The progress of the task
+is displayed above the game.
 
 *Customize...* below the field changes how the game looks: the line can be a
 plain line, a DNA double helix (with base pairs colored by their bases, if you
@@ -301,6 +303,9 @@ Top level
    * - ``filename``
      - ``None`` (no sound)
      - The sound file (from ``~/.picasso/notification_sounds``) played on long-running jobs, e.g., in Localize, Render, SPINNA, Average and Simulate. See :ref:`sound-notifications` above.
+   * - ``min_duration``
+     - ``60``
+     - Minimum duration of a job, in seconds, for its end to play the sound; shorter jobs finish silently. ``0`` plays it after every job.
 
 ``Minigame``
 ^^^^^^^^^^^^
@@ -573,6 +578,9 @@ Top level
    * - ``Expanded sections``
      - all expanded
      - Which sections of the ``Parameters`` dialog are expanded (``true``) or collapsed (``false``), keyed by the section title. Saved whenever a section is expanded or collapsed by clicking its header.
+   * - ``Save aberration plot``
+     - ``True``
+     - Whether a fit that estimated the field-dependent aberrations (VectorFit) saves a figure of them next to the localizations, ``<movie>_aberrations.png``. See :ref:`localize-vectorfit-estimate`.
    * - ``Print scale bar length``
      - ``True``
      - Whether the length of the scale bar (``View`` > ``Show scale bar``) is printed, set in ``View`` > ``Scale bar settings...``. Its look is ``ScaleBar`` at the top level.

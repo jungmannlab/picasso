@@ -195,6 +195,11 @@ CTRL_Z_NOTICE_KEY = "Show Ctrl+Z notice"
 DROPPED_LOCS_WARNING_KEY = "Dropped localizations warning (%)"
 DROPPED_LOCS_WARNING_DEFAULT = 5.0
 POLYGON_POINTER_SIZE = 16  # must be even
+# widest pick outline shown as the system cursor, in pixels of the
+# cursor image (i.e., device pixels); wider ones are drawn onto the view.
+# Remote desktop sessions (Windows App) crashed often with larger
+# cursor images, so no image cursor may exceed this.
+MAX_CURSOR_OUTLINE = 100
 # shortest drag (display pixels, in x and y) that still yields a box
 # pick, so that a stray click does not create one of zero area
 MIN_BOX_PICK_DRAG = 3
@@ -1750,6 +1755,10 @@ class DatasetDialog(lib.Dialog):
             cell_layout.setContentsMargins(4, 2, 4, 2)
             cell_layout.addWidget(widget)
             self.table.setCellWidget(i, column, cell)
+        # the row header sized the row when it was inserted (empty);
+        # it does not resize it for cell widgets set afterwards, which
+        # leaves rows added while the dialog is open too short
+        self.table.resizeRowToContents(i)
 
     def _on_row_header_moved(
         self, logical: int, old_visual: int, new_visual: int
@@ -14005,10 +14014,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         Kept separate so lines and distances are only drawn within a
         set, not across sets.
     _measure_following : bool
-        True while the cursor is followed live and left clicks extend
-        the current set. Set to False (frozen) by the first right click
-        so a new set can be started; a further right click then deletes
-        the last finalized set.
+        True while left clicks extend the current set, with a live
+        distance from its last point to the cursor. Set to False
+        (frozen) by the first right click, which finishes the set; the
+        next left click starts a new one, a further right click deletes
+        the last finished set.
+    _cursor_outline : tuple or None
+        Outline of the next pick drawn at the mouse in ``paintEvent``
+        when it is too large for the system cursor: shape ("Circle" or
+        "Square") and size in display pixels; None otherwise.
     qimage : QImage
         Current image of rendered locs, picks and other drawings.
     qimage_no_picks : QImage
@@ -14093,7 +14107,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._points = []
         self._point_sets = []  # finalized measurement sets
         self._measure_following = True  # cursor followed live while True
-        self._measure_cursor = None  # live cursor position in Measure mode
+        self._cursor_outline = None  # see ``paintEvent``
         # CBC channel names typed in this session, by channel path
         self._cbc_names: dict[str, str] = {}
         # the last plot of each spatial statistic, kept from garbage
@@ -16514,19 +16528,28 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             )
         # draw the active set; show the live cursor cross and running
         # distance only in Measure mode while the cursor is followed
-        cursor = (
-            self._measure_cursor
-            if self._mode == "Measure" and self._measure_following
-            else None
-        )
         return render.draw_points(
             image=image,
             viewport=self.viewport,
             points=self._points,
             mark_width=mark_width,
-            cursor=cursor,
+            cursor=self._live_measure_cursor(),
             style=style,
         )
+
+    def _live_measure_cursor(self) -> tuple[float, float] | None:
+        """Position (nm) of the live measuring cross: the mouse in the
+        Measure tool, None in other tools or with the mouse off the
+        canvas.
+
+        Read from the mouse at every draw, so the cross stays under the
+        mouse after a zoom, a pan or a cleared measurement, not only
+        after the next mouse move.
+        """
+        if self._mode != "Measure":
+            return None
+        pos = lib_qt.mouse_position(self)
+        return None if pos is None else self.map_to_movie(pos)
 
     def draw_scalebar(
         self, image: QtGui.QImage, force: bool = False
@@ -18159,8 +18182,15 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
 
         # dragging the zoom-in rectangle (Zoom tool, or Shift + left in
         # every tool), in any direction
+        # the outline of the next pick follows the mouse
+        if self._cursor_outline is not None:
+            self.update()
+
         if self.zoom_rectangle.active:
             self.zoom_rectangle.move(event.pos())
+            # the system cursor stays hidden while measuring
+            if self._mode == "Measure":
+                self.update_scene(picks_only=True)
             return
 
         # if drawing a rectangular or box pick
@@ -18169,20 +18199,43 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         elif self._mode == "Move":
             self._mouse_move_move(event)
         # live update of the measuring cross and distance
-        elif self._mode == "Measure" and self._measure_following:
-            self._measure_cursor = self.map_to_movie(event.pos())
+        elif self._mode == "Measure":
             self.update_scene(picks_only=True)
 
     def leaveEvent(self, event: QtCore.QEvent) -> None:
-        """Hide the live measuring cross and the linked windows'
-        crosshairs when the cursor leaves the canvas."""
-        if self._mode == "Measure" and self._measure_cursor is not None:
-            self._measure_cursor = None
+        """Hide the live measuring cross, the outline of the next pick
+        and the linked windows' crosshairs when the cursor leaves the
+        canvas."""
+        if self._mode == "Measure":
             if self.n_channels:
                 self.update_scene(picks_only=True)
+        if self._cursor_outline is not None:
+            self.update()
         if self.window.link_group is not None:
             self.cursor_moved.emit(None)
         super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Draw the outline of the next pick at the mouse when it is
+        too large for the system cursor (see ``_set_outline_cursor``)."""
+        super().paintEvent(event)
+        if self._cursor_outline is None:
+            return
+        pos = lib_qt.mouse_position(self)
+        if pos is None:
+            return
+        shape, size = self._cursor_outline
+        rect = QtCore.QRectF(
+            pos.x() - size / 2, pos.y() - size / 2, size, size
+        )
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(self._cursor_outline_color())
+        if shape == "Circle":
+            painter.drawEllipse(rect)
+        else:
+            painter.drawRect(rect)
+        painter.end()
 
     def _drop_stale_drags(self, buttons) -> None:
         """End a pan or a zoom-in rectangle whose button is no longer
@@ -18207,6 +18260,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         self._pan_button = event.button()
         self.pan_start_x = event.pos().x()
         self.pan_start_y = event.pos().y()
+        self._cursor_outline = None
         self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
         event.accept()
 
@@ -18962,7 +19016,7 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             event.accept()
         elif event.button() == QtCore.Qt.MouseButton.RightButton:
             if self._measure_following:
-                # freeze the current selection (stop following)
+                # finish the current set
                 self.finalize_measure_set()
             else:
                 # delete the last finalized set of measurements
@@ -20968,19 +21022,17 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             self._points = []
             self._point_sets = []
         self._measure_following = True
-        self._measure_cursor = None
         self.update_cursor()
         self.update_scene()
 
     def finalize_measure_set(self) -> None:
-        """Freeze the current measurement set so a new one can be
-        started. The cursor is no longer followed until the next left
-        click."""
+        """Finish the current measurement set so a new one can be
+        started with the next left click. The cross keeps following the
+        mouse, without a distance, as no set is being drawn."""
         if self._points:
             self._point_sets.append(self._points)
             self._points = []
         self._measure_following = False
-        self._measure_cursor = None
         self.update_cursor()
         self.update_scene()
 
@@ -21532,12 +21584,17 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             Path for saving localizations.
         """
         # for each channel stack locs from all picks and combine them; the
-        # channels need not all have the same columns
+        # channels need not all have the same columns. The channel column
+        # tells them apart.
         channel_locs = [
             pd.concat(self.picked_locs(channel), ignore_index=True)
             for channel in range(len(self.locs_paths))
         ]
-        locs = lib.concat_locs(channel_locs) if channel_locs else None
+        locs = (
+            lib.concat_locs(channel_locs, source_column="channel")
+            if channel_locs
+            else None
+        )
 
         # save
         if locs is not None:
@@ -21565,9 +21622,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         locs = list(zip(*locs))
 
         # stack arrays from all channels in each pick; the channels need
-        # not all have the same columns
+        # not all have the same columns. The channel column tells them
+        # apart.
         for i in range(len(locs)):
-            locs[i] = lib.concat_locs(locs[i])
+            locs[i] = lib.concat_locs(locs[i], source_column="channel")
 
         if locs is not None:
             areas = self.pick_areas()
@@ -21785,6 +21843,10 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         """
         self._mode = action.text()
         self.update_cursor()
+        # show (or remove) the live measuring cross without waiting for
+        # the mouse to move
+        if self.n_channels:
+            self.update_scene(picks_only=True)
 
     def on_pick_shape_changed(self) -> None:
         """Switch the pick tool to the shape chosen in
@@ -22307,85 +22369,75 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
             self.update_scene(resample_locs=True)
         self.fit_in_view()
 
-    def _update_cursor_circle(self, size: float) -> None:
-        """Set a circular cursor of the given size.
+    def _cursor_outline_color(self) -> QtGui.QColor:
+        """Color of the cursor outlines: black on a white background,
+        white otherwise."""
+        if self.window.dataset_dialog.wbackground.isChecked():
+            return QtGui.QColor("black")
+        return QtGui.QColor("white")
+
+    def _outline_cursor_pixmap(self, shape: str, size: int) -> QtGui.QPixmap:
+        """Cursor image of a circle or square ``size`` display pixels
+        wide, drawn at the screen's resolution."""
+        ratio = self.devicePixelRatioF()
+        pixmap_size = size + 1
+        pixmap = QtGui.QPixmap(
+            ceil(pixmap_size * ratio), ceil(pixmap_size * ratio)
+        )
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(self._cursor_outline_color())
+        rect = QtCore.QRectF(0.5, 0.5, size, size)
+        if shape == "Circle":
+            painter.drawEllipse(rect)
+        else:
+            painter.drawRect(rect)
+        painter.end()
+        return pixmap
+
+    def _set_outline_cursor(self, shape: str, size: float) -> None:
+        """Show the outline of the next pick at the mouse.
 
         Parameters
         ----------
+        shape : {"Circle", "Square"}
+            Shape of the outline.
         size : float
-            Diameter of the cursor in nm: the pick diameter for circular
-            picks, the stroke width for brush picks.
+            Diameter or side length (nm): the pick size, or the stroke
+            width for brush picks.
         """
-        diameter = int(
+        size_px = int(
             self.width() * size / render.viewport_width(self.viewport)
         )
-        # remote desktop crashes sometimes for high diameter
-        if diameter < 100:
-            pixmap_size = ceil(diameter) + 1
-            pixmap = QtGui.QPixmap(pixmap_size, pixmap_size)
-            pixmap.fill(QtCore.Qt.GlobalColor.transparent)
-            painter = QtGui.QPainter(pixmap)
-            painter.setPen(QtGui.QColor("white"))
-            if self.window.dataset_dialog.wbackground.isChecked():
-                painter.setPen(QtGui.QColor("black"))
-            offset = int((pixmap_size - diameter) / 2)
-            painter.drawEllipse(offset, offset, diameter, diameter)
-            painter.end()
-            cursor = QtGui.QCursor(pixmap)
-            self.setCursor(cursor)
+        image_px = size_px * self.devicePixelRatioF()
+        if image_px < MAX_CURSOR_OUTLINE and not lib_qt.image_cursors_crash():
+            self.setCursor(
+                QtGui.QCursor(self._outline_cursor_pixmap(shape, size_px))
+            )
         else:
-            self.unsetCursor()
+            # too large for a cursor image: drawn in ``paintEvent``,
+            # with a cross marking its center
+            self._cursor_outline = (shape, size_px)
+            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
 
     def _update_cursor_polygon(self) -> None:
         """Set polygon cursor with a circle for selecting vertices."""
-        diameter = POLYGON_POINTER_SIZE
-        pixmap_size = ceil(diameter) + 1
-        pixmap = QtGui.QPixmap(pixmap_size, pixmap_size)
-        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
-        painter = QtGui.QPainter(pixmap)
-        painter.setPen(QtGui.QColor("white"))
-        if self.window.dataset_dialog.wbackground.isChecked():
-            painter.setPen(QtGui.QColor("black"))
-        offset = int((pixmap_size - diameter) / 2)
-        painter.drawEllipse(offset, offset, diameter, diameter)
-        painter.end()
-        cursor = QtGui.QCursor(pixmap)
-        self.setCursor(cursor)
-
-    def _update_cursor_square(self) -> None:
-        """Set square cursor according to the side length defined in
-        ``ToolsSettingsDialog``."""
-        side_length = int(
-            self.width()
-            * self._pick_size
-            / render.viewport_width(self.viewport)
-        )
-        if side_length < 100:
-            pixmap_size = ceil(side_length) + 1
-            pixmap = QtGui.QPixmap(pixmap_size, pixmap_size)
-            pixmap.fill(QtCore.Qt.GlobalColor.transparent)
-            painter = QtGui.QPainter(pixmap)
-            painter.setPen(QtGui.QColor("white"))
-            if self.window.dataset_dialog.wbackground.isChecked():
-                painter.setPen(QtGui.QColor("black"))
-            offset = int((pixmap_size - side_length) / 2)
-            painter.drawRect(offset, offset, side_length, side_length)
-            painter.end()
-            cursor = QtGui.QCursor(pixmap)
-            self.setCursor(cursor)
-        else:
-            self.unsetCursor()
+        if lib_qt.image_cursors_crash():
+            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
+            return
+        pixmap = self._outline_cursor_pixmap("Circle", POLYGON_POINTER_SIZE)
+        self.setCursor(QtGui.QCursor(pixmap))
 
     def _update_cursor_pick(self) -> None:
         """Set the cursor for the currently active pick shape."""
-        if self._pick_shape == "Circle":  # circle
-            self._update_cursor_circle(self._pick_size)
+        if self._pick_shape in ("Circle", "Square"):
+            self._set_outline_cursor(self._pick_shape, self._pick_size)
         elif self._pick_shape == "Rectangle":
             self.unsetCursor()
         elif self._pick_shape == "Polygon":
             self._update_cursor_polygon()
-        elif self._pick_shape == "Square":
-            self._update_cursor_square()
         elif self._pick_shape == "Box":
             # the box has no size until it is dragged out, so the
             # cursor marks the corner rather than the pick
@@ -22393,20 +22445,24 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
         elif self._pick_shape == "Brush":
             # the cursor is the brush tip, i.e., the width the next
             # stroke will be painted with
-            self._update_cursor_circle(self._brush_width)
+            self._set_outline_cursor("Circle", self._brush_width)
         else:
             self.unsetCursor()
 
     def update_cursor(self) -> None:
         """Change cursor according to self._mode."""
-        if self._mode == "Zoom":
+        outline = self._cursor_outline
+        self._cursor_outline = None  # set again by a large pick outline
+        if self._pan:  # redraws while panning keep the grabbing hand
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        elif self._mode == "Zoom":
             self.unsetCursor()  # normal cursor
         elif self._mode == "Measure":
-            if self._measure_following:
-                # hide the OS cursor; the drawn cross marks the position
+            # hide the OS cursor; the drawn cross marks the position
+            # (without localizations no cross is drawn)
+            if self.n_channels:
                 self.setCursor(QtCore.Qt.CursorShape.BlankCursor)
             else:
-                # selection frozen, show the normal cursor again
                 self.unsetCursor()
         elif self._mode == "Pick":
             self._update_cursor_pick()
@@ -22415,6 +22471,8 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
                 self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
             else:
                 self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        if self._cursor_outline != outline:
+            self.update()
 
     @check_pick
     def update_pick_info_long(self) -> None:
@@ -24501,8 +24559,10 @@ class Window(QtWidgets.QMainWindow):
                 )
                 if path:
                     # combine locs from all channels, keeping the columns
-                    # they all have
-                    all_locs = lib.concat_locs(self.view.locs)
+                    # they all have; the channel column tells them apart
+                    all_locs = lib.concat_locs(
+                        self.view.locs, source_column="channel"
+                    )
                     all_locs.sort_values(
                         kind="quicksort",
                         by="frame",
@@ -24837,6 +24897,7 @@ class Window(QtWidgets.QMainWindow):
             box.setDefaultButton(undo_button)
         dont_show = QtWidgets.QCheckBox("Don't show again")
         box.setCheckBox(dont_show)
+        lib_qt.fit_button_labels(box)
         box.exec()
         if dont_show.isChecked():
             settings = io.load_user_settings()

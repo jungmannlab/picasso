@@ -32,16 +32,14 @@ Which installer should I use?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Windows:** the one-click installer from the `release page
-  <https://github.com/jungmannlab/picasso/releases>`__. Its *CUDA12* and
-  *CUDA13* editions add GPU fitting in Localize (also of vectorial PSFs,
-  ``vectorfit-gpu``) and support plugins that rely on CUDA, and need an
-  NVIDIA graphics card. *CUDA13* needs a Turing or newer GPU and a driver
-  of version 580 or newer; otherwise, use *CUDA12*.
-  :ref:`Which CUDA build does my PC support? <installation-check-cuda>`
+  <https://github.com/jungmannlab/picasso/releases>`__. Its *CUDA12*
+  edition adds GPU fitting in Localize (also of vectorial PSFs,
+  ``vectorfit-gpu``) and supports plugins that rely on CUDA. It needs an
+  NVIDIA graphics card with a driver of version 525 or newer.
+  :ref:`Does my PC support the CUDA12 build? <installation-check-cuda>`
   shows how to check your GPU and driver. GPU rendering in Render works
-  with all editions. The editions install to
-  ``C:\Picasso``, ``C:\Picasso-CUDA12`` and ``C:\Picasso-CUDA13`` and can be
-  installed side by side.
+  with both editions. They install to ``C:\Picasso`` and
+  ``C:\Picasso-CUDA12`` and can be installed side by side.
 - **macOS:** the one-click installer runs on Apple Silicon (M1 and later)
   only. On an Intel Mac, install Picasso with pip.
 - **Linux, scripts and notebooks:** ``pip install picassosr`` in an
@@ -140,8 +138,8 @@ the log is in ``~/.picasso/logs/update.log``.
 You can also download and install the new version from the
 `release page <https://github.com/jungmannlab/picasso/releases>`__ yourself;
 on Windows, there is no need to uninstall the old version first, except for
-the *GPU* edition of versions before 1.0: its successors, the *CUDA12* and
-*CUDA13* editions, install beside it, so uninstall *Picasso-GPU* (Windows
+the *GPU* edition of versions before 1.0: its successor, the *CUDA12*
+edition, installs beside it, so uninstall *Picasso-GPU* (Windows
 *Settings* > *Apps*).
 With pip, ``pip install --upgrade picassosr``.
 
@@ -329,7 +327,7 @@ fit, ``reduced_chi_square`` (about 1 for a good fit). Conditions such as
 ``Use GPU`` is missing or grayed out
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-GPU fitting needs an NVIDIA graphics card and either a CUDA edition of the
+GPU fitting needs an NVIDIA graphics card and either the CUDA12 edition of the
 Windows installer or ``pip install "picassosr[gpu]"``; without them, the option
 is hidden. It is grayed out for fitting methods that have no GPU version.
 There is no GPU fitting on a Mac. See :ref:`localize-gpu`. GPU rendering in
@@ -400,6 +398,32 @@ row per cluster, with its mean frame, size, number of localizations, area and
 more (in nm), see :ref:`Clustering <render-clustering-output>`. It opens in
 Render and Filter like localizations, and ``picasso cluster-filter`` keeps the
 clustered localizations whose clusters have a property within given limits.
+
+SPINNA
+------
+
+.. _faq-spinna-nnd:
+
+The fitted NND histograms do not match my data
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fix the right tail first, i.e., the long distances. It is set by the density
+of the molecules, not by the structures. If the simulated right tail is off,
+SPINNA tends to "compensate" with wrong proportions of structures, which shows
+as a poor fit at short distances, so do not tune the structures until the
+right tail fits.
+
+1. Check that you loaded the correct experimental data for each molecular
+   target and that the observed densities are right (see
+   :ref:`spinna-fitting`). *Run single simulation* shows the simulated and
+   experimental NND histograms for given proportions without fitting.
+2. If the right tail is still off, the density is likely not homogeneous
+   throughout the simulated area/volume. If the density fluctuations are not
+   on too small scales, a density mask can help (see
+   :ref:`spinna-mask-generation-tab`). As a rule of thumb, set the Gaussian
+   blur to 500 to 1,000 nm. Blurring spreads the mask into the empty space
+   around the molecules, which makes the simulated area too large; *Apply
+   threshold* attempts to counteracts this.
 
 Command line and scripts
 ------------------------

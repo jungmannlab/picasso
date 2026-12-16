@@ -231,6 +231,29 @@ def test_join_concatenates_files(
         # the second file follows the first in time
         assert joined["frame"].max() >= n_frames
         assert joined_info[0]["Frames"] == joined["frame"].max() + 1
+    # which file each localization comes from
+    assert list(np.bincount(joined["channel"])) == [len(locs)] * 2
+    assert "channel_input" not in joined.columns
+
+
+def test_join_keeps_the_channels_of_a_joined_file(
+    locs, info, tmp_path, monkeypatch
+):
+    paths = []
+    for name in ("a", "b"):
+        path = tmp_path / f"{name}.hdf5"
+        io.save_locs(str(path), locs, info)
+        paths.append(path)
+    _picasso(monkeypatch, "join", *paths)
+    joined = _out(paths[0], "_join.hdf5")
+    _picasso(monkeypatch, "join", joined, paths[0])
+    rejoined, _ = io.load_locs(_out(joined, "_join.hdf5"))
+    assert list(np.bincount(rejoined["channel"])) == [2 * len(locs), len(locs)]
+    inputs = rejoined.loc[rejoined["channel"] == 0, "channel_input"]
+    assert list(np.bincount(inputs)) == [len(locs)] * 2
+    assert (
+        rejoined.loc[rejoined["channel"] == 1, "channel_input"] == -1
+    ).all()
 
 
 # ---------------------------------------------------------------------------

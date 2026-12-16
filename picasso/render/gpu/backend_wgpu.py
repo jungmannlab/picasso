@@ -1049,7 +1049,10 @@ class WgpuBackend(SplatBackend):
             "ntx": ntx,
             "nty": nty,
         }
+        shape = (n_pixel_y, n_pixel_x)
         plan = self._plan_uploads(columns)
+        if not plan:  # no channel has localizations
+            return self._merge_chunks([], plan, len(columns), shape)
         entries = [(chunk, cache) for chunk, _, cache in plan]
         max_locs = max(len(chunk) for chunk, _, _ in plan)
         self._ensure_scratch(n_pixel_x * n_pixel_y, ntx * nty, len(plan))
@@ -1072,7 +1075,7 @@ class WgpuBackend(SplatBackend):
             for buffer in self._temp_buffers:
                 buffer.destroy()
             self._temp_buffers.clear()
-        renderings = self._merge_chunks(renderings, plan, len(columns))
+        renderings = self._merge_chunks(renderings, plan, len(columns), shape)
         if blur_method in (None, "gaussian", "gaussian_iso"):
             return renderings
         return self._filter(
@@ -1217,11 +1220,14 @@ class WgpuBackend(SplatBackend):
         then evict least recently rendered channels to make room.
 
         Returns ``(chunk_columns, channel_index, cacheable)`` entries in
-        render order."""
+        render order. A channel without localizations (e.g., a color that
+        no value of the property falls into) gets none: it has nothing to
+        draw, and a GPU buffer cannot be empty."""
         budget = vram_budget_bytes()
         plan = []
         for index, channel in enumerate(columns):
-            plan.extend(self._plan_channel_chunks(index, channel, budget))
+            if len(channel):
+                plan.extend(self._plan_channel_chunks(index, channel, budget))
         if budget is not None:
             self._reclaim_upload_budget(plan, budget)
         return plan
@@ -1235,8 +1241,9 @@ class WgpuBackend(SplatBackend):
             del self._groups[channel_key]
 
     @staticmethod
-    def _merge_chunks(renderings, plan, n_channels):
-        """Sum the chunk renderings of each channel back together."""
+    def _merge_chunks(renderings, plan, n_channels, shape):
+        """Sum the chunk renderings of each channel back together; a
+        channel without chunks (no localizations) is black."""
         merged = [None] * n_channels
         for (n, image), (_, index, _) in zip(renderings, plan):
             if merged[index] is None:
@@ -1244,7 +1251,12 @@ class WgpuBackend(SplatBackend):
             else:
                 merged[index][0] += n
                 merged[index][1] += image
-        return [tuple(entry) for entry in merged]
+        return [
+            (0, np.zeros(shape, dtype=np.float32))
+            if entry is None
+            else tuple(entry)
+            for entry in merged
+        ]
 
     def _mode(self, channel, iso):
         mode = _MODE_ISO if iso else 0

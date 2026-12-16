@@ -1023,6 +1023,7 @@ class TestMultiChannelSavesKeepAllLocs:
         assert len(saved) == self._n_picked(view) > 0
         assert "net_gradient" not in saved.columns
         self._check_channel_metadata(view, info)
+        self._check_channel_column(view, saved)
 
     @staticmethod
     def _check_channel_metadata(view, info):
@@ -1030,6 +1031,14 @@ class TestMultiChannelSavesKeepAllLocs:
         combined channels."""
         assert info[:-1] == view.infos[0]
         assert info[-1]["Channels combined"] == view.locs_paths
+
+    def _check_channel_column(self, view, saved, pick=None):
+        """The channel each localization comes from."""
+        counts = np.bincount(saved["channel"], minlength=2)
+        for c in range(len(view.locs_paths)):
+            picks = view.picked_locs(c, add_group=False)
+            n = len(picks[pick]) if pick is not None else sum(map(len, picks))
+            assert counts[c] == n
 
     def test_picked_locs_combined_per_pick(self, two_channels, tmp_path):
         view = two_channels.view
@@ -1040,6 +1049,7 @@ class TestMultiChannelSavesKeepAllLocs:
             saved, info = io.load_locs(str(tmp_path / f"picked_sep_{i}.hdf5"))
             assert len(saved) == self._n_picked(view, i) > 0
             self._check_channel_metadata(view, info)
+            self._check_channel_column(view, saved, i)
 
     def test_all_channels_combined(self, two_channels, tmp_path, monkeypatch):
         window = two_channels
@@ -1059,10 +1069,14 @@ class TestMultiChannelSavesKeepAllLocs:
             window.save_locs()
         saved, _ = io.load_locs(path)
         assert len(saved) == sum(len(locs) for locs in window.view.locs)
+        assert list(np.bincount(saved["channel"])) == [
+            len(locs) for locs in window.view.locs
+        ]
 
     def test_the_3d_window_combines_the_same_way(self):
         import inspect
 
         source = inspect.getsource(rotation.RotationWindow.save_locs_rotated)
-        assert "lib.concat_locs(self.window.view.locs)" in source
+        assert "lib.concat_locs(\n" in source
+        assert 'self.window.view.locs, source_column="channel"' in source
         assert "pd.concat" not in source

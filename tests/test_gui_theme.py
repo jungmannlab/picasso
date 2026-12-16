@@ -401,6 +401,31 @@ def test_set_button_state(qt_offscreen, restore_theme):
         theme.set_button_state(button, "great")
 
 
+def test_message_box_buttons_show_their_whole_label(
+    qt_offscreen, restore_theme
+):
+    from picasso import lib_qt
+
+    theme.apply(restore_theme, Appearance(mode="Light"))
+    box = QtWidgets.QMessageBox(
+        QtWidgets.QMessageBox.Icon.Information, "Updates", "Text"
+    )
+    long_label = box.addButton(
+        "Skip These Versions", QtWidgets.QMessageBox.ButtonRole.ActionRole
+    )
+    box.addButton(QtWidgets.QMessageBox.StandardButton.Close)
+    # the stylesheet's min-width is shorter than the label
+    assert long_label.minimumWidth() < long_label.sizeHint().width()
+    lib_qt.fit_button_labels(box)
+    box.show()
+    QtWidgets.QApplication.processEvents()
+    try:
+        for button in box.buttons():
+            assert button.width() >= button.sizeHint().width()
+    finally:
+        box.close()
+
+
 def _icon_image(icon: QtGui.QIcon) -> QtGui.QImage:
     return icon.pixmap(16, 16).toImage()
 

@@ -36,7 +36,7 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
               - File
             * - Windows
               - ``Picasso-Windows-64bit-<version>.zip``; for GPU fitting on
-                an NVIDIA graphics card, the ``CUDA12`` or ``CUDA13`` file
+                an NVIDIA graphics card, the ``CUDA12`` file
                 instead (see :ref:`below <installation-windows-build>`)
             * - macOS, Apple Silicon (M1 and later)
               - ``Picasso-Apple-Silicon-<version>.zip``
@@ -64,31 +64,27 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
 
       .. _installation-windows-build:
 
-      .. dropdown:: Windows: default or CUDA build?
+      .. dropdown:: Windows: default or CUDA12 build?
 
-         There are three Windows installers:
+         There are two Windows installers:
 
          - The **default** build.
          - The **CUDA12** build, which also bundles the CUDA 12 runtime so
            that CUDA-accelerated (``numba.cuda``) code runs, for example
            localization fitting on the GPU, including vectorial PSFs
            (VectorFit, ``vectorfit-gpu``, on GPUs of compute capability 6.0 or
-           higher). It is larger and needs an NVIDIA (CUDA-capable) GPU.
-         - The **CUDA13** build, the same with the CUDA 13 runtime. It needs
-           an NVIDIA GPU of the Turing generation or newer (compute capability
-           7.5, e.g., RTX 20xx, Quadro RTX, T4 or newer) and an NVIDIA driver
-           of version 580 or newer.
+           higher). It is larger and needs an NVIDIA (CUDA-capable) GPU
+           and an NVIDIA driver of version 525 or newer.
 
-         All builds render on the graphics card in Render (via ``wgpu``, any
-         vendor). Choose a CUDA build only if you have a compatible NVIDIA GPU
-         and want the accelerated tools: CUDA13 if your GPU and driver support
-         it, CUDA12 otherwise, see :ref:`Which CUDA build does my PC support?
-         <installation-check-cuda>`. On machines without one, CUDA-only
-         options are hidden.
+         Both builds render on the graphics card in Render (via ``wgpu``, any
+         vendor). Choose the CUDA12 build only if you have a compatible NVIDIA
+         GPU and want the accelerated tools, see :ref:`Does my PC support the
+         CUDA12 build? <installation-check-cuda>`. On machines without one,
+         CUDA-only options are hidden.
 
       .. _installation-check-cuda:
 
-      .. dropdown:: Which CUDA build does my PC support?
+      .. dropdown:: Does my PC support the CUDA12 build?
 
          Open a Command Prompt (or PowerShell) and run:
 
@@ -105,28 +101,13 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
             | NVIDIA-SMI 536.67                 Driver Version: 536.67       CUDA Version: 12.2     |
             |-----------------------------------------+----------------------+----------------------+
 
-         Then find the compute capability of the GPU, which tells its
-         generation:
-
-         .. code-block:: bat
-
-            nvidia-smi --query-gpu=name,compute_cap --format=csv
-
-         prints, for example, ``NVIDIA RTX A5500, 8.6``. If your driver is too
-         old to report it (``"compute_cap" is not a valid field``), look up
-         your GPU in NVIDIA's `list of CUDA GPUs
-         <https://developer.nvidia.com/cuda-gpus>`__.
-
          .. list-table::
             :header-rows: 1
             :widths: 50 50
 
             * - What you see
               - Which build
-            * - *CUDA Version* 13.0 or higher and compute capability 7.5 or
-                higher
-              - **CUDA13**
-            * - *CUDA Version* 12.x, or compute capability below 7.5
+            * - *CUDA Version* 12.0 or higher
               - **CUDA12**
             * - *CUDA Version* below 12.0
               - Update the NVIDIA driver (see below), or use the **default**
@@ -136,12 +117,24 @@ Picasso runs on Windows, macOS and Linux. Several installation modes are availab
                 build
 
          The *CUDA Version* shown is the highest one the **driver** supports,
-         not a CUDA toolkit installed on the PC: the CUDA builds bring their own
-         CUDA runtime, so there is no need to install the CUDA toolkit. To move
-         from CUDA 12 to CUDA 13 on a Turing or newer GPU, update the NVIDIA
-         driver to version 580 or newer from `NVIDIA's driver page
-         <https://www.nvidia.com/drivers>`__.
-         A newer driver keeps running the CUDA12 build, too.
+         not a CUDA toolkit installed on the PC: the CUDA12 build brings its own
+         CUDA runtime, so there is no need to install the CUDA toolkit. The
+         build also runs on drivers that show CUDA 13. Newer drivers are on
+         `NVIDIA's driver page <https://www.nvidia.com/drivers>`__.
+
+         Fitting vectorial PSFs on the GPU (``vectorfit-gpu``) has further
+         requirements, see :ref:`VectorFit on the GPU
+         <localize-vectorfit-gpu>`. They depend on the compute capability of
+         the GPU, which this command prints (for example, ``NVIDIA RTX A5500,
+         8.6``):
+
+         .. code-block:: bat
+
+            nvidia-smi --query-gpu=name,compute_cap --format=csv
+
+         If your driver is too old to report it (``"compute_cap" is not a
+         valid field``), look up your GPU in NVIDIA's `list of CUDA GPUs
+         <https://developer.nvidia.com/cuda-gpus>`__.
 
          Without a terminal, the NVIDIA Control Panel shows the same: *Help* >
          *System Information* > *Components*, where the row ``NVCUDA64.DLL``
@@ -347,9 +340,8 @@ Python functions now take nm. Scripts that pass camera pixels need updating;
 command and function.
 
 On Windows, the one-click installer's *GPU* edition is now called *CUDA12*
-(a new *CUDA13* edition joins it) and installs beside the old one: uninstall
-*Picasso-GPU* (Windows *Settings* > *Apps*), or ``picasso`` in a terminal
-keeps running the old version.
+and installs beside the old one: uninstall *Picasso-GPU* (Windows *Settings* >
+*Apps*), or ``picasso`` in a terminal keeps running the old version.
 
 .. _error-log:
 

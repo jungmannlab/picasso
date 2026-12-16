@@ -1239,9 +1239,11 @@ class TestGui:
         finally:
             dialog.deleteLater()
 
-    def test_selecting_it_shows_its_settings(self, qt_offscreen):
+    def test_selecting_it_shows_its_settings(self, qt_offscreen, gpu_support):
         from picasso.gui import localize as localize_gui
 
+        # "Use GPU" is ticked by default where VectorFit can use the GPU
+        gpu_support("No CUDA-capable GPU was found.")
         dialog = self._dialog()
         try:
             dialog.show()
@@ -1344,6 +1346,8 @@ class TestGui:
             False,
             False,
             vectorfit_parameters=settings,
+            # spots given: no movie to cut them from
+            spots=np.zeros((len(identifications), BOX, BOX), np.uint16),
         )
         out = {}
         worker.finished = types.SimpleNamespace(
@@ -1378,7 +1382,8 @@ class TestGui:
             dialog.fit_model.setCurrentIndex(model)
             assert dialog.gpu_checkbox.isEnabled()
             assert "Not available" not in dialog.gpu_checkbox.toolTip()
-            dialog.gpu_checkbox.setChecked(True)
+            # ticked by default where VectorFit can fit on the GPU
+            assert dialog.gpu_checkbox.isChecked()
             assert dialog.current_fit_code() == "vectorfit-gpu"
             # VectorFit's own schedule and minimum on the GPU too
             assert dialog.convergence_criterion.minimum() == pytest.approx(
@@ -1398,6 +1403,41 @@ class TestGui:
         finally:
             dialog.deleteLater()
 
+    def test_gpu_checkbox_is_remembered_per_model(
+        self, qt_offscreen, gpu_support, monkeypatch
+    ):
+        """VectorFit's Use GPU (on by default) and the other models' (off
+        by default) are remembered apart, so ticking it for one does not
+        carry over to the other."""
+        from picasso.gui import localize as localize_gui
+
+        monkeypatch.setattr(localize_gui, "CUDA_AVAILABLE", True)
+        gpu_support(None)
+        dialog = self._dialog()
+        vectorfit_model = dialog.fit_model.findText(
+            "Vectorial PSF (VectorFit)"
+        )
+        try:
+            dialog.fit_model.setCurrentIndex(0)  # Gaussian
+            dialog._update_gpu_checkbox()
+            assert dialog.gpu_checkbox.isEnabled()
+            assert not dialog.gpu_checkbox.isChecked()
+
+            dialog.fit_model.setCurrentIndex(vectorfit_model)
+            assert dialog.gpu_checkbox.isChecked()
+            dialog.gpu_checkbox.setChecked(False)  # the user unticks it
+
+            dialog.fit_model.setCurrentIndex(0)
+            assert not dialog.gpu_checkbox.isChecked()
+            dialog.gpu_checkbox.setChecked(True)  # and ticks Gaussian's
+
+            dialog.fit_model.setCurrentIndex(vectorfit_model)
+            assert not dialog.gpu_checkbox.isChecked()
+            dialog.fit_model.setCurrentIndex(0)
+            assert dialog.gpu_checkbox.isChecked()
+        finally:
+            dialog.deleteLater()
+
     def test_worker_runs_the_gpu_fit(self, monkeypatch):
         """The window hands the worker "vectorfit" and the GPU checkbox."""
         import types
@@ -1414,6 +1454,8 @@ class TestGui:
         worker = localize_gui.FitWorker(
             None, [], {}, _identifications(1), BOX, "vectorfit",
             None, None, False, False, True,
+            # spots given: no movie to cut them from
+            spots=np.zeros((1, BOX, BOX), np.uint16),
         )  # fmt: skip
         worker.finished = types.SimpleNamespace(emit=lambda *a: None)
         worker.run()

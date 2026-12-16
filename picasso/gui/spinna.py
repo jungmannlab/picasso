@@ -4617,6 +4617,7 @@ class SimulationsTab(lib.Dialog):
                 "Open folder", QtWidgets.QMessageBox.ButtonRole.ActionRole
             )
             box.addButton(QtWidgets.QMessageBox.StandardButton.Ok)
+            lib_qt.fit_button_labels(box)
             box.exec()
             if box.clickedButton() is open_button:
                 QtGui.QDesktopServices.openUrl(

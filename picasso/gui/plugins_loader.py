@@ -330,6 +330,11 @@ class PluginStoreDialog(QtWidgets.QDialog):
             ]
         )
         self.table.verticalHeader().setVisible(False)
+        # rows as tall as the action buttons (the default row height clips
+        # them on macOS) and the wrapped descriptions
+        self.table.verticalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+        )
         self.table.setEditTriggers(
             QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
         )
