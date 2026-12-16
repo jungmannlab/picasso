@@ -251,6 +251,7 @@
   "--vf-n-immersion-nominal",
   "--vf-n-medium",
   "--vf-na",
+  "--vf-no-aberration-plot",
   "--vf-oblique-astigmatism",
   "--vf-spherical-aberration",
   "--vf-vertical-astigmatism",

@@ -578,6 +578,9 @@ Top level
    * - ``Expanded sections``
      - all expanded
      - Which sections of the ``Parameters`` dialog are expanded (``true``) or collapsed (``false``), keyed by the section title. Saved whenever a section is expanded or collapsed by clicking its header.
+   * - ``Save aberration plot``
+     - ``True``
+     - Whether a fit that estimated the field-dependent aberrations (VectorFit) saves a figure of them next to the localizations, ``<movie>_aberrations.png``. See :ref:`localize-vectorfit-estimate`.
    * - ``Print scale bar length``
      - ``True``
      - Whether the length of the scale bar (``View`` > ``Show scale bar``) is printed, set in ``View`` > ``Scale bar settings...``. Its look is ``ScaleBar`` at the top level.

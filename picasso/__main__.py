@@ -2796,6 +2796,15 @@ def _add_vectorfit_args(parser: argparse.ArgumentParser) -> None:
             "--convergence and --max-iterations"
         ),
     )
+    parser.add_argument(
+        "--vf-no-aberration-plot",
+        action="store_true",
+        help=(
+            "VectorFit: do not save the figure of the estimated aberrations "
+            "(_aberrations.png next to the localizations), which "
+            "--vf-estimate-aberrations saves by default"
+        ),
+    )
 
 
 def _vectorfit_parameters_from_args(args: argparse.Namespace) -> dict:
@@ -3877,6 +3886,15 @@ def _localize_finish(
     out_path = f"{base}{sfx}{suffix}_locs.hdf5"
     save_locs(out_path, locs, info)
     print("File saved to {}".format(out_path))
+    if not getattr(args, "vf_no_aberration_plot", False):
+        from .vectorfit_aberrations import plot_estimated_aberrations
+
+        # None unless the fit estimated aberrations
+        plot_path = plot_estimated_aberrations(
+            info, f"{base}{sfx}{suffix}_aberrations.png"
+        )
+        if plot_path is not None:
+            print(f"Aberration plot saved to {plot_path}")
 
     CHECK_DB = getattr(args, "database", False)
     if CHECK_DB:
