@@ -7,10 +7,14 @@
 # 2. Update the other places that name the paper: the "Citing Picasso"
 #    section and the introduction of readme.rst (then run
 #    release/sync_installer_readmes.py for the installer read-me files),
+#    the introduction of both installer read-me files (line 6 of
+#    release/one_click_*_gui/readme.txt, which the script does not sync),
 #    the citation card and the introduction of docs/index.rst, the DOI
 #    badge of readme.rst and "Publications" in pyproject.toml.
 #    tests/test_citation.py lists the places that still lack the
 #    preferred-citation's DOI.
+# 3. Mention the paper in changelog.md and in the GitHub release notes of
+#    1.0.0 (the test does not check these).
 cff-version: 1.2.0
 message: >-
   If you use Picasso in your research, please cite the publication below.
