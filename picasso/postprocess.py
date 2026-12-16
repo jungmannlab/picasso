@@ -12535,7 +12535,7 @@ def _resi(
 
     # Rename 'group' to 'cluster_id' for clarity
     all_resi["cluster_id"] = all_resi["group"]
-    all_resi.drop(columns=["group"], inplace=True)
+    all_resi = all_resi.drop(columns=["group"])
     all_resi = all_resi.sort_values(kind="quicksort", by="frame")
 
     entry = {

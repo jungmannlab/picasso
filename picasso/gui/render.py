@@ -22355,12 +22355,11 @@ class View(QtWidgets.QLabel, idle.SpillableChannels):
                 spacing=spacing,
             )
             if use_picks:  # discard the pick groups and reset picks
-                for locs, had_group in zip(channels, grouped):
-                    locs.drop(columns="group", inplace=True)
+                for i, had_group in enumerate(grouped):
+                    locs = channels[i].drop(columns="group")
                     if had_group:  # put back the previous grouping
-                        locs.rename(
-                            columns={"group_input": "group"}, inplace=True
-                        )
+                        locs = locs.rename(columns={"group_input": "group"})
+                    channels[i] = locs
                 self._set_picks([], [])
             for channel, (locs, info) in enumerate(zip(channels, infos)):
                 # new lists, the old ones may be shared with linked windows
@@ -24498,7 +24497,7 @@ class Window(QtWidgets.QMainWindow):
                 **lib.step_info("Remove columns"),
                 "Removed columns": to_remove,
             }
-            locs.drop(columns=to_remove, inplace=True)
+            locs = locs.drop(columns=to_remove)
 
             with self.view.undo_step("Remove columns"):
                 self.view.locs[channel] = locs

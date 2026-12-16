@@ -8161,9 +8161,9 @@ def export_thunderstorm(
     if "z" in loctxt.columns:
         column_mapper["z"] = "z [nm]"
     if "len" in loctxt.columns:
-        loctxt.rename(columns={"len": "detections"}, inplace=True)
-    loctxt.rename(columns=column_mapper, inplace=True)
-    loctxt.drop(columns=["lpx", "lpy"], inplace=True)
+        loctxt = loctxt.rename(columns={"len": "detections"})
+    loctxt = loctxt.rename(columns=column_mapper)
+    loctxt = loctxt.drop(columns=["lpx", "lpy"])
     # change the order of columns
     columns_final = [
         "id",
@@ -8183,11 +8183,8 @@ def export_thunderstorm(
         columns_final.remove("z [nm]")
         columns_final.remove("sigma2 [nm]")
         columns_final[4] = "sigma [nm]"
-        loctxt.rename(
-            columns={"sigma1 [nm]": "sigma [nm]"},
-            inplace=True,
-        )
-        loctxt.drop(columns=["sigma2 [nm]"], inplace=True)
+        loctxt = loctxt.rename(columns={"sigma1 [nm]": "sigma [nm]"})
+        loctxt = loctxt.drop(columns=["sigma2 [nm]"])
     if "detections" not in loctxt.columns:
         columns_final.remove("detections")
     loctxt = loctxt[columns_final]
@@ -9366,7 +9363,7 @@ def _import_text(
                 column = column.astype(np.float32)
             locs[new_name] = column
     locs = locs.sort_values(by="frame", kind="stable")
-    locs.reset_index(drop=True, inplace=True)
+    locs = locs.reset_index(drop=True)
 
     img_info = lib.step_info(step)
     img_info["File"] = path
@@ -10774,7 +10771,7 @@ def import_pyme(
     locs = pd.DataFrame(data)
     locs, n_dropped = _drop_non_positive_precision(locs, path)
     locs = locs.sort_values(kind="quicksort", by="frame")
-    locs.reset_index(drop=True, inplace=True)
+    locs = locs.reset_index(drop=True)
 
     # the canvas covers the camera ROI and every localization
     width = metadata.get("Camera.ROIWidth")
