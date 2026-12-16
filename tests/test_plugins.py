@@ -554,6 +554,11 @@ class TestModuleCache:
         assert plugins.load_api_plugins()["v"] == 1
 
         _write(_isolated_plugins_dir, "v.py", 'PICASSO_API = {"v": 2}')
+        # Windows' clock ticks every ~16 ms, so both writes can get the
+        # same time
+        path = os.path.join(_isolated_plugins_dir, "v.py")
+        mtime = os.stat(path).st_mtime_ns + 20_000_000
+        os.utime(path, ns=(mtime, mtime))
 
         assert plugins.load_api_plugins()["v"] == 2
 

@@ -112,13 +112,15 @@ def describe_orientation(orientation: str) -> str:
     Returns
     -------
     description : str
-        E.g., "stage X → left, stage Y → up" for ``"-x, -y"``: a tile
+        E.g., "stage X -> left, stage Y -> up" for ``"-x, -y"``: a tile
         at a larger stage X lies to the left in the image, one at a
         larger stage Y above.
     """
     matrix = np.array(ORIENTATIONS[orientation], dtype=int)
     x, y = (_DIRECTIONS[tuple(matrix[:, k])] for k in range(2))
-    return f"stage X → {x}, stage Y → {y}"
+    # ASCII only: the CLI prints it, and Windows encodes redirected output
+    # as cp1252, which has no arrows
+    return f"stage X -> {x}, stage Y -> {y}"
 
 
 #: Keys of the Micro-Manager stage position (micrometers).

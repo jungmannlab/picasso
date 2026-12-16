@@ -129,6 +129,9 @@ def gpu_backend():
     try:
         backend = WgpuBackend()
     except SplatBackendError as error:
+        # as in test_render_gpu.py: only FXC's shader errors are expected
+        if "shader compilation" in str(error) and "FXC" not in str(error):
+            raise
         pytest.skip(f"no usable GPU adapter: {error}")
     yield backend
     backend.close()
