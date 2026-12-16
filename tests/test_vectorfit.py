@@ -1347,6 +1347,8 @@ class TestGui:
             False,
             False,
             vectorfit_parameters=settings,
+            # spots given: no movie to cut them from
+            spots=np.zeros((len(identifications), BOX, BOX), np.uint16),
         )
         out = {}
         worker.finished = types.SimpleNamespace(
@@ -1453,6 +1455,8 @@ class TestGui:
         worker = localize_gui.FitWorker(
             None, [], {}, _identifications(1), BOX, "vectorfit",
             None, None, False, False, True,
+            # spots given: no movie to cut them from
+            spots=np.zeros((1, BOX, BOX), np.uint16),
         )  # fmt: skip
         worker.finished = types.SimpleNamespace(emit=lambda *a: None)
         worker.run()
