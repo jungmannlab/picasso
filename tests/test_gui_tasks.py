@@ -185,8 +185,10 @@ def test_input_is_blocked_while_running(qt_offscreen, parent):
 
 def test_phases_drive_one_dialog(qt_offscreen, parent):
     seen = []
+    listening = threading.Event()
 
     def fn(progress):
+        listening.wait(5)
         lib.start_phase(progress, "First phase", 4)
         for i in range(4):
             progress.set_value(i + 1)
@@ -197,6 +199,7 @@ def test_phases_drive_one_dialog(qt_offscreen, parent):
 
     task = lib.run_task(fn, "Start", parent, maximum=0)
     task.progress.phase_changed.connect(seen.append)
+    listening.set()
     _wait_until(qt_offscreen, lambda: not task.is_running())
     assert seen == ["First phase", "Second phase", "Third phase"]
 
@@ -394,6 +397,9 @@ def test_a_finished_task_leaves_the_game_open(
     release = threading.Event()
     results = []
     task = _blocked_task(parent, release, on_finished=results.append)
+    # Play is on the dialog, which shows after 500 ms; opened before that,
+    # the dialog would pop up over the game and pause it
+    _wait_until(qt_offscreen, task.dialog.isVisible)
     task.play()
     window = minigame.game_window()
     window.go_on()
