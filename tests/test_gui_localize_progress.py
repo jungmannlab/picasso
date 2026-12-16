@@ -398,6 +398,8 @@ def test_aborting_an_avg_fit_leaves_the_window_usable(
             window._start_fit_worker(worker)
             loop.exec()
             assert worker.wait(60_000)
+            # the loop can end before the window's own slots got the signal
+            QtCore.QCoreApplication.processEvents()
             return events
 
         events = run(abort=True)
