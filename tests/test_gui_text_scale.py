@@ -218,7 +218,8 @@ def test_export_current_view_has_the_saved_text_size(
 
 
 def test_rotation_angles_fit_with_large_text(qt_offscreen):
-    image = QtGui.QImage(200, 100, QtGui.QImage.Format.Format_RGB32)
+    # wide enough for the text in the wider default fonts of Linux
+    image = QtGui.QImage(300, 100, QtGui.QImage.Format.Format_RGB32)
     image.fill(QtGui.QColor("black"))
     render.draw_rotation_angles(image, (1.0, -2.0, 3.0), text_fontsize=36)
     # the text is drawn right-aligned inside the image

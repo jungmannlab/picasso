@@ -2561,8 +2561,8 @@ def ensure_sanity(locs: pd.DataFrame, info: list[dict]) -> pd.DataFrame:
     """
     locs = locs.copy()  # pandas SettingWithCopyWarning
     # no inf and nan:
-    locs.replace([np.inf, -np.inf], np.nan, inplace=True)
-    locs.dropna(axis=0, how="any", inplace=True)
+    locs = locs.replace([np.inf, -np.inf], np.nan)
+    locs = locs.dropna(axis=0, how="any")
     # other sanity checks:
     for key in io.MINIMUM_METADATA_KEYS:
         value = get_from_metadata(info, key)

@@ -34,7 +34,15 @@ def _locs(n: int = 20_000, seed: int = 0) -> pd.DataFrame:
     )
 
 
-INFO = [{"Width": FOV, "Height": FOV, "Frames": 1000, "Pixelsize": 100.0}]
+PIXELSIZE = 100.0  # nm
+INFO = [
+    {
+        "Width": int(FOV / PIXELSIZE),  # camera pixels
+        "Height": int(FOV / PIXELSIZE),
+        "Frames": 1000,
+        "Pixelsize": PIXELSIZE,
+    }
+]
 
 PICKS = [
     (1000.0, 1000.0),

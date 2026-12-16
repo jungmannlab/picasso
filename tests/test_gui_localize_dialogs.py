@@ -1995,9 +1995,8 @@ class TestPicksAsIdentifications:
         ids = spotted.identifications
         assert len(ids) == 2 * FRAMES
         # at the pick centers, in camera pixels
-        assert sorted(set(zip(ids["y"], ids["x"]))) == pytest.approx(
-            sorted(SPOTS)
-        )
+        centers = sorted(set(zip(ids["y"], ids["x"])))
+        np.testing.assert_allclose(centers, sorted(SPOTS))
         assert spotted.ready_for_fit
         assert not spotted.identifications_outdated()
         assert _status(spotted) == (
