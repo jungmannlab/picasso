@@ -264,7 +264,7 @@ def locs_from_fits(
                 "n_id": identifications["n_id"].to_numpy().astype(np.uint32),
             }
         )
-        locs.sort_values(by="n_id", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="n_id", kind="quicksort")
     else:
         locs = pd.DataFrame(
             {
@@ -281,5 +281,5 @@ def locs_from_fits(
                 **lib.net_gradient_column(identifications),
             }
         )
-        locs.sort_values(by="frame", kind="quicksort", inplace=True)
+        locs = locs.sort_values(by="frame", kind="quicksort")
     return locs

@@ -10699,6 +10699,9 @@ class TestContrastDialog:
         return np.stack([dim, bright])
 
     def _dialog(self):
+        # delete the window, not the dialog, which goes with it: deleting a
+        # dialog that holds the last reference to its parent window crashes
+        # PyQt6 6.12
         window = self._StubWindow(self._frames())
         return localize_gui.ContrastDialog(window), window
 
@@ -10720,7 +10723,7 @@ class TestContrastDialog:
             assert dialog.to_uint8(frame).min() == 0
             assert dialog.to_uint8(frame).max() == 255
         finally:
-            dialog.deleteLater()
+            window.deleteLater()
 
     def test_manual_range_does_not_follow_the_frame(self):
         """With Auto off a brighter frame must render brighter (clipping at
@@ -10742,7 +10745,7 @@ class TestContrastDialog:
                 atol=1,
             )
         finally:
-            dialog.deleteLater()
+            window.deleteLater()
 
     def test_unchecking_auto_keeps_the_values_and_redraws(self):
         """The change has to take effect immediately: before, only the next
@@ -10759,7 +10762,7 @@ class TestContrastDialog:
                 dialog.white_spinbox.value(),
             ) == (frame.min(), frame.max())
         finally:
-            dialog.deleteLater()
+            window.deleteLater()
 
     def test_typing_a_value_unchecks_auto_and_keeps_it(self):
         """Editing a spinbox turns Auto off; that must not bounce back and
@@ -10770,7 +10773,7 @@ class TestContrastDialog:
             assert not dialog.auto_checkbox.isChecked()
             assert dialog.white_spinbox.value() == 500
         finally:
-            dialog.deleteLater()
+            window.deleteLater()
 
     def test_set_frame_only_retunes_the_range_when_auto_is_on(self):
         """``Window.set_frame`` is what tracks the range per frame; with Auto

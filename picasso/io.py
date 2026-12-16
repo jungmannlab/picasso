@@ -8345,7 +8345,7 @@ def import_ts(path: str, pixelsize: float) -> tuple[pd.DataFrame, list[dict]]:
             values = values.astype(np.float32)
         locs[new_name] = values
 
-    locs.sort_values(kind="quicksort", by="frame", inplace=True)
+    locs = locs.sort_values(kind="quicksort", by="frame")
 
     img_info = lib.step_info("csv2hdf")
     img_info["File"] = path
@@ -9365,7 +9365,7 @@ def _import_text(
             if column.dtype.kind == "f":
                 column = column.astype(np.float32)
             locs[new_name] = column
-    locs.sort_values(by="frame", kind="stable", inplace=True)
+    locs = locs.sort_values(by="frame", kind="stable")
     locs.reset_index(drop=True, inplace=True)
 
     img_info = lib.step_info(step)
@@ -10142,7 +10142,7 @@ def import_smap(
 
     locs = pd.DataFrame(data)
     locs, n_dropped = _drop_non_positive_precision(locs, path)
-    locs.sort_values(kind="quicksort", by="frame", inplace=True)
+    locs = locs.sort_values(kind="quicksort", by="frame")
 
     img_info = lib.step_info("smap2hdf")
     img_info["File"] = path
@@ -10773,7 +10773,7 @@ def import_pyme(
 
     locs = pd.DataFrame(data)
     locs, n_dropped = _drop_non_positive_precision(locs, path)
-    locs.sort_values(kind="quicksort", by="frame", inplace=True)
+    locs = locs.sort_values(kind="quicksort", by="frame")
     locs.reset_index(drop=True, inplace=True)
 
     # the canvas covers the camera ROI and every localization

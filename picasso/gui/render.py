@@ -24563,10 +24563,9 @@ class Window(QtWidgets.QMainWindow):
                     all_locs = lib.concat_locs(
                         self.view.locs, source_column="channel"
                     )
-                    all_locs.sort_values(
+                    all_locs = all_locs.sort_values(
                         kind="quicksort",
                         by="frame",
-                        inplace=True,
                     )
                     info = self.view.infos[0] + [
                         {

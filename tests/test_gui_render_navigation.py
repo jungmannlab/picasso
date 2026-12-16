@@ -9,6 +9,7 @@ or Esc), and the Zoom tool's triple click / Home key fit.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -55,10 +56,10 @@ def test_middle_button_and_alt_left_pan_in_every_tool(view, tool):
     assert ctrl != start
     view.viewport = list(start)
     _drag(view, 40, 40, 70, 60, button=Btn.MiddleButton)
-    assert _viewport(view) == pytest.approx(ctrl)
+    assert _flat(view) == pytest.approx(np.ravel(ctrl))
     view.viewport = list(start)
     _drag(view, 40, 40, 70, 60, modifiers=Mod.AltModifier)
-    assert _viewport(view) == pytest.approx(ctrl)
+    assert _flat(view) == pytest.approx(np.ravel(ctrl))
     assert not view._pan
     # the drags added no picks or measure points
     assert view._picks == []
@@ -115,7 +116,7 @@ def test_the_rectangle_can_be_dragged_in_any_direction(view, tool):
             QtCore.QPoint(20, 30), QtCore.QPoint(84, 94)
         )
         view.mouseReleaseEvent(_Mouse(x1, y1, modifiers=modifiers))
-        assert _viewport(view) == pytest.approx(zoomed)
+        assert _flat(view) == pytest.approx(np.ravel(zoomed))
     assert view._picks == []
 
 
@@ -173,7 +174,7 @@ def test_triple_click_fits_with_the_zoom_tool_only(view):
     view.mouseReleaseEvent(_Mouse(50, 50))
     assert _viewport(view) == zoomed
     _triple_click(view, 50, 50)
-    assert _viewport(view) == pytest.approx(fitted)
+    assert _flat(view) == pytest.approx(np.ravel(fitted))
     assert not view.zoom_rectangle.active
     # picking keeps its clicks: a triple click adds no fit
     view._mode = "Pick"
@@ -195,7 +196,7 @@ def test_home_fits_the_image_to_the_window(view):
     assert QtGui.QKeySequence("Home") in action.shortcuts()
     assert QtGui.QKeySequence("Ctrl+W") in action.shortcuts()
     action.trigger()
-    assert _viewport(view) == pytest.approx(fitted)
+    assert _flat(view) == pytest.approx(np.ravel(fitted))
 
 
 def _flat(view):

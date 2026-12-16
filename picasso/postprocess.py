@@ -527,8 +527,8 @@ def picked_locs(
                 if group_locs is not None:
                     if add_group:
                         group_locs = lib.append_group(group_locs, i)
-                    group_locs.sort_values(
-                        by="frame", kind="quicksort", inplace=True
+                    group_locs = group_locs.sort_values(
+                        by="frame", kind="quicksort"
                     )
                     picked[i] = group_locs
                 n_done += 1
@@ -12536,7 +12536,7 @@ def _resi(
     # Rename 'group' to 'cluster_id' for clarity
     all_resi["cluster_id"] = all_resi["group"]
     all_resi.drop(columns=["group"], inplace=True)
-    all_resi.sort_values(kind="quicksort", by="frame", inplace=True)
+    all_resi = all_resi.sort_values(kind="quicksort", by="frame")
 
     entry = {
         **lib.step_info("RESI"),

@@ -4222,10 +4222,9 @@ class RotationWindow(QtWidgets.QMainWindow):
                     all_locs = lib.concat_locs(
                         self.window.view.locs, source_column="channel"
                     )
-                    all_locs.sort_values(
+                    all_locs = all_locs.sort_values(
                         kind="quicksort",
                         by="frame",
-                        inplace=True,
                     )
                     # the metadata of the localizations saved, i.e., of
                     # the main window, as Render combines them
