@@ -48,6 +48,10 @@ def gpu():
 
         backend = WgpuBackend()
     except SplatBackendError as error:
+        # Direct3D 12's FXC compiler rejects a shader (Picasso renders on
+        # the CPU then); any other shader error is a bug
+        if "shader compilation" in str(error) and "FXC" not in str(error):
+            raise
         pytest.skip(f"no usable GPU adapter: {error}")
     yield backend
     backend.close()
@@ -916,7 +920,7 @@ class TestAdapterSelection:
         with pytest.raises(SplatBackendError):
             WgpuBackend(adapter="no such graphics card")
 
-    def test_low_power_preference_works(self):
+    def test_low_power_preference_works(self, gpu):
         from picasso.render.gpu import WgpuBackend
 
         backend = WgpuBackend(adapter="low-power")
@@ -931,7 +935,7 @@ class TestIdleClose:
     never under a render in progress, and the next render starts a new
     device that renders the same."""
 
-    def test_close_without_waiting_skips_a_render_in_progress(self, locs):
+    def test_close_without_waiting_skips_a_render_in_progress(self, gpu, locs):
         from picasso.render.gpu import WgpuBackend
 
         backend = WgpuBackend()
@@ -951,7 +955,7 @@ class TestIdleClose:
         finally:
             backend.close()
 
-    def test_the_next_render_starts_a_new_device(self, locs, monkeypatch):
+    def test_the_next_render_starts_a_new_device(self, gpu, locs, monkeypatch):
         from picasso import lib
         from picasso.render.gpu import WgpuBackend
 
