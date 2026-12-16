@@ -122,9 +122,16 @@ ENV/
 # mypy
 .mypy_cache/
 
-# GPU installer build artifacts
+# CUDA installer build artifacts
+build_cuda/
+dist_cuda/
+build_cuda12/
+dist_cuda12/
 build_gpu/
 dist_gpu/
 
 # Generated GitHub release notes
 release/release_notes.txt
+
+# Windows shortcuts from picasso/gui/createShortcuts.ps1
+/*.lnk

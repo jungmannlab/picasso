@@ -39,7 +39,9 @@ import traceback
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import io
+from .. import io, lib_qt
+from . import theme
+from . import shortcuts, toolbars
 
 # Re-exported for backwards compatibility with code and tests that
 # imported these from this module before they moved to picasso.plugins.
@@ -76,6 +78,7 @@ from ..plugins import (  # noqa: F401
     install,
     is_compatible,
     is_enabled,
+    is_notified,
     is_safe_filename,
     is_safe_id,
     is_safe_repo_path,
@@ -87,6 +90,7 @@ from ..plugins import (  # noqa: F401
     read_local_source,
     save_state,
     set_enabled,
+    set_notified,
     sha256_bytes,
     status_for,
     uninstall,
@@ -113,7 +117,7 @@ def load_plugins(window, app_name: str) -> list:
 
     Parameters
     ----------
-    window
+    window : QtWidgets.QMainWindow
         The GUI main window; must expose ``plugin_menu``.
     app_name : str
         The GUI app name to filter by (e.g. ``"render"``).
@@ -180,12 +184,15 @@ def add_plugins_menu_actions(window, app_name: str) -> None:
         pending_action = menu.addAction(
             f"{count} plugin {noun} found but not enabled..."
         )
+        pending_action.setIcon(theme.icon("plugins-browse"))
         pending_action.triggered.connect(lambda: _open_store(window, app_name))
 
     store_action = menu.addAction("Browse online plugins...")
+    store_action.setIcon(theme.icon("plugins-browse"))
     store_action.triggered.connect(lambda: _open_store(window, app_name))
 
     open_action = menu.addAction("Open plugins folder...")
+    open_action.setIcon(theme.icon("open"))
     open_action.triggered.connect(
         lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(io.plugins_directory())
@@ -193,7 +200,18 @@ def add_plugins_menu_actions(window, app_name: str) -> None:
     )
 
     reload_action = menu.addAction("Reload plugins")
+    reload_action.setIcon(theme.icon("reload"))
     reload_action.triggered.connect(lambda: reload_plugins(window, app_name))
+
+    # show the plugins' actions on a toolbar customized to have them,
+    # also Render's 3D window, which is built before the plugins load
+    # and give them the user's shortcuts
+    toolbars.refresh(window)
+    shortcuts.refresh(window)
+    window_rot = getattr(window, "window_rot", None)
+    if window_rot is not None:
+        toolbars.refresh(window_rot)
+        shortcuts.refresh(window_rot)
 
 
 def _open_store(window, app_name: str) -> None:
@@ -280,6 +298,9 @@ class PluginStoreDialog(QtWidgets.QDialog):
         self.app_name = app_name
         self.state = load_state()
         self.manifest: list[dict] = []
+        # whether the manifest was fetched; without it, every installed
+        # plugin would look dropped from the registry
+        self.online = False
 
         self.setWindowTitle("Online plugins")
         self.resize(900, 500)
@@ -296,11 +317,24 @@ class PluginStoreDialog(QtWidgets.QDialog):
         self.show_all.stateChanged.connect(self._populate)
         layout.addWidget(self.show_all)
 
-        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table = QtWidgets.QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["Plugin", "App", "Description", "Status", "Enabled", "Action"]
+            [
+                "Plugin",
+                "App",
+                "Description",
+                "Status",
+                "Enabled",
+                "Notify",
+                "Action",
+            ]
         )
         self.table.verticalHeader().setVisible(False)
+        # rows as tall as the action buttons (the default row height clips
+        # them on macOS) and the wrapped descriptions
+        self.table.verticalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+        )
         self.table.setEditTriggers(
             QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
         )
@@ -335,25 +369,23 @@ class PluginStoreDialog(QtWidgets.QDialog):
     def _refresh(self) -> None:
         """(Re)download the manifest and rebuild the table."""
         self.state = load_state()
-        QtWidgets.QApplication.setOverrideCursor(
-            QtGui.QCursor(QtCore.Qt.CursorShape.WaitCursor)
-        )
-        try:
-            self.manifest = fetch_manifest()
-            self.status_label.setText(
-                f"Plugins available from {REPO}. Downloads are checked "
-                "against the hash published in the registry, but a plugin "
-                "still runs with full access to your computer once enabled — "
-                "use 'View source' and only enable plugins you trust."
-            )
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.manifest = []
-            self.status_label.setText(
-                "Could not reach the online plugin registry "
-                f"({exc}). Check your connection and press Refresh."
-            )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        with lib_qt.wait_cursor():
+            try:
+                self.manifest = fetch_manifest()
+                self.online = True
+                self.status_label.setText(
+                    f"Plugins available from {REPO}. Downloads are checked "
+                    "against the hash published in the registry, but a plugin "
+                    "still runs with full access to your computer once enabled — "
+                    "use 'View source' and only enable plugins you trust."
+                )
+            except Exception as exc:  # noqa: BLE001 - surfaced to the user
+                self.manifest = []
+                self.online = False
+                self.status_label.setText(
+                    "Could not reach the online plugin registry "
+                    f"({exc}). Check your connection and press Refresh."
+                )
         self._populate()
 
     def _visible_entries(self) -> list[dict]:
@@ -379,6 +411,12 @@ class PluginStoreDialog(QtWidgets.QDialog):
         self.table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             status = status_for(entry, self.state)
+            description = entry.get("description", "")
+            status_text = _STATUS_TEXT.get(status, status)
+            if status == ORPHAN and not self.online:
+                # not known to be unlisted: the registry was not reached
+                description = "(the online registry could not be reached)"
+                status_text = _STATUS_TEXT[UP_TO_DATE]
 
             name_item = QtWidgets.QTableWidgetItem(
                 str(entry.get("display_name", entry["id"]))
@@ -401,10 +439,9 @@ class PluginStoreDialog(QtWidgets.QDialog):
             self.table.setItem(
                 row,
                 2,
-                QtWidgets.QTableWidgetItem(entry.get("description", "")),
+                QtWidgets.QTableWidgetItem(description),
             )
 
-            status_text = _STATUS_TEXT.get(status, status)
             installed = self.state["plugins"].get(entry["id"])
             if status == UPDATE_AVAILABLE and installed:
                 status_text += f" ({installed.get('version')} → {version})"
@@ -417,8 +454,9 @@ class PluginStoreDialog(QtWidgets.QDialog):
             self.table.setItem(row, 3, status_item)
 
             self.table.setCellWidget(row, 4, self._enabled_widget(entry))
+            self.table.setCellWidget(row, 5, self._notify_widget(entry))
             self.table.setCellWidget(
-                row, 5, self._action_widget(entry, status)
+                row, 6, self._action_widget(entry, status)
             )
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setSectionResizeMode(
@@ -455,6 +493,29 @@ class PluginStoreDialog(QtWidgets.QDialog):
         )
         check.clicked.connect(
             lambda checked, f=filename: self._toggle_enabled(f, checked)
+        )
+        box.addWidget(check)
+        return container
+
+    def _notify_widget(self, entry: dict) -> QtWidgets.QWidget:
+        """A checkbox controlling whether Picasso tells at startup that
+        an update of the installed plugin is available (see
+        ``plugins.available_updates``); a placeholder for plugins not
+        installed from the registry."""
+        container = QtWidgets.QWidget()
+        box = QtWidgets.QHBoxLayout(container)
+        box.setContentsMargins(2, 2, 2, 2)
+        plugin_id = entry["id"]
+        if entry.get("_local") or plugin_id not in self.state["plugins"]:
+            box.addWidget(QtWidgets.QLabel("—"))
+            return container
+        check = QtWidgets.QCheckBox()
+        check.setChecked(is_notified(self.state, plugin_id))
+        check.setToolTip(
+            "Tell at startup when an update of this plugin is available."
+        )
+        check.clicked.connect(
+            lambda checked, i=plugin_id: set_notified(self.state, i, checked)
         )
         box.addWidget(check)
         return container
@@ -649,7 +710,31 @@ class PluginStoreDialog(QtWidgets.QDialog):
         self._reload_app()
         self._populate()
 
+    def _confirm_uninstall(self, entry: dict) -> bool:
+        """Confirm deleting a plugin's file, saying when it cannot be
+        downloaded again."""
+        name = entry.get("display_name", entry["id"])
+        text = f"Uninstall '{name}'? Its file is deleted from your plugins "
+        if entry.get("_orphan") and self.online:
+            text += (
+                "folder.\n\nThis plugin is no longer in the online registry, "
+                "so it cannot be installed again from here."
+            )
+        else:
+            text += "folder, including any changes you made to it."
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Uninstall plugin?",
+            text,
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        return reply == QtWidgets.QMessageBox.StandardButton.Yes
+
     def _uninstall(self, entry: dict) -> None:
+        if not self._confirm_uninstall(entry):
+            return
         uninstall(entry["id"], self.state)
         self._reload_app()
         self._populate()

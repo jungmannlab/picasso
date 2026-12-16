@@ -2,15 +2,32 @@
 picasso.clusterer
 ~~~~~~~~~~~~~~~~~
 
-Clusterer for single molecules optimized for DNA-PAINT.
-Additionally, contains implementations of DBSCAN and HDBSCAN and other
-clustering-related functions.
+Clustering of localizations and analysis of the resulting clusters.
 
-SMLM clusterer is based on:
-* Schlichthaerle, et al. Nature Comm, 2021
-  (DOI: 10.1038/s41467-021-22606-1)
-* Reinhardt, Masullo, Baudrexel, Steen, et al. Nature, 2023
-  (DOI: 10.1038/s41586-023-05925-9)
+- ``cluster``: the SMLM clusterer, optimized for resolving single
+  molecules in DNA-PAINT data. Based on Schlichthaerle et al. (2021)
+  and Reinhardt et al. (2023).
+- ``dbscan``, ``hdbscan``: wrappers around scikit-learn's DBSCAN and
+  HDBSCAN.
+- ``find_cluster_centers``: one localization-like row per cluster
+  (position, spread, size, number of binding events).
+- ``cluster_areas``: cluster areas/volumes from thresholded images.
+- ``test_subclustering``: checks a molecular map for molecules that
+  were wrongly split into several.
+
+All clustering functions add a ``group`` column with the cluster id
+and remove unclustered localizations.
+
+References
+----------
+Schlichthaerle, T., Lindner, C. & Jungmann, R. Super-resolved
+visualization of single DNA-based tension sensors in cell adhesion. Nat
+Commun 12, 2510 (2021).
+https://doi.org/10.1038/s41467-021-22606-1
+
+Reinhardt, S. C. M. et al. Ångström-resolution fluorescence microscopy.
+Nature 617, 711-716 (2023).
+https://doi.org/10.1038/s41586-023-05925-9
 
 :authors: Rafal Kowalewski, Susanne Reinhardt,
     Thomas Schlichthaerle
@@ -20,34 +37,51 @@ SMLM clusterer is based on:
 from __future__ import annotations
 
 import itertools
-from typing import Callable, Literal
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
-from tqdm import tqdm
 from scipy.spatial import ConvexHull, KDTree, QhullError
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import DBSCAN, HDBSCAN
 
-from . import lib, masking, __version__
+from . import lib, masking
+
+#: scikit-learn's HDBSCAN fails with a TypeError for cluster_eps > 0 on
+#: some data with NumPy 2.4 and later, which no longer converts a
+#: one-element array to a number (scikit-learn issue 33219, unfixed in
+#: scikit-learn 1.9.1). The one-click installers ship NumPy 2.3.
+_HDBSCAN_EPSILON_BUG = np.lib.NumpyVersion(np.__version__) >= "2.4.0"
+_HDBSCAN_EPSILON_ISSUE = (
+    "https://github.com/scikit-learn/scikit-learn/issues/33219"
+)
+
+__all__ = [
+    "cluster",
+    "dbscan",
+    "hdbscan",
+    "find_cluster_centers",
+    "cluster_areas",
+    "test_subclustering",
+]
 
 
 def _frame_analysis(frame: pd.SeriesGroupBy, n_frames: int) -> int:
-    """Verify which clusters pass basic frame analysis. Reject clusters
-    whose mean frame is outside of the [20, 80] % (max frame) range or
-    any 1/20th of measurement's time contains more than 80 % of
-    localizations.
+    """Check whether one cluster passes basic frame analysis.
 
-    Assumes frame to be a ``pandas.SeriesGroupBy`` object, grouped by
-    cluster ids.
+    A cluster fails if its mean frame lies outside 20-80 % of
+    ``n_frames``, or if more than 80 % of its localizations fall into
+    one twentieth of ``n_frames``. Both indicate sticking events or
+    other non-repetitive signal rather than repeated DNA-PAINT binding.
 
     Parameters
     ----------
-    frame : pandas.SeriesGroupBy
-        Frame number for a given cluster; grouped by cluster ids.
+    frame : pandas.Series
+        Frame numbers of the localizations of one cluster (one group of
+        a ``SeriesGroupBy``, as passed by ``groupby().apply``).
     n_frames : int
-        Acquisition time given in frames.
+        Number of frames the time range spans.
 
     Returns
     -------
@@ -78,25 +112,27 @@ def _frame_analysis(frame: pd.SeriesGroupBy, n_frames: int) -> int:
 def frame_analysis(
     labels: lib.IntArray1D, frame: lib.IntArray1D
 ) -> lib.IntArray1D:
-    """Perform basic frame analysis on clustered localizations. Reject
-    clusters whose mean frame is outside of the [20, 80] % (max frame)
-    range or any 1/20th of measurement's time contains more than 80 % of
-    localizations.
+    """Reject clusters that fail basic frame analysis.
 
-    Uses ``pandas`` for fast calculations using groupby().
+    Repeated DNA-PAINT binding spreads a cluster's localizations over
+    the whole acquisition, while sticking events are concentrated in
+    time. A cluster is rejected if its mean frame lies outside 20-80 %
+    of the time range, or if more than 80 % of its localizations fall
+    into one twentieth of it. The time range is taken as frame 0 to the
+    last frame in ``frame``.
 
     Parameters
     ----------
     labels : lib.IntArray1D
-        Cluster labels (-1 means no cluster assigned).
+        Cluster label of each localization (-1 means no cluster
+        assigned). Modified in place.
     frame : lib.IntArray1D
-        Frame number for each localization.
+        Frame number of each localization.
 
     Returns
     -------
     labels : lib.IntArray1D
-        Cluster labels for each localization (-1 means no cluster
-        assigned).
+        ``labels`` with the rejected clusters set to -1.
     """
     # group frames by cluster ids
     frame_pd = pd.Series(frame, index=labels)
@@ -122,7 +158,7 @@ def _build_neighbor_graph(
     tree: KDTree,
     X: lib.FloatArray2D,
     radius: float,
-    progress: Callable[[int], None] | None = None,
+    progress: lib.Progress,
 ) -> tuple[lib.IntArray1D, lib.IntArray1D]:
     """Build a compact (CSR-like) neighbor graph for all points in X.
 
@@ -147,9 +183,9 @@ def _build_neighbor_graph(
         Array of points of shape (n_points, n_dim).
     radius : float
         Clustering radius.
-    progress : callable or None, optional
-        Called with the cumulative number of points processed after
-        each batch. If None, no progress is reported.
+    progress : lib.Progress
+        Normalized progress tracker, set to the cumulative number of
+        points processed after each batch.
 
     Returns
     -------
@@ -183,8 +219,7 @@ def _build_neighbor_graph(
                     count=total,
                 )
             )
-        if progress is not None:
-            progress(end)
+        progress.set_value(end)
 
     indptr = np.zeros(n_points + 1, dtype=np.int64)
     np.cumsum(counts, out=indptr[1:])
@@ -199,63 +234,81 @@ def _cluster(
     X: lib.FloatArray2D,
     radius: float,
     min_locs: int,
-    frame: pd.Series | None = None,
-    progress: Callable[[int], None] | None = None,
+    frame: pd.Series | None,
+    progress: lib.Progress,
 ) -> lib.IntArray1D:
-    """Cluster points given by X with a given clustering radius and
-    minimum number of localizations within that radius using KDTree.
+    """Cluster points with the SMLM clusterer.
 
     The general workflow is as follows:
+
     1. Build a KDTree from the points in X.
-    2. For each point, find its neighbors within the given radius.
-    3. Identify local maxima, i.e., points with the most neighbors
-       within their neighborhood.
-    4. Assign cluster labels to all points. If two local maxima are
-       within the radius from each other, combine such clusters.
+    2. For each point, find its neighbors within ``radius`` (the point
+       itself included).
+    3. Identify local maxima: points that have more than ``min_locs``
+       neighbors and no neighbor with more neighbors than themselves.
+    4. Assign each local maximum and its neighbors to a cluster. A
+       local maximum that already belongs to another one's cluster
+       adds its unassigned neighbors to that cluster instead of
+       starting a new one.
+    5. Remove clusters with fewer than ``min_locs`` points and, if
+       ``frame`` is given, clusters failing ``frame_analysis``.
 
     The neighbor graph is built in batches and stored as compact NumPy
     arrays (see ``_build_neighbor_graph``) so peak memory stays bounded
     even for tens of millions of localizations.
 
-    Based on the algorithm published by Schichthaerle et al.
-    Nature Comm, 2021 (10.1038/s41467-021-22606-1) and first implemented
-    in Reinhardt, Masullo, Baudrexel, Steen, et al. Nature, 2023
-    (10.1038/s41586-023-05925-9).
+    Based on the algorithm published by Schlichthaerle et al. (2021) and
+    first implemented in Reinhardt et al. (2023).
 
     Parameters
     ----------
     X : lib.FloatArray2D
         Array of points of shape (n_points, n_dim) to be clustered.
     radius : float
-        Clustering radius.
+        Clustering radius, in the units of ``X``.
     min_locs : int
-        Minimum number of localizations in a cluster.
-    frame : pd.Series or None, optional
+        Minimum number of localizations in a cluster, also used as the
+        neighbor threshold for local maxima (step 3).
+    frame : pd.Series or None
         Frame number of each localization. If None, no frame analysis
         is performed.
-    progress : callable or None, optional
-        Called with the cumulative number of localizations processed
-        while building the neighbor graph (the main, O(n) step). If
-        None, no progress is reported.
+    progress : lib.Progress
+        Normalized progress tracker (see ``lib.normalize_progress``);
+        reports "Clustering" over the localizations while building the
+        neighbor graph (the main, O(n) step).
 
     Returns
     -------
     labels : lib.IntArray1D
         Cluster labels for each localization (-1 means no cluster
         assigned).
+
+    References
+    ----------
+    Schlichthaerle, T., Lindner, C. & Jungmann, R. Super-resolved
+    visualization of single DNA-based tension sensors in cell adhesion.
+    Nat Commun 12, 2510 (2021).
+    https://doi.org/10.1038/s41467-021-22606-1
+
+    Reinhardt, S. C. M. et al. Ångström-resolution fluorescence
+    microscopy. Nature 617, 711-716 (2023).
+    https://doi.org/10.1038/s41586-023-05925-9
     """
     n_points = X.shape[0]
 
     # build kdtree and a compact, batched neighbor graph (bounded memory)
     tree = KDTree(X)
+    lib.start_phase(progress, "Clustering", n_points, unit="loc")
+    progress.set_value(0)
     indptr, indices = _build_neighbor_graph(tree, X, radius, progress)
+    progress.set_value(n_points)
 
     # number of neighbors of each point (point is its own neighbor)
     counts = np.diff(indptr).astype(np.int32)
 
     # find local maxima, i.e., points with the most neighbors within
     # their neighborhood. ``reduceat`` computes, per point, the maximum
-    # neighbor count over that point's neighborhood in one vectorised
+    # neighbor count over that point's neighborhood in one vectorized
     # pass (no Python loop over all points).
     if n_points:
         neighbor_max = np.maximum.reduceat(counts[indices], indptr[:-1])
@@ -300,24 +353,31 @@ def cluster_2D(
     radius: float,
     min_locs: int,
     fa: bool,
-    progress: Callable[[int], None] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> lib.IntArray1D:
-    """Prepare 2D input to be used by ``_cluster``.
+    """Cluster 2D localizations with the SMLM clusterer and return the
+    labels.
+
+    Low-level helper of ``cluster``, which also adds the labels to the
+    localizations and records metadata.
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be clustered.
+        Localizations to be clustered. Must contain "x" and "y", and
+        "frame" if ``fa`` is True.
     radius : float
-        Clustering radius.
+        Clustering radius (nm).
     min_locs : int
-        Minimum number of localizations in a cluster.
+        Minimum number of localizations in a cluster, see ``cluster``.
     fa : bool
-        True, if basic frame analysis is to be performed.
-    progress : callable or None, optional
-        Called with the cumulative number of localizations processed
-        while building the neighbor graph. If None, no progress is
-        reported.
+        If True, clusters failing basic frame analysis are rejected,
+        see ``frame_analysis``.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Clustering" over the
+        localizations. Default is None.
 
     Returns
     -------
@@ -332,7 +392,8 @@ def cluster_2D(
     else:
         frame = locs["frame"]
 
-    labels = _cluster(X, radius, min_locs, frame, progress)
+    with lib.tracked_progress(progress, "Clustering", unit="loc") as progress:
+        labels = _cluster(X, radius, min_locs, frame, progress)
 
     return labels
 
@@ -343,9 +404,13 @@ def cluster_3D(
     radius_z: float,
     min_locs: int,
     fa: bool,
-    progress: Callable[[int], None] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> lib.IntArray1D:
-    """Prepare 3D input to be used by ``_cluster``.
+    """Cluster 3D localizations with the SMLM clusterer and return the
+    labels.
+
+    Low-level helper of ``cluster``, which also adds the labels to the
+    localizations and records metadata.
 
     Scales z coordinates by ``radius_xy / radius_z`` so that a Euclidean
     neighborhood search with radius ``radius_xy`` in the scaled space
@@ -355,22 +420,22 @@ def cluster_3D(
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be clustered.
+        Localizations to be clustered. Must contain "x", "y" and "z",
+        and "frame" if ``fa`` is True.
     radius_xy : float
-        Clustering radius in x and y directions, in the same units as
-        ``locs["x"]`` / ``locs["y"]`` (camera pixels).
+        Clustering radius in x and y directions (nm).
     radius_z : float
-        Clustering radius in z direction, in the same units as
-        ``locs["z"]`` (camera pixels after ``cluster()``'s nm-to-px
-        conversion).
+        Clustering radius in z direction (nm).
     min_locs : int
-        Minimum number of localizations in a cluster.
+        Minimum number of localizations in a cluster, see ``cluster``.
     fa : bool
-        True, if basic frame analysis is to be performed.
-    progress : callable or None, optional
-        Called with the cumulative number of localizations processed
-        while building the neighbor graph. If None, no progress is
-        reported.
+        If True, clusters failing basic frame analysis are rejected,
+        see ``frame_analysis``.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Clustering" over the
+        localizations. Default is None.
 
     Returns
     -------
@@ -379,7 +444,9 @@ def cluster_3D(
         assigned).
     """
     radius = radius_xy
-    X = locs[["x", "y", "z"]].to_numpy()
+    # a copy, since z is scaled in place (pandas 3 returns read-only
+    # views of the columns)
+    X = locs[["x", "y", "z"]].to_numpy(copy=True)
     X[:, 2] *= radius_xy / radius_z
 
     if not fa:
@@ -387,162 +454,147 @@ def cluster_3D(
     else:
         frame = locs["frame"]
 
-    labels = _cluster(X, radius, min_locs, frame, progress)
+    with lib.tracked_progress(progress, "Clustering", unit="loc") as progress:
+        labels = _cluster(X, radius, min_locs, frame, progress)
 
     return labels
 
 
-def _resolve_progress(
-    progress: lib.ProgressDialog | Literal["console"] | None,
-    total: int,
-    description: str,
-    unit: str = "it",
-) -> Callable[[int], None] | None:
-    """Normalize a public ``progress`` argument into a ``set_value``
-    callback for the internal per-item loops.
-
-    Mirrors ``picasso.aim.aim``'s convention: ``None`` reports nothing,
-    ``"console"`` displays a tqdm progress bar, and a
-    ``lib.ProgressDialog`` drives a GUI progress bar. ``total`` is the
-    number of steps the callback will count up to; ``unit`` is the tqdm
-    unit label.
-
-    Returns
-    -------
-    callable
-        Called with the cumulative number of processed items.
-    """
-    progress = lib.normalize_progress(progress, description, unit=unit)
-    # set the range here so callers need not know the internal item
-    # count (e.g. number of KDTree batches or clusters)
-    progress.setMaximum(total)
-    return progress.set_value
-
-
 def cluster(
     locs: pd.DataFrame,
+    info: list[dict] | None = None,
+    *,
     radius_xy: float,
     min_locs: int,
     frame_analysis: bool,
     radius_z: float | None = None,
-    pixelsize: float | None = None,
-    return_info: bool = True,  # TODO: remove in v0.12.0
-    progress: lib.ProgressDialog | Literal["console"] | None = None,
-) -> tuple[pd.DataFrame, dict] | pd.DataFrame:
-    """Cluster localizations from single molecules (SMLM clusterer).
+    progress: lib.Progress | Literal["console"] | None = None,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Cluster localizations of single molecules (SMLM clusterer).
 
-    The general workflow is as follows:
-    1. Build a KDTree from the points in X.
-    2. For each point, find its neighbors within the given radius.
-    3. Identify local maxima, i.e., points with the most neighbors
-       within their neighborhood.
-    4. Assign cluster labels to all points. If two local maxima are
-       within the radius from each other, combine such clusters.
+    Designed to group the repeated localizations of one DNA-PAINT
+    target into one cluster. The general workflow is as follows:
 
-    Based on the algorithm published by Schichthaerle et al.
-    Nature Comm, 2021 (10.1038/s41467-021-22606-1) and first implemented
-    in Reinhardt, Masullo, Baudrexel, Steen, et al. Nature, 2023
-    (10.1038/s41586-023-05925-9).
+    1. For each localization, find its neighbors within ``radius_xy``
+       (the localization itself included). In 3D, the neighborhood is
+       an ellipsoid with semi-axes ``(radius_xy, radius_xy,
+       radius_z)``.
+    2. Identify local maxima: localizations that have more than
+       ``min_locs`` neighbors and no neighbor with more neighbors than
+       themselves.
+    3. Assign each local maximum and its neighbors to a cluster. A
+       local maximum that already belongs to another one's cluster
+       adds its unassigned neighbors to that cluster instead of
+       starting a new one.
+    4. Remove clusters with fewer than ``min_locs`` localizations and,
+       if ``frame_analysis`` is True, clusters whose localizations are
+       concentrated in time (see below).
 
-    The recommended parameters are ``radius`` of 2*NeNA and ``min_locs``
-    of 10. Keep in mind that the parameters may vary between
-    applications, so we encourage you to experiment with them when
-    needed. Especially ``min_locs`` may vary between datasets.
+    Based on the algorithm published by Schlichthaerle et al. (2021) and
+    first implemented in Reinhardt et al. (2023).
+
+    The recommended (starting) parameters are ``radius_xy`` of 2*NeNA and
+    ``min_locs`` of 10. Keep in mind that the parameters may vary
+    between applications, so we encourage you to experiment with them
+    when needed. Especially ``min_locs`` may vary between datasets.
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be clustered.
+        Localizations to be clustered. 3D clustering is used if "z" is
+        present.
+    info : list of dicts or None, optional
+        Metadata of ``locs``, carried over into the returned metadata.
+        Default is None.
     radius_xy : float
-        Clustering radius in xy plane (camera pixels).
+        Clustering radius in xy plane (nm).
     min_locs : int
-        Minimum number of localizations in a cluster.
+        Minimum number of localizations in a cluster, also used as the
+        neighbor threshold for local maxima (step 2).
     frame_analysis : bool
-        If True, performs basic frame analysis.
+        If True, rejects clusters whose mean frame lies outside 20-80 %
+        of the acquisition, or with more than 80 % of their
+        localizations in one twentieth of it. Such clusters usually
+        come from sticking events rather than repeated binding.
     radius_z : float, optional
-        Clustering radius in z plane (camera pixels). Only used for
-        3D clustering.
-    pixelsize : int, optional
-        Camera pixel size in nm. Only needed for 3D clustering.
-    return_info : bool, optional
-        If True, returns a tuple of (locs, info), where locs is the
-        clustered localizations and info is a dictionary containing
-        clustering information.
-    return_info : bool, optional
-        If True, returns a tuple of (locs, info), where locs is the
-        clustered localizations and info is a dictionary containing
-        clustering information. Will be removed in v0.12.0 and both
-        locs and metadata will be returned.
-    progress : picasso.lib.ProgressDialog or "console" or None, optional
-        Tracks progress while building the neighbor graph (the main,
-        O(n) step). If "console", a tqdm progress bar is shown in the
-        console. If a ProgressDialog, a GUI progress bar is updated. If
-        None (default), no progress is displayed. Same convention as
-        ``picasso.aim.aim``.
+        Clustering radius in z (nm). Required for 3D clustering.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Clustering" over the
+        localizations while building the neighbor graph (the main, O(n)
+        step). Default is None.
 
     Returns
     -------
     locs : pd.DataFrame
-        Clusterered localizations, with column 'group' added, which
-        specifies cluster label for each localization. Noise (label -1)
-        is removed.
-    info : dict, optional
-        Dictionary containing clustering information, only returned if
-        return_info is True.
+        Clustered localizations, with the cluster id of each
+        localization in the ``group`` column. Ids are not consecutive.
+        Unclustered localizations are removed. An existing ``group``
+        column is moved to ``group_input``.
+    info : list of dicts
+        Metadata of the clustered localizations: ``info`` with an entry
+        recording the clustering appended, see ``lib.append_metadata``.
+
+    Raises
+    ------
+    ValueError
+        If ``locs`` is 3D and ``radius_z`` is None.
+
+    See Also
+    --------
+    find_cluster_centers : Summarizes each cluster as one localization.
+
+    References
+    ----------
+    Schlichthaerle, T., Lindner, C. & Jungmann, R. Super-resolved
+    visualization of single DNA-based tension sensors in cell adhesion.
+    Nat Commun 12, 2510 (2021).
+    https://doi.org/10.1038/s41467-021-22606-1
+
+    Reinhardt, S. C. M. et al. Ångström-resolution fluorescence
+    microscopy. Nature 617, 711-716 (2023).
+    https://doi.org/10.1038/s41586-023-05925-9
     """
-    if not return_info:
-        lib.deprecation_warning(
-            "In v0.12.0, return_info will not be an argument and"
-            "cluster will always return both locs and cluster info."
-        )
     locs = locs.copy()
     n_raw = len(locs)
-    progress_cb = _resolve_progress(progress, n_raw, "Clustering", unit="loc")
-    if "z" in locs.columns:  # 3D
-        if pixelsize is None or radius_z is None:
-            raise ValueError(
-                "Camera pixel size and clustering radius in z must be"
-                " specified for 3D clustering."
+    if "z" in locs.columns and radius_z is None:  # 3D
+        raise ValueError(
+            "The clustering radius in z must be specified for 3D clustering."
+        )
+    with lib.tracked_progress(progress, "Clustering", unit="loc") as progress:
+        if "z" in locs.columns:  # 3D
+            labels = cluster_3D(
+                locs,
+                radius_xy,
+                radius_z,
+                min_locs,
+                frame_analysis,
+                progress,
             )
-        locs["z"] /= pixelsize  # convert from nm to px
-        labels = cluster_3D(
-            locs,
-            radius_xy,
-            radius_z,
-            min_locs,
-            frame_analysis,
-            progress_cb,
-        )
-    else:
-        labels = cluster_2D(
-            locs,
-            radius_xy,
-            min_locs,
-            frame_analysis,
-            progress_cb,
-        )
+        else:
+            labels = cluster_2D(
+                locs,
+                radius_xy,
+                min_locs,
+                frame_analysis,
+                progress,
+            )
     locs = extract_valid_labels(locs, labels)
-    if "z" in locs.columns:
-        locs["z"] *= pixelsize  # convert back to nm
     n_clusters = len(locs)
-    info = {
-        "Generated by": f"Picasso v{__version__} SMLM clusterer",
+    entry = {
+        **lib.step_info("SMLM clusterer"),
         "Number of clusters": len(np.unique(locs["group"])),
         "Min. cluster size": min_locs,
         "Performed basic frame analysis": frame_analysis,
         "Fraction of rejected locs (%)": 100 * (n_raw - n_clusters) / n_raw,
     }
-    unit = "nm" if pixelsize is not None else "px"
-    pixelsize = pixelsize if pixelsize is not None else 1
     if "z" in locs.columns:
-        info[f"Clustering radius xy ({unit})"] = radius_xy * pixelsize
-        info[f"Clustering radius z ({unit})"] = radius_z * pixelsize
+        entry["Clustering radius xy (nm)"] = radius_xy
+        entry["Clustering radius z (nm)"] = radius_z
     else:
-        info[f"Clustering radius ({unit})"] = radius_xy * pixelsize
-    if return_info:
-        return locs, info
-    else:
-        return locs
+        entry["Clustering radius (nm)"] = radius_xy
+    return locs, lib.append_metadata(info, entry)
 
 
 def _dbscan(
@@ -553,7 +605,7 @@ def _dbscan(
 ) -> lib.IntArray1D:
     """Find DBSCAN cluster labels, given data points and parameters.
 
-    See Ester, et al. Inkdd, 1996. (Vol. 96, No. 34, pp. 226-231).
+    See Ester et al. (1996).
 
     Parameters
     ----------
@@ -563,8 +615,8 @@ def _dbscan(
     radius : float
         DBSCAN search radius, often referred to as "epsilon".
     min_density : int
-        Number of points within radius to consider a given point a core
-        sample.
+        Number of points within radius (the point itself included) for
+        a point to be a core point.
     min_locs : int, optional
         Minimum number of localizations in a cluster. Clusters with
         fewer localizations will be removed. Default is 0.
@@ -574,6 +626,13 @@ def _dbscan(
     labels : lib.IntArray1D
         Cluster labels for each point. Shape: (N,). -1 means no cluster
         assigned.
+
+    References
+    ----------
+    Ester, M., Kriegel, H.-P., Sander, J. & Xu, X. A density-based
+    algorithm for discovering clusters in large spatial databases with
+    noise. In Proc. 2nd Int. Conf. Knowledge Discovery and Data Mining
+    (KDD-96) 226-231 (AAAI Press, 1996).
     """
     db = DBSCAN(eps=radius, min_samples=min_density).fit(X)
     labels = db.labels_.astype(np.int32)
@@ -585,16 +644,20 @@ def _dbscan(
 
 def dbscan(
     locs: pd.DataFrame,
+    info: list[dict] | None = None,
+    *,
     radius: float,
     min_samples: int,
     min_locs: int = 10,
-    pixelsize: float | None = None,
     radius_z: float | None = None,
-    return_info: bool = True,  # TODO: remove in v0.12.0
-) -> tuple[pd.DataFrame, dict] | pd.DataFrame:
+) -> tuple[pd.DataFrame, list[dict]]:
     """Perform DBSCAN on localizations.
 
-    See Ester, et al. Inkdd, 1996. (Vol. 96, No. 34, pp. 226-231).
+    See Ester et al. (1996). Localizations with at least
+    ``min_samples`` localizations within ``radius`` are core points;
+    core points within ``radius`` of each other form one cluster, which
+    also takes in the non-core localizations within ``radius`` of its
+    core points. Uses scikit-learn's ``DBSCAN``.
 
     For 3D data with ``radius_z`` set, anisotropic clustering is used:
     z coordinates are scaled by ``radius / radius_z`` so that the
@@ -606,54 +669,53 @@ def dbscan(
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be clustered.
+        Localizations to be clustered. 3D clustering is used if "z" is
+        present.
+    info : list of dicts or None, optional
+        Metadata of ``locs``, carried over into the returned metadata.
+        Default is None.
     radius : float
-        DBSCAN search radius in the xy plane, usually referred to as
-        "epsilon". Same units as ``locs["x"]`` / ``locs["y"]``
-        (camera pixels).
+        DBSCAN search radius in the xy plane (nm), usually referred to
+        as "epsilon".
     min_samples : int
-        Number of localizations within radius to consider a given point
-        a core sample.
+        Number of localizations within ``radius`` (the localization
+        itself included) for a localization to be a core point.
     min_locs : int, optional
         Minimum number of localizations in a cluster. Clusters with
-        fewer localizations will be removed. Default is 0.
-    pixelsize : float, optional
-        Camera pixel size in nm. Only needed for 3D.
+        fewer localizations will be removed. Default is 10.
     radius_z : float, optional
-        DBSCAN search radius in z (camera pixels). If None (default),
+        DBSCAN search radius in z (nm). If None (default),
         the clustering is isotropic and uses ``radius`` in all
         dimensions. Only used for 3D.
-    return_info : bool, optional
-        If True, returns a tuple of (locs, info), where locs is the
-        clustered localizations and info is a dictionary containing
-        clustering information. Will be removed in v0.12.0 and both
-        locs and metadata will be returned.
 
     Returns
     -------
     locs : pd.DataFrame
-        Clusterered localizations, with column 'group' added, which
-        specifies cluster label for each localization. Noise (label -1)
-        is removed.
-    info : dict, optional
-        Dictionary containing clustering information, only returned if
-        return_info is True.
+        Clustered localizations, with the cluster id of each
+        localization in the ``group`` column. Unclustered localizations
+        are removed. An existing ``group`` column is moved to
+        ``group_input``.
+    info : list of dicts
+        Metadata of the clustered localizations: ``info`` with an entry
+        recording the clustering appended, see ``lib.append_metadata``.
+
+    See Also
+    --------
+    find_cluster_centers : Summarizes each cluster as one localization.
+
+    References
+    ----------
+    Ester, M., Kriegel, H.-P., Sander, J. & Xu, X. A density-based
+    algorithm for discovering clusters in large spatial databases with
+    noise. In Proc. 2nd Int. Conf. Knowledge Discovery and Data Mining
+    (KDD-96) 226-231 (AAAI Press, 1996).
     """
-    if not return_info:
-        lib.deprecation_warning(
-            "In v0.12.0, return_info will not be an argument and"
-            "dbscan will always return both locs and cluster info."
-        )
     locs = locs.copy()
     n_raw = len(locs)
     if "z" in locs.columns:
-        if pixelsize is None:
-            raise ValueError(
-                "Camera pixel size must be specified as an integer for 3D"
-                " clustering."
-            )
-        X = locs[["x", "y", "z"]].to_numpy()
-        X[:, 2] /= pixelsize
+        # a copy, since z is scaled in place (pandas 3 returns read-only
+        # views of the columns)
+        X = locs[["x", "y", "z"]].to_numpy(dtype=np.float64, copy=True)
         if radius_z is not None:
             X[:, 2] *= radius / radius_z
     else:
@@ -661,22 +723,17 @@ def dbscan(
     labels = _dbscan(X, radius, min_samples, min_locs)
     locs = extract_valid_labels(locs, labels)
     n_clusters = len(locs)
-    unit = "nm" if pixelsize is not None else "px"
-    pixelsize_unit = pixelsize if pixelsize is not None else 1
-    info = {
-        "Generated by": f"Picasso v{__version__} DBSCAN",
+    entry = {
+        **lib.step_info("DBSCAN"),
         "Number of clusters": len(np.unique(locs["group"])),
-        f"Radius ({unit})": radius * pixelsize_unit,
+        "Radius (nm)": radius,
         "Minimum local density": min_samples,
         "Min. localizations per cluster": min_locs,
         "Fraction of rejected locs (%)": 100 * (n_raw - n_clusters) / n_raw,
     }
     if "z" in locs.columns and radius_z is not None:
-        info[f"Radius z ({unit})"] = radius_z * pixelsize_unit
-    if return_info:
-        return locs, info
-    else:
-        return locs
+        entry["Radius z (nm)"] = radius_z
+    return locs, lib.append_metadata(info, entry)
 
 
 def _hdbscan(
@@ -687,7 +744,7 @@ def _hdbscan(
 ) -> lib.IntArray1D:
     """Find HDBSCAN cluster labels, given data points and parameters.
 
-    See Campello, et al. PAKDD, 2013 (DOI: 10.1007/978-3-642-37456-2_14).
+    See Campello et al. (2013).
 
     Parameters
     ----------
@@ -695,84 +752,123 @@ def _hdbscan(
         Array of shape (N, D), with N being the number of data points
         and D the number of dimensions.
     min_cluster_size : int
-        Minimum number of points in cluster.
+        Minimum number of points in a cluster.
     min_samples : int
-        Number of points within radius to consider a given point a core
-        sample.
+        Number of nearest neighbors (the point itself included) whose
+        farthest distance defines a point's core distance.
     cluster_eps : float, optional
-        Distance threshold. Clusters below this value will be merged.
+        Clusters that would split at distances below this threshold
+        are kept merged. Default is 0 (no merging).
 
     Returns
     -------
     labels : lib.IntArray1D
         Cluster labels for each point. Shape: (N,). -1 means no cluster
         assigned.
+
+    Raises
+    ------
+    RuntimeError
+        If ``cluster_eps`` > 0 runs into scikit-learn's HDBSCAN bug with
+        NumPy 2.4 and later (scikit-learn issue 33219).
+
+    References
+    ----------
+    Campello, R. J. G. B., Moulavi, D. & Sander, J. Density-based
+    clustering based on hierarchical density estimates. In Advances in
+    Knowledge Discovery and Data Mining (PAKDD 2013) 160-172 (Springer,
+    2013).
+    https://doi.org/10.1007/978-3-642-37456-2_14
     """
-    hdb = HDBSCAN(
-        min_samples=min_samples,
-        min_cluster_size=min_cluster_size,
-        cluster_selection_epsilon=cluster_eps,
-        copy=False,
-    ).fit(X)
+    try:
+        hdb = HDBSCAN(
+            min_samples=min_samples,
+            min_cluster_size=min_cluster_size,
+            cluster_selection_epsilon=cluster_eps,
+            copy=False,
+        ).fit(X)
+    except TypeError as error:
+        if cluster_eps > 0 and _HDBSCAN_EPSILON_BUG:
+            raise RuntimeError(
+                "HDBSCAN with a cluster selection epsilon above 0 fails "
+                f"with NumPy {np.__version__} because of a bug in "
+                f"scikit-learn ({_HDBSCAN_EPSILON_ISSUE}). Set the epsilon "
+                "to 0, or use NumPy older than 2.4, e.g., "
+                '"pip install numpy<2.4".'
+            ) from error
+        raise
     return hdb.labels_.astype(np.int32)
 
 
 def hdbscan(
     locs: pd.DataFrame,
+    info: list[dict] | None = None,
+    *,
     min_cluster_size: int,
     min_samples: int,
-    pixelsize: float | None = None,
     cluster_eps: float = 0.0,
-    return_info: bool = True,  # TODO: remove in v0.12.0
-) -> tuple[pd.DataFrame, dict] | pd.DataFrame:
+) -> tuple[pd.DataFrame, list[dict]]:
     """Perform HDBSCAN on localizations.
 
-    See Campello, et al. PAKDD, 2013 (DOI: 10.1007/978-3-642-37456-2_14).
+    See Campello et al. (2013). Unlike DBSCAN, HDBSCAN needs no search
+    radius: it builds a hierarchy of clusters over all density levels
+    and keeps the most stable ones, so clusters of different densities
+    are found in one run. Uses scikit-learn's ``HDBSCAN``. In 3D, x, y
+    and z are weighted equally.
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be clustered.
+        Localizations to be clustered. 3D clustering is used if "z" is
+        present.
+    info : list of dicts or None, optional
+        Metadata of ``locs``, carried over into the returned metadata.
+        Default is None.
     min_cluster_size : int
-        Minimum number of localizations in cluster.
+        Minimum number of localizations in a cluster.
     min_samples : int
-        Number of localizations within radius to consider a given point
-        a core sample.
-    pixelsize : float, optional
-        Camera pixel size in nm. Only needed for 3D.
+        Number of nearest neighbors (the localization itself included)
+        whose farthest distance defines a localization's core distance.
+        Larger values make the clustering more conservative: more
+        localizations are labeled as noise.
     cluster_eps : float, optional
-        Distance threshold. Clusters below this value will be merged.
-    return_info : bool, optional
-        If True, returns a tuple of (locs, info), where locs is the
-        clustered localizations and info is a dictionary containing
-        clustering information. Will be removed in v0.12.0 and both
-        locs and metadata will be returned.
+        Distance threshold (nm). Clusters that would split at distances
+        below it are kept merged, so dense structures are not broken
+        into many small clusters. Default is 0 (no merging).
 
     Returns
     -------
     locs : pd.DataFrame
-        Clusterered localizations, with column 'group' added, which
-        specifies cluster label for each localization. Noise (label -1)
-        is removed.
-    info : dict, optional
-        Dictionary containing clustering information, only returned if
-        return_info is True.
+        Clustered localizations, with the cluster id of each
+        localization in the ``group`` column. Unclustered localizations
+        are removed. An existing ``group`` column is moved to
+        ``group_input``.
+    info : list of dicts
+        Metadata of the clustered localizations: ``info`` with an entry
+        recording the clustering appended, see ``lib.append_metadata``.
+
+    Raises
+    ------
+    RuntimeError
+        If ``cluster_eps`` > 0 runs into scikit-learn's HDBSCAN bug with
+        NumPy 2.4 and later (scikit-learn issue 33219).
+
+    See Also
+    --------
+    find_cluster_centers : Summarizes each cluster as one localization.
+
+    References
+    ----------
+    Campello, R. J. G. B., Moulavi, D. & Sander, J. Density-based
+    clustering based on hierarchical density estimates. In Advances in
+    Knowledge Discovery and Data Mining (PAKDD 2013) 160-172 (Springer,
+    2013).
+    https://doi.org/10.1007/978-3-642-37456-2_14
     """
-    if not return_info:
-        lib.deprecation_warning(
-            "In v0.12.0, return_info will not be an argument and"
-            "cluster will always return both locs and cluster info."
-        )
     locs = locs.copy()
     n_raw = len(locs)
     if "z" in locs.columns:
-        if pixelsize is None:
-            raise ValueError(
-                "Camera pixel size (nm) must be specified as an integer for 3D"
-                " clustering."
-            )
         X = locs[["x", "y", "z"]].to_numpy()
-        X[:, 2] /= pixelsize
     else:
         X = locs[["x", "y"]].to_numpy()
     labels = _hdbscan(
@@ -780,31 +876,29 @@ def hdbscan(
     )
     locs = extract_valid_labels(locs, labels)
     n_clusters = len(locs)
-    info = {
-        "Generated by": f"Picasso v{__version__} HDBSCAN",
+    entry = {
+        **lib.step_info("HDBSCAN"),
         "Number of clusters": len(np.unique(locs["group"])),
         "Min. cluster": min_cluster_size,
         "Min. samples": min_samples,
-        "Intercluster distance": cluster_eps,
+        "Intercluster distance (nm)": cluster_eps,
         "Fraction of rejected locs (%)": 100 * (n_raw - n_clusters) / n_raw,
     }
-    if return_info:
-        return locs, info
-    else:
-        return locs
+    return locs, lib.append_metadata(info, entry)
 
 
 def extract_valid_labels(
     locs: pd.DataFrame,
     labels: lib.IntArray1D,
 ) -> pd.DataFrame:
-    """Extract localizations based on clustering results. Localizations
-    that were not clustered are excluded.
+    """Add cluster labels to localizations as the ``group`` column and
+    remove the unclustered ones (label -1).
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Localizations to be filtered.
+        Localizations to be filtered. Modified in place (the ``group``
+        column is assigned); pass a copy to keep the original.
     labels : lib.IntArray1D
         Array of cluster labels for each localization. -1 means no
         cluster assignment.
@@ -851,16 +945,19 @@ RESERVED_CENTER_COLUMNS = frozenset(
 def _aggregate_cluster_stats(
     locs: pd.DataFrame, has_z: bool
 ) -> tuple[pd.core.groupby.DataFrameGroupBy, dict]:
-    """One vectorised pass for per-group means, stds and sizes.
+    """Per-cluster means, standard deviations and sizes in one
+    vectorized pass.
 
     Every numeric column present in ``locs`` is averaged, except the
     ones ``find_cluster_centers`` derives itself
-    (``RESERVED_CENTER_COLUMNS``).
+    (``RESERVED_CENTER_COLUMNS``). Standard deviations are computed for
+    the frame and the coordinates only.
 
-    Returns the underlying ``groupby`` object (for downstream use such
-    as ``group_input.first()``) and a dict of plain NumPy arrays, one
-    per statistic, indexed positionally by sorted group id. The names of
-    the averaged non-coordinate columns are returned as ``extra_cols``.
+    Returns the ``groupby`` object (for downstream use such as
+    ``gb["group_input"].first()``) and a dict of plain NumPy arrays
+    indexed positionally by sorted group id: ``"<col>_mean"``,
+    ``"<col>_std"``, ``"n_locs"`` and ``"unique_groups"``, plus the
+    names of the averaged non-coordinate columns as ``"extra_cols"``.
     """
     coord_cols = ["frame", "x", "y", "z"] if has_z else ["frame", "x", "y"]
     extra_cols = [
@@ -891,8 +988,15 @@ def _count_binding_events(
     """Number of binding events per cluster.
 
     A new event starts whenever consecutive frames within a cluster are
-    more than 3 frames apart. Vectorised across all groups with one
+    more than 3 frames apart. Vectorized across all groups with one
     stable sort + one diff pass.
+
+    Parameters
+    ----------
+    group_arr : lib.IntArray1D
+        Cluster (group) id of each localization.
+    frame_arr : lib.IntArray1D
+        Frame number of each localization.
 
     Returns
     -------
@@ -907,7 +1011,7 @@ def _count_binding_events(
     group_s = group_arr[order]
     frame_s = frame_arr[order]
     new_event = np.empty(len(frame_s), dtype=bool)
-    new_event[0] = True
+    new_event[:1] = True  # no localizations, no events
     new_event[1:] = (group_s[1:] != group_s[:-1]) | (
         (frame_s[1:] - frame_s[:-1]) > 3
     )
@@ -923,41 +1027,44 @@ def _cluster_convex_hulls(
     group_s: lib.IntArray1D,
     unique_groups: lib.IntArray1D,
     has_z: bool,
-    pixelsize: float | None,
-    progress: Callable[[int], None] | None = None,
+    progress: lib.Progress,
 ) -> lib.FloatArray1D:
-    """Convex-hull area (2D) or volume (3D) per cluster.
+    """Convex-hull area (2D, nm^2) or volume (3D, nm^3) per cluster.
 
     The only per-cluster Python loop in ``find_cluster_centers``; runs
-    on raw NumPy slices of a group-sorted coordinate array. For datasets
-    with many clusters this is the run-time bottleneck, so an optional
-    ``progress`` callable (called with the number of clusters processed)
-    can be passed for feedback.
+    on raw NumPy slices of a group-sorted coordinate array. Clusters
+    whose points do not span a hull (too few or collinear/coplanar
+    points) get 0. ``progress`` reports "Calculating cluster centers"
+    over the clusters.
     """
     coord_cols = ["x", "y", "z"] if has_z else ["x", "y"]
     coords_sorted = (
         locs[coord_cols].to_numpy()[order].astype(np.float64, copy=True)
     )
-    if has_z:
-        coords_sorted[:, 2] /= pixelsize
     group_offsets = np.searchsorted(group_s, unique_groups, side="left")
     group_offsets = np.append(group_offsets, len(group_s))
-    convexhull = np.zeros(len(unique_groups), dtype=np.float64)
-    for i in range(len(unique_groups)):
+    n_clusters = len(unique_groups)
+    convexhull = np.zeros(n_clusters, dtype=np.float64)
+    lib.start_phase(
+        progress, "Calculating cluster centers", n_clusters, unit="cluster"
+    )
+    progress.set_value(0)
+    for i in range(n_clusters):
         X = coords_sorted[group_offsets[i] : group_offsets[i + 1]]
         try:
             convexhull[i] = ConvexHull(X).volume
         except QhullError:
             convexhull[i] = 0.0
-        if progress is not None:
-            progress(i + 1)
+        progress.set_value(i + 1)
+    progress.set_value(n_clusters)
     return convexhull
 
 
 def _weighted_z_means(
     locs: pd.DataFrame, group_arr: lib.IntArray1D
 ) -> lib.FloatArray1D:
-    """Per-cluster z mean weighted by 1/(lpx + lpy)^2 (per-row weights).
+    """Per-cluster mean of z, weighted by ``1 / (lpx + lpy)^2`` of each
+    localization.
 
     Falls back to the unweighted mean if ``lpx``/``lpy`` are missing.
     """
@@ -978,43 +1085,97 @@ def _weighted_z_means(
 
 def find_cluster_centers(
     locs: pd.DataFrame,
-    pixelsize: float | None = None,
-    progress: lib.ProgressDialog | Literal["console"] | None = None,
-) -> pd.DataFrame:
-    """Calculate cluster centers.
+    info: list[dict] | None = None,
+    *,
+    progress: lib.Progress | Literal["console"] | None = None,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Summarize each cluster of localizations as one localization.
 
-    Aggregations are computed in vectorised pandas/NumPy passes; the
-    only per-cluster Python loop is the convex hull, which operates on
-    raw NumPy slices.
+    Every value of the ``group`` column is treated as one cluster and
+    turned into one row of ``centers``. That row has the cluster's
+    mean position, its spread and size, and the per-cluster means of
+    the other localization columns. The result is a localization
+    table, so it can be saved with ``io.save_locs``, opened in Render
+    and Filter, and passed on to analyses that work on localizations
+    (e.g. nearest-neighbor or Ripley's analysis of the centers).
+
+    Typical input is the output of a clustering function in this
+    module (``dbscan``, ``hdbscan``, ``cluster``) or picked
+    localizations, where every pick is one group.
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Clustered localizations (contain group info). Must contain
-        "frame", "x", "y" and "group" (and "z" for 3D). Any other
-        numeric column present is averaged per cluster. Other numeric
-        columns are carried over as means.
-    pixelsize : float, optional
-        Camera pixel size (used for finding volume and 3D convex hull).
-        Only required for 3D localizations.
-    progress : picasso.lib.ProgressDialog or "console" or None, optional
-        Tracks progress of the per-cluster convex-hull pass (the
-        run-time bottleneck for datasets with many clusters). If
-        "console", a tqdm progress bar is shown in the console. If a
-        ProgressDialog, a GUI progress bar is updated. If None (default),
-        no progress is displayed. Same convention as ``picasso.aim.aim``.
+        Clustered localizations. Must contain "frame", "x", "y" and
+        "group", and "z" for 3D data (3D is detected from the presence
+        of "z"). Every row counts towards its group, so remove
+        unclustered localizations (``group == -1``) first. The
+        clustering functions in this module already do so.
+    info : list of dicts or None, optional
+        Metadata of ``locs``, carried over into the returned metadata.
+        Default is None.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Calculating cluster centers"
+        over the clusters (the per-cluster convex-hull pass, the
+        run-time bottleneck for datasets with many clusters). Default is
+        None.
 
     Returns
     -------
     centers : pd.DataFrame
-        Cluster centers saved in the format of localizations.
+        One row per cluster, sorted by group id, with the columns:
+
+        - ``frame``, ``std_frame``: mean and standard deviation of the
+          frames of the cluster's localizations.
+        - ``x``, ``y``: mean position (nm).
+        - ``z`` (3D only): mean axial position (nm), weighted by
+          ``1 / (lpx + lpy)^2`` of each localization. Unweighted if
+          ``locs`` has no ``lpx``/``lpy``.
+        - ``std_x``, ``std_y``, ``std_z`` (3D only): standard
+          deviations of the localization positions (nm), i.e. the
+          cluster's spatial extent.
+        - ``lpx``, ``lpy``, ``lpz`` (3D only): precision of the center
+          position as the standard error of the mean,
+          ``std / sqrt(n_locs)`` (nm). These are not the mean
+          localization precisions of the input.
+        - Any other numeric column of ``locs`` (e.g. ``photons``,
+          ``bg``, ``sx``, ``sy``): its per-cluster mean.
+        - ``ellipticity``: ``sx / sy`` of the cluster means, only if
+          ``locs`` has ``sx`` and ``sy``.
+        - ``n_locs``: number of localizations in the cluster.
+        - ``n_events``: number of binding events. A new event starts
+          whenever two consecutive localizations of the cluster are
+          more than 3 frames apart. Consecutive means in the row order
+          of ``locs``, so ``locs`` should be sorted by frame (as
+          Picasso saves localizations).
+        - ``area`` (2D, nm^2) or ``volume`` (3D, nm^3): size of a disk
+          or sphere whose radius is twice the mean standard deviation,
+          i.e. ``pi * (std_x + std_y)^2`` in 2D and
+          ``4/3 * pi * (2 * (std_x + std_y + std_z) / 3)^3`` in 3D.
+        - ``convexhull``: area (2D, nm^2) or volume (3D, nm^3) of the
+          convex hull of the cluster's localizations. 0 for clusters
+          too small or too flat to span a hull (e.g. fewer than 3
+          localizations in 2D).
+        - ``group``: the cluster's group id.
+        - ``group_input``: copied from ``locs`` if present (the
+          grouping before clustering, e.g. pick ids), taken from the
+          cluster's first localization.
+
+        Input columns named like any of the derived columns above are
+        not averaged; the derived values replace them.
+    info : list of dicts
+        Metadata of the cluster centers: ``info`` with an entry
+        recording the step and the number of clusters appended, see
+        ``lib.append_metadata``.
+
+    See Also
+    --------
+    dbscan, hdbscan, cluster : Clustering functions whose output is
+        the usual input here.
     """
     has_z = "z" in locs.columns
-    if has_z and pixelsize is None:
-        raise ValueError(
-            "Camera pixel size must be specified as an integer for 3D"
-            " cluster centers calculation."
-        )
 
     group_arr = locs["group"].to_numpy()
     frame_arr = locs["frame"].to_numpy()
@@ -1024,15 +1185,12 @@ def find_cluster_centers(
     lpx = s["x_std"] / np.sqrt(s["n_locs"])
     lpy = s["y_std"] / np.sqrt(s["n_locs"])
     n_events, order, group_s = _count_binding_events(group_arr, frame_arr)
-    progress_cb = _resolve_progress(
-        progress,
-        len(s["unique_groups"]),
-        "Calculating cluster centers",
-        unit="cluster",
-    )
-    convexhull = _cluster_convex_hulls(
-        locs, order, group_s, s["unique_groups"], has_z, pixelsize, progress_cb
-    )
+    with lib.tracked_progress(
+        progress, "Calculating cluster centers", unit="cluster"
+    ) as progress:
+        convexhull = _cluster_convex_hulls(
+            locs, order, group_s, s["unique_groups"], has_z, progress
+        )
 
     columns = {
         "frame": s["frame_mean"].astype(np.float32),
@@ -1068,9 +1226,7 @@ def find_cluster_centers(
     )
     if has_z:
         volume = (
-            np.power(
-                (s["x_std"] + s["y_std"] + s["z_std"] / pixelsize) / 3 * 2, 3
-            )
+            np.power((s["x_std"] + s["y_std"] + s["z_std"]) / 3 * 2, 3)
             * 4.18879
         )  # assume radius = 2 * std_xyz
         columns["volume"] = volume.astype(np.float32)
@@ -1086,25 +1242,34 @@ def find_cluster_centers(
             gb["group_input"].first().to_numpy().astype(np.int32)
         )
 
-    return pd.DataFrame(columns)
+    entry = lib.step_info(
+        "Cluster centers", **{"Number of clusters": len(s["unique_groups"])}
+    )
+    return pd.DataFrame(columns), lib.append_metadata(info, entry)
 
 
 def _cluster_area(X: lib.FloatArray2D, lp: float) -> float:
-    """Calculate cluster area (2D) or volume (3D). Uses Otsu
-    thresholding of the images of the clusters to find areas/volumes.
+    """Calculate the area (2D) or volume (3D) of one cluster from a
+    thresholded image.
+
+    The points are binned with a pixel size of ``lp / 2`` (``1.25 *
+    lp`` in z), blurred with a Gaussian of sigma ``lp`` (2 pixels in
+    every dimension) and thresholded with Otsu's method. The pixels at
+    or above the threshold make up the area/volume.
 
     Parameters
     ----------
     X : lib.FloatArray2D
-        Array of points of shape (n_points, n_dim).
+        Array of points of shape (n_points, n_dim), n_dim 2 or 3.
     lp : float
-        Median localization precision in x and y of the dataset. Used to
-        define the pixel size for image rendering
+        Median localization precision in x and y of the dataset (nm).
+        Sets the pixel size for rendering and the unit of the result.
 
     Returns
     -------
     area : float
-        Cluster area (2D) or volume (3D) in units of LP.
+        Cluster area in units of ``lp^2`` (2D) or volume in units of
+        ``lp^3`` (3D).
     """
     # get image
     bin_size = lp / 2  # pixel size for rendering
@@ -1135,35 +1300,51 @@ def _cluster_area(X: lib.FloatArray2D, lp: float) -> float:
 
 def cluster_areas(
     locs: pd.DataFrame,
-    info: list[dict],
-    progress: Callable[[int], None] | None = None,
+    info: list[dict] | None = None,
+    *,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> pd.DataFrame:
-    """Calculate cluster areas (2D) or volumes (3D).
+    """Calculate cluster areas (2D) or volumes (3D) from thresholded
+    images.
 
-    Uses Otsu thresholding of the images of the clusters to find areas/
-    volumes.
+    Each cluster is rendered with a pixel size of half the localization
+    precision ``LP`` (``1.25 * LP`` in z), blurred with a Gaussian of
+    sigma ``LP`` and thresholded with Otsu's method; the pixels above
+    the threshold make up the area/volume. ``LP`` is the median of
+    ``(lpx + lpy) / 2`` over all localizations. Unlike the hull-based
+    and std-based sizes of ``find_cluster_centers``, this follows the
+    shape of the localization density.
 
     Parameters
     ----------
     locs : pd.DataFrame
-        Clustered localizations (contain group info).
-    info : list of dict
-        Localization metadata, see `picasso.io.load_locs`.
-    progress : callable or None, optional
-        Callable accepting an int (progress count). If None, progress
-        is displayed in the console. Default is None.
+        Clustered localizations. Must contain "x", "y", "lpx", "lpy"
+        and "group" (and "z" for 3D).
+    info : list of dicts or None, optional
+        Metadata of ``locs``. Not used; accepted so that the call
+        matches the other functions on localizations. Default is None.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Calculating cluster areas"
+        over the clusters. Default is None.
 
     Returns
     -------
     areas : pd.DataFrame
-        Cluster areas/volumes for each cluster.
-    """
-    assert (
-        "group" in locs.columns
-    ), "Localizations must contain 'group' column."
+        One row per cluster, sorted by group id, with the columns
+        ``group`` and ``Area (LP^2)`` (2D) or ``Volume (LP^3)`` (3D).
+        The sizes are in units of ``LP``, not nm; multiply by ``LP^2``
+        or ``LP^3`` to convert.
 
-    # get pixel size from info
-    pixelsize = lib.get_from_metadata(info, "Pixelsize", raise_error=True)
+    Raises
+    ------
+    AssertionError
+        If ``locs`` has no ``group`` column.
+    """
+    assert "group" in locs.columns, (
+        "Localizations must contain 'group' column."
+    )
 
     groups = np.unique(locs["group"])
     area_key = "Area (LP^2)" if "z" not in locs.columns else "Volume (LP^3)"
@@ -1171,80 +1352,97 @@ def cluster_areas(
         "group": groups.astype(np.int32),
         area_key: np.zeros(len(groups), dtype=np.float32),
     }
-    if progress is None:
-        iterator = tqdm(range(len(groups)), desc="Calculating cluster areas")
-    else:
-        iterator = range(len(groups))
-
+    n_groups = len(groups)
     lp = np.median(locs[["lpx", "lpy"]].mean(axis=1))
-    for idx in iterator:
-        group_id = groups[idx]
-        grouplocs = locs[locs["group"] == group_id]
-        if not len(grouplocs):
-            continue
-        if "z" in grouplocs.columns:
-            X = grouplocs[["x", "y", "z"]].to_numpy()
-            X[:, 2] /= pixelsize  # convert z to pixels
-        else:
-            X = grouplocs[["x", "y"]].to_numpy()
-        areas[area_key][idx] = _cluster_area(X, lp)
-        if progress is not None:
-            progress(idx + 1)
+    with lib.tracked_progress(
+        progress, "Calculating cluster areas", unit="cluster"
+    ) as progress:
+        lib.start_phase(
+            progress, "Calculating cluster areas", n_groups, unit="cluster"
+        )
+        progress.set_value(0)
+        for idx in range(n_groups):
+            group_id = groups[idx]
+            grouplocs = locs[locs["group"] == group_id]
+            if len(grouplocs):
+                if "z" in grouplocs.columns:
+                    X = grouplocs[["x", "y", "z"]].to_numpy()
+                else:
+                    X = grouplocs[["x", "y"]].to_numpy()
+                areas[area_key][idx] = _cluster_area(X, lp)
+            progress.set_value(idx + 1)
+        progress.set_value(n_groups)
     return pd.DataFrame(areas)
 
 
 def test_subclustering(
     mols: pd.DataFrame,
-    info: list[dict],
+    info: list[dict] | None = None,
+    *,
     clustering_dist: float = 25,
     sparse_dist: float = 80,
 ) -> tuple[lib.IntArray1D, lib.IntArray1D]:
-    """Extract number of events from molecular maps based on their
-    numbers of binding events assigned.
+    """Split a molecular map by nearest-neighbor distance to test for
+    subclustering.
 
-    The reasoning is that 'subclustered' molecules will tend to have
-    fewer binding events assigned to them since multiple molecules
-    are assigned to a real single molecule. Thus, we can compare the
-    distribution of the number of events for the populations of
-    molecules that have close neighbors (clustered) and those that
-    do not (sparse). If subclustering occurs, the clustered molecules
-    should have a lower number of events on average.
+    Subclustering means that the localizations of one real molecule
+    were split into several molecules. Each of these then gets only
+    part of the molecule's binding events, and they lie close to each
+    other. So, if subclustering occurs, molecules with a close nearest
+    neighbor ("clustered") have fewer binding events on average than
+    isolated ("sparse") ones. This function returns the numbers of
+    binding events of both populations so that their distributions can
+    be compared, e.g. with histograms or their means. Molecules with a
+    nearest-neighbor distance between ``clustering_dist`` and
+    ``sparse_dist`` are in neither population.
 
-    Introduced in Kowalewski, Reinhardt, et al. Nature Comms, 2026.
-    DOI: https://doi.org/10.1038/s41467-026-70198-5
+    Introduced in Kowalewski et al. (2026).
 
     Parameters
     ----------
     mols : pd.DataFrame
-        List of molecules, must contain n_events.
-    info : list of dict
-        Molecules metadata.
+        Molecules, e.g. the output of ``find_cluster_centers`` or
+        G5M. Must contain "x", "y" and "n_events" (and "z" for 3D,
+        which makes the distances 3D).
+    info : list of dicts or None, optional
+        Metadata of ``mols``. Not used; accepted so that the call
+        matches the other functions on localizations. Default is None.
     clustering_dist : float, optional
-        Maximum distance between molecules (nm) to consider them as
+        Molecules whose nearest neighbor is closer than this (nm) are
         clustered. Default is 25.
     sparse_dist : float, optional
-        Minimum distance between molecules (nm) to consider them as sparse.
-        Default is 80.
+        Molecules whose nearest neighbor is at least this far (nm) are
+        sparse. Must be larger than ``clustering_dist``. Default is 80.
 
     Returns
     -------
     clustered_nevents : lib.IntArray1D
-        Number of events for clustered molecules.
+        ``n_events`` of the clustered molecules.
     sparse_nevents : lib.IntArray1D
-        Number of events for sparse molecules.
+        ``n_events`` of the sparse molecules.
+
+    Raises
+    ------
+    AssertionError
+        If ``mols`` has no ``n_events`` column, or if ``sparse_dist``
+        is not larger than ``clustering_dist``.
+
+    References
+    ----------
+    Kowalewski, R. et al. Molecular mapping in DNA-PAINT via modified
+    Gaussian Mixture Modeling. Nat Commun 17, 2315 (2026).
+    https://doi.org/10.1038/s41467-026-70198-5
     """
-    assert (
-        "n_events" in mols.columns
-    ), "The input molecules must have n_events attribute."
-    assert sparse_dist > clustering_dist, (
-        "The sparse distance must be larger than the clustering " "distance."
+    assert "n_events" in mols.columns, (
+        "The input molecules must have n_events attribute."
     )
-    pixelsize = lib.get_from_metadata(info, "Pixelsize", raise_error=True)
+    assert sparse_dist > clustering_dist, (
+        "The sparse distance must be larger than the clustering distance."
+    )
 
     # get 1st nearest neighbor distances
     if "z" in mols.columns:
         coords = mols[["x", "y", "z"]].to_numpy()
-        coords[:, 2] /= pixelsize
     else:
         coords = mols[["x", "y"]].to_numpy()
     tree = KDTree(coords)
@@ -1252,8 +1450,8 @@ def test_subclustering(
     nnd1 = distances[:, 1]
 
     # split molecules into clustered and monomeric
-    close_nnd_idx = np.where(nnd1 < clustering_dist / pixelsize)[0]
-    far_nnd_idx = np.where(nnd1 >= sparse_dist / pixelsize)[0]
+    close_nnd_idx = np.where(nnd1 < clustering_dist)[0]
+    far_nnd_idx = np.where(nnd1 >= sparse_dist)[0]
     close_mols = mols.iloc[close_nnd_idx]
     far_mols = mols.iloc[far_nnd_idx]
     clustered_nevents = close_mols["n_events"].to_numpy()

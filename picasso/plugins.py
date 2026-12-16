@@ -66,6 +66,7 @@ import glob
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
@@ -76,6 +77,10 @@ from typing import Any
 
 from . import io
 from .version import __version__ as PICASSO_VERSION
+
+__all__ = ["api", "load_api_plugins"]
+
+_log = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -93,6 +98,16 @@ def is_safe_id(value) -> bool:
     Ids come from a remote manifest and are turned into file names inside
     the user plugins directory, so they must not be able to escape it:
     only ASCII letters, digits, ``_`` and ``-`` are allowed.
+
+    Parameters
+    ----------
+    value : object
+        Candidate plugin id.
+
+    Returns
+    -------
+    safe : bool
+        True if ``value`` is a string of allowed characters only.
     """
     return isinstance(value, str) and bool(_ID_RE.match(value))
 
@@ -103,6 +118,16 @@ def is_safe_repo_path(value) -> bool:
     Rejects absolute paths, Windows separators, ``..`` segments and
     anything that is not a ``.py`` file, so a manifest entry cannot point
     the download at another repository or at a path outside it.
+
+    Parameters
+    ----------
+    value : object
+        Candidate repository path.
+
+    Returns
+    -------
+    safe : bool
+        True if ``value`` is a safe relative ``.py`` path.
     """
     if not isinstance(value, str) or not value.endswith(".py"):
         return False
@@ -127,6 +152,16 @@ def is_safe_command(value) -> bool:
     Plugin command names end up in ``picasso -h`` next to the built-in
     ones, so they are held to the same shape: lowercase ASCII letters,
     digits, ``_`` and ``-``.
+
+    Parameters
+    ----------
+    value : object
+        Candidate subcommand name.
+
+    Returns
+    -------
+    safe : bool
+        True if ``value`` is a string of allowed characters only.
     """
     return isinstance(value, str) and bool(_COMMAND_RE.match(value))
 
@@ -144,8 +179,21 @@ def sha256_bytes(data: bytes) -> str:
 def plugin_path(filename: str) -> str:
     """Absolute path of ``filename`` inside the user plugins directory.
 
-    Raises ``ValueError`` if ``filename`` is not a bare ``.py`` name or if
-    the resolved path would land outside the plugins directory.
+    Parameters
+    ----------
+    filename : str
+        Bare ``.py`` file name, without a directory part.
+
+    Returns
+    -------
+    path : str
+        Absolute path of the file in the plugins directory.
+
+    Raises
+    ------
+    ValueError
+        If ``filename`` is not a bare ``.py`` name or if the resolved path
+        would land outside the plugins directory.
     """
     if not is_safe_filename(filename):
         raise ValueError(f"Unsafe plugin file name: {filename!r}")
@@ -318,11 +366,12 @@ def _report_load_failure(path: str, exc: BaseException, verbose: bool) -> None:
     if path in _reported_failures:
         return
     _reported_failures.add(path)
-    print(
-        f"Warning: plugin {os.path.basename(path)!r} failed to load "
-        f"({type(exc).__name__}: {exc}); run 'picasso plugins list' for "
+    _log.warning(
+        "Plugin %r failed to load (%s: %s); run 'picasso plugins list' for "
         "the full error.",
-        file=sys.stderr,
+        os.path.basename(path),
+        type(exc).__name__,
+        exc,
     )
 
 
@@ -384,15 +433,17 @@ def load_api_plugins() -> dict[str, Any]:
         try:
             contributed = _api_names(module)
         except Exception:
-            print(f"Failed to read PICASSO_API from plugin {path!r}:")
-            traceback.print_exc()
+            _log.exception("Failed to read PICASSO_API from plugin %r:", path)
             continue
         for key, value in contributed.items():
             if key in exports:
-                print(
-                    f"Plugin {name!r} exports {key!r}, which "
-                    f"{origin[key]!r} already provides; keeping the one from "
-                    f"{origin[key]!r}."
+                _log.warning(
+                    "Plugin %r exports %r, which %r already provides; "
+                    "keeping the one from %r.",
+                    name,
+                    key,
+                    origin[key],
+                    origin[key],
                 )
                 continue
             exports[key] = value
@@ -497,7 +548,7 @@ def register_cli_plugins(subparsers) -> set[str]:
 
     Parameters
     ----------
-    subparsers
+    subparsers : argparse._SubParsersAction
         The ``argparse`` subparsers action of the ``picasso`` parser.
 
     Returns
@@ -518,8 +569,9 @@ def register_cli_plugins(subparsers) -> set[str]:
         try:
             register(_GuardedSubparsers(subparsers, name))
         except Exception:
-            print(f"Failed to register CLI commands from plugin {path!r}:")
-            traceback.print_exc()
+            _log.exception(
+                "Failed to register CLI commands from plugin %r:", path
+            )
             # Drop any parser the plugin managed to add before it failed,
             # so a half-registered command cannot be invoked.
             for added in set(subparsers.choices) - before:
@@ -531,8 +583,18 @@ def plugin_cli_commands(module: ModuleType) -> list[str]:
     """The subcommand names ``module`` would register, for reporting.
 
     Uses a throwaway parser so that listing what a plugin provides never
-    touches the real CLI. Returns an empty list if the plugin has no
-    ``register_cli`` or if it fails.
+    touches the real CLI.
+
+    Parameters
+    ----------
+    module : ModuleType
+        Imported plugin module.
+
+    Returns
+    -------
+    commands : list of str
+        Sorted subcommand names; empty if the plugin has no
+        ``register_cli`` or if it fails.
     """
     register = getattr(module, "register_cli", None)
     if register is None:
@@ -578,6 +640,16 @@ def parse_version(value: str | None) -> tuple[int, ...]:
     Non-numeric suffixes (e.g. the ``a0`` in ``0.11.0a0``) are split on so
     that ``0.11.0a0`` -> ``(0, 11, 0, 0)``. Good enough to order the simple
     versions plugins use; it is not a full PEP 440 implementation.
+
+    Parameters
+    ----------
+    value : str or None
+        Version string.
+
+    Returns
+    -------
+    version : tuple of int
+        Numeric components; empty if ``value`` is None or empty.
     """
     if not value:
         return ()
@@ -611,12 +683,28 @@ def _sidecar_path() -> str:
 def load_state() -> dict:
     """Load the installed-state sidecar, tolerant of a missing/corrupt file.
 
-    The state holds three things: ``plugins`` (per-id records of what was
-    installed from the registry), ``enabled`` (per-file-name flags deciding
-    what may be loaded) and ``trust_acknowledged`` (the one-time warning).
+    The state holds ``plugins`` (per-id records of what was installed
+    from the registry), ``enabled`` (per-file-name flags deciding what
+    may be loaded), ``trust_acknowledged`` (the one-time warning),
+    ``notify`` (per-id flags, False for the installed plugins whose
+    updates are not notified, see :func:`available_updates`) and
+    ``skipped_updates`` (per-id versions not to notify about again).
+
+    Returns
+    -------
+    state : dict
+        The installed state; the defaults (no plugins, nothing enabled,
+        trust not acknowledged, every update notified) if the file is
+        missing or corrupt.
     """
     path = _sidecar_path()
-    state = {"plugins": {}, "enabled": {}, "trust_acknowledged": False}
+    state = {
+        "plugins": {},
+        "enabled": {},
+        "trust_acknowledged": False,
+        "notify": {},
+        "skipped_updates": {},
+    }
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -630,12 +718,31 @@ def load_state() -> dict:
                     if isinstance(k, str)
                 }
             state["trust_acknowledged"] = bool(data.get("trust_acknowledged"))
+            notify = data.get("notify", {}) or {}
+            if isinstance(notify, dict):
+                state["notify"] = {
+                    k: bool(v) for k, v in notify.items() if isinstance(k, str)
+                }
+            skipped = data.get("skipped_updates", {}) or {}
+            if isinstance(skipped, dict):
+                state["skipped_updates"] = {
+                    k: str(v)
+                    for k, v in skipped.items()
+                    if isinstance(k, str) and v is not None
+                }
     except (OSError, ValueError):
         pass
     return state
 
 
 def save_state(state: dict) -> None:
+    """Write the installed state to the sidecar file.
+
+    Parameters
+    ----------
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+    """
     with open(_sidecar_path(), "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
@@ -645,6 +752,18 @@ def is_enabled(state: dict, filename: str) -> bool:
 
     Unknown files are *not* enabled: enabling is the explicit consent step,
     so a plugin only ever runs after the user has said so.
+
+    Parameters
+    ----------
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+    filename : str
+        Bare file name of the plugin.
+
+    Returns
+    -------
+    enabled : bool
+        True if the user has enabled ``filename``.
     """
     return bool(state.get("enabled", {}).get(filename))
 
@@ -652,6 +771,32 @@ def is_enabled(state: dict, filename: str) -> bool:
 def set_enabled(state: dict, filename: str, value: bool) -> None:
     """Record whether ``filename`` may be loaded, and save the sidecar."""
     state.setdefault("enabled", {})[filename] = bool(value)
+    save_state(state)
+
+
+def is_notified(state: dict, plugin_id: str) -> bool:
+    """Whether updates of the installed plugin ``plugin_id`` are notified
+    (see :func:`available_updates`); True unless switched off.
+
+    Parameters
+    ----------
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+    plugin_id : str
+        Registry id of the plugin.
+
+    Returns
+    -------
+    notified : bool
+        False if the user switched off the notifications of the plugin.
+    """
+    return bool(state.get("notify", {}).get(plugin_id, True))
+
+
+def set_notified(state: dict, plugin_id: str, value: bool) -> None:
+    """Record whether updates of ``plugin_id`` are notified, and save the
+    sidecar."""
+    state.setdefault("notify", {})[plugin_id] = bool(value)
     save_state(state)
 
 
@@ -679,9 +824,13 @@ def _is_usable_entry(entry: dict) -> bool:
 def fetch_manifest() -> list[dict]:
     """Download and parse the registry manifest.
 
-    Returns the list of plugin entries whose id and file path pass
-    validation. Raises on any network/parse error so the caller can show a
-    message and offer to retry.
+    Network and parse errors propagate so the caller can show a message
+    and offer to retry.
+
+    Returns
+    -------
+    entries : list of dict
+        The plugin entries whose id and file path pass validation.
     """
     data = json.loads(_get(MANIFEST_URL).decode("utf-8"))
     plugins = data.get("plugins", []) if isinstance(data, dict) else []
@@ -690,9 +839,11 @@ def fetch_manifest() -> list[dict]:
         if not isinstance(entry, dict) or not entry.get("id"):
             continue
         if not _is_usable_entry(entry):
-            print(
+            _log.warning(
                 "Skipping plugin registry entry with an unsafe id or file "
-                f"path: {entry.get('id')!r} -> {entry.get('file')!r}"
+                "path: %r -> %r",
+                entry.get("id"),
+                entry.get("file"),
             )
             continue
         entries.append(entry)
@@ -709,9 +860,24 @@ def _local_filename(entry: dict) -> str:
 def download_source(entry: dict) -> bytes:
     """Download an entry's ``.py`` and verify it against the pinned hash.
 
-    Raises ``ValueError`` if the entry carries no valid ``sha256`` or if the
-    downloaded bytes do not match it, so unverified code is never written to
-    disk or shown as if it were the published plugin.
+    Unverified code is never written to disk or shown as if it were the
+    published plugin.
+
+    Parameters
+    ----------
+    entry : dict
+        Registry manifest entry.
+
+    Returns
+    -------
+    content : bytes
+        The verified source of the plugin.
+
+    Raises
+    ------
+    ValueError
+        If the entry is unsafe, carries no valid ``sha256``, or if the
+        downloaded bytes do not match it.
     """
     if not _is_usable_entry(entry):
         raise ValueError(f"Unsafe registry entry for {entry.get('id')!r}")
@@ -739,6 +905,13 @@ def install(entry: dict, state: dict) -> None:
 
     Installing is an explicit user action, so the file is enabled on
     success. Raises before touching the disk if verification fails.
+
+    Parameters
+    ----------
+    entry : dict
+        Registry manifest entry.
+    state : dict
+        Installed state, updated in place and saved.
     """
     content = download_source(entry)
     filename = _local_filename(entry)
@@ -769,6 +942,8 @@ def uninstall(plugin_id: str, state: dict) -> None:
             pass
         state.get("enabled", {}).pop(filename, None)
     state["plugins"].pop(plugin_id, None)
+    state.get("notify", {}).pop(plugin_id, None)
+    state.get("skipped_updates", {}).pop(plugin_id, None)
     save_state(state)
 
 
@@ -809,6 +984,22 @@ ORPHAN = "orphan"  # installed but no longer in the manifest
 
 
 def status_for(entry: dict, state: dict) -> str:
+    """Status of a plugin entry relative to what is installed.
+
+    Parameters
+    ----------
+    entry : dict
+        Entry as returned by :func:`merged_entries`.
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+
+    Returns
+    -------
+    status : str
+        One of ``ORPHAN``, ``LOCAL_ONLY``, ``INCOMPATIBLE``,
+        ``UNVERIFIED``, ``UNMANAGED``, ``NOT_INSTALLED``,
+        ``UPDATE_AVAILABLE`` or ``UP_TO_DATE``.
+    """
     installed = state["plugins"].get(entry["id"])
     if entry.get("_orphan"):
         return ORPHAN
@@ -829,6 +1020,74 @@ def status_for(entry: dict, state: dict) -> str:
     return UP_TO_DATE
 
 
+def available_updates(manifest: list[dict], state: dict) -> list[dict]:
+    """Updates of the installed plugins to notify about.
+
+    Only plugins installed from the registry count, never plugins that
+    are not installed. Plugins whose notifications are switched off
+    (:func:`is_notified`) and versions skipped by
+    :func:`skip_updates` are left out. Updates that need a newer Picasso
+    are included, marked as not installable.
+
+    Parameters
+    ----------
+    manifest : list of dict
+        Entries as returned by :func:`fetch_manifest`.
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+
+    Returns
+    -------
+    updates : list of dict
+        One dict per update, sorted by name, with the keys "id", "name"
+        (display name), "installed" and "version" (installed and new
+        version), "compatible" (whether the running Picasso can install
+        it) and "min_picasso_version".
+    """
+    updates = []
+    skipped = state.get("skipped_updates", {})
+    for entry in manifest:
+        plugin_id = entry["id"]
+        installed = state["plugins"].get(plugin_id)
+        if installed is None or not is_notified(state, plugin_id):
+            continue
+        version = entry.get("version")
+        if compare_versions(version, installed.get("version")) <= 0:
+            continue
+        if not is_valid_digest(entry.get("sha256")):
+            continue  # cannot be installed, whatever the version
+        if skipped.get(plugin_id) == version:
+            continue
+        updates.append(
+            {
+                "id": plugin_id,
+                "name": str(entry.get("display_name", plugin_id)),
+                "installed": installed.get("version"),
+                "version": version,
+                "compatible": is_compatible(entry),
+                "min_picasso_version": entry.get("min_picasso_version"),
+            }
+        )
+    return sorted(updates, key=lambda u: u["name"].lower())
+
+
+def skip_updates(state: dict, updates: list[dict]) -> None:
+    """Do not notify about ``updates`` again, only about later versions,
+    and save the sidecar.
+
+    Parameters
+    ----------
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+    updates : list of dict
+        Updates as returned by :func:`available_updates`.
+    """
+    skipped = state.setdefault("skipped_updates", {})
+    for update in updates:
+        skipped[update["id"]] = update["version"]
+    save_state(state)
+
+
 def entry_filename(entry: dict) -> str | None:
     """The on-disk file name an entry maps to, or ``None`` if unsafe."""
     if entry.get("_local"):
@@ -847,6 +1106,18 @@ def merged_entries(manifest: list[dict], state: dict) -> list[dict]:
     Files sitting in the plugins folder that the registry knows nothing
     about are surfaced too — flagged with ``_local`` — so that manually
     shared plugins can be reviewed and enabled from the same place.
+
+    Parameters
+    ----------
+    manifest : list of dict
+        Entries as returned by :func:`fetch_manifest`.
+    state : dict
+        Installed state, as returned by :func:`load_state`.
+
+    Returns
+    -------
+    entries : list of dict
+        All entries, sorted by display name.
     """
     by_id = {e["id"]: e for e in manifest}
     entries = list(manifest)

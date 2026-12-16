@@ -6,11 +6,11 @@ Registering the channels of a multichannel acquisition onto one reference
 channel, and the standalone calibration file that stores the result.
 
 A multichannel fit needs to know where a molecule seen at ``x`` in the
-reference channel lands in every other channel. That mapping is a plain
-geometric transform per channel, independent of the PSF model fitted
-afterwards: :mod:`picasso.spline` bakes one into its multichannel PSF
-calibration, and the 2D Gaussian multichannel fit reads one from the
-standalone calibration built here.
+reference channel lands in every other channel. That mapping, the *channel
+registration*, is one coordinate transform per channel (reference ->
+channel), independent of the PSF model fitted afterwards: :mod:`picasso.spline`
+bakes one into its multichannel PSF calibration, and the 2D Gaussian
+multichannel fit reads one from the standalone calibration built here.
 
 Two ways to measure it, both producing the same file:
 
@@ -23,18 +23,31 @@ Two ways to measure it, both producing the same file:
     *same* frame; pairing those detections frame by frame registers the
     channels with no separate bead acquisition.
 
+Every position, radius and residual in this module is in camera pixels:
+a channel registration is detector geometry, used while fitting to place
+the fitting boxes on the raw images, not a correction of localizations
+(which are in nm; see ``picasso.localize.fit_lateral_transform`` for
+those). The stored ``channel_transforms`` therefore map camera pixel
+positions, and ``picasso.transforms.Transform.decompose`` reads them
+with ``unit="px"``.
+
 The matching machinery underneath is shared with :mod:`picasso.spline`, which
 registers the channels of its own multichannel PSF calibration the same way.
 That shared part is public API rather than module-private:
 
-===============================  =============================================
-:func:`match_points`             nearest-neighbor pairing of two point clouds
-:func:`ransac_match`             robust pairing with no prior estimate
-:func:`fit_registration`         one ICP iteration's transform
-:func:`register_from_point_sets` the whole bootstrap + ICP + trim loop
-:func:`resolve_model`            the transform model a calibration implies
-:func:`frames_in_bounds`         the frame indices a bound allows
-===============================  =============================================
+================================  =============================================
+:func:`match_points`              nearest-neighbor pairing of two point clouds
+:func:`ransac_match`              robust pairing with no prior estimate
+:func:`fit_registration`          one ICP iteration's transform
+:func:`register_from_point_sets`  the whole bootstrap + ICP + trim loop
+:func:`resolve_model`             the transform model a calibration implies
+:func:`frames_in_bounds`          the frame indices a bound allows
+================================  =============================================
+
+Apart from the channels, :func:`register_to_template` registers a set of
+points onto a template without known correspondences (e.g., the docking
+sites resolved in a DNA origami onto its design), with a rigid transform
+that may reflect. It works in any unit, unlike the channel registration.
 
 :authors: Rafal Kowalewski
 :copyright: Copyright (c) 2026 Jungmann Lab, MPI of Biochemistry
@@ -45,25 +58,32 @@ from __future__ import annotations
 import datetime
 import warnings
 from itertools import combinations
-from typing import Callable
+from typing import Callable, Literal
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import KDTree
 
-from . import io, localize, __version__
+from . import io, lib, localize
 
 # aliased: `transforms` is used as a local name for lists of channel
 # transforms throughout this module
 from . import transforms as tform
+
+__all__ = [
+    "calibrate_channel_registration_from_beads",
+    "calibrate_channel_registration_from_signal",
+    "register_to_template",
+]
 
 #: ``model`` of the standalone channel-registration calibration, so it can be
 #: told apart from a spline PSF calibration that also carries channel
 #: transforms.
 REGISTRATION_MODEL = "channel-registration"
 
-#: How far apart matched beads may start out when registering separate bead
-#: movies of the same field, which overlap to begin with. Mirrors the radius
-#: ``picasso.localize.calibrate_lateral_transform`` has always paired at.
+#: How far apart matched beads may start out, from the seed, when
+#: registering separate bead movies of the same field. The radius
+#: ``picasso.localize.calibrate_lateral_transform`` pairs at as well.
 _BEAD_MATCH_RADIUS_PX = 40.0
 
 
@@ -98,12 +118,12 @@ def _icp_model(model: str) -> str:
     """The model the ICP machinery works in for a registration finally fitted
     with ``model``.
 
-    An affine, except for a translation: that is the one model *below* an
-    affine, so falling back to an affine would loosen the fit rather than
-    steady it, and the affine's 3-point minimum would reject pairings a
-    translation handles.
+    An affine, except for a translation or a rigid transform: those are
+    the models *below* an affine, so falling back to an affine would loosen
+    the fit rather than steady it, and the affine's 3-point minimum would
+    reject pairings they handle.
     """
-    return "translation" if model == "translation" else "affine"
+    return model if model in ("translation", "rigid") else "affine"
 
 
 def _icp_min_pairs(model: str) -> int:
@@ -125,12 +145,13 @@ def fit_registration(
     """Fit one ICP iteration's transform.
 
     Intermediate iterations (``final=False``) always fit an affine - a
-    translation, when that is what was asked for - however flexible ``model``
-    is: the early pairing is deliberately loose and contains cross-molecule
-    mismatches, and a flexible model bends to accommodate them,
-    locking in the wrong correspondence field on the next pass - a failure an
-    affine cannot have. Only the final iteration, which pairs at the tightest
-    radius, fits the model the user asked for.
+    translation or a rigid transform, when that is what was asked for -
+    however flexible ``model`` is: the early pairing is deliberately loose
+    and contains cross-molecule mismatches, and a flexible model bends to
+    accommodate them, locking in the wrong correspondence field on the next
+    pass - a failure an affine cannot have. Only the final iteration,
+    which pairs at the tightest radius, fits the model the user asked
+    for.
 
     Parameters
     ----------
@@ -170,13 +191,13 @@ def _similarity_from_two(
     """Candidate similarity transforms mapping ``a -> b`` from two point pairs.
 
     A similarity (translation + rotation + isotropic scale, optionally a
-    reflection) is fixed by two correspondences up to the reflection ambiguity,
-    so both the proper-rotation and the reflected solution are returned. Using a
-    *similarity* (4 DOF) as the RANSAC minimal model - rather than a full 6-DOF
-    affine, which three points always fit exactly - keeps
-    a spare bead to validate the sample, so correct correspondences can be told
-    from wrong ones even with only three beads. Empty if the two reference
-    points coincide.
+    reflection) is fixed by two correspondences up to the reflection
+    ambiguity, so both the proper-rotation and the reflected solution are
+    returned. Using a *similarity* (4 DOF) as the RANSAC minimal model -
+    rather than a full 6-DOF affine, which three points always fit exactly -
+    keeps a spare bead to validate the sample, so correct correspondences can
+    be told from wrong ones even with only three beads. Empty if the two
+    reference points coincide.
 
     This stays a similarity whatever model the registration is finally fitted
     with: matching only needs a hypothesis good enough to rank correspondences,
@@ -191,7 +212,8 @@ def _similarity_from_two(
     ang_a = np.arctan2(va[1], va[0])
     ang_b = np.arctan2(vb[1], vb[0])
     out = []
-    # proper rotation (angle b - angle a) and reflection (across the a/b bisector)
+    # proper rotation (angle b - angle a) and reflection (across the a/b
+    # bisector)
     th = ang_b - ang_a
     r_rot = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
     two_alpha = ang_a + ang_b
@@ -242,6 +264,140 @@ def _fov_groups(
     return groups or None
 
 
+def _ransac_candidate_pairs(
+    ref_xy: np.ndarray,
+    aligned_c: np.ndarray,
+    groups: list[tuple[np.ndarray, np.ndarray]] | None,
+    radius: float,
+) -> list[tuple[int, int]]:
+    """Candidate ``(ref_i, c_j)`` pairs: ``c`` beads near ``ref_i`` in the
+    coarse overlay, within a field of view when ``groups`` is given."""
+    if groups is None:
+        overlay_tree = KDTree(aligned_c)
+        return [
+            (i, j)
+            for i in range(len(ref_xy))
+            for j in overlay_tree.query_ball_point(ref_xy[i], radius)
+        ]
+    pairs = []
+    for ri, ci in groups:
+        overlay_tree = KDTree(aligned_c[ci])
+        for i in ri:
+            pairs.extend(
+                (int(i), int(ci[j]))
+                for j in overlay_tree.query_ball_point(ref_xy[i], radius)
+            )
+    return pairs
+
+
+def _ransac_msac_cost(
+    c_xy: np.ndarray,
+    groups: list[tuple[np.ndarray, np.ndarray]] | None,
+    tol_sq: float,
+) -> Callable[[np.ndarray], float]:
+    """The MSAC cost function scoring a mapped reference cloud against
+    ``c_xy``: every point's squared distance to its nearest partner, capped
+    at ``tol_sq``, within a field of view when ``groups`` is given."""
+    if groups is None:
+        c_tree = KDTree(c_xy)
+
+        def msac_cost(pred: np.ndarray) -> float:
+            dist, _ = c_tree.query(pred, k=1)
+            return float(np.sum(np.minimum(dist**2, tol_sq)))
+
+        return msac_cost
+
+    # A bead may only find partners in its own field. One tree holds every
+    # field, each lifted to its own height: within a field the height adds an
+    # exact 0 (the distances are those of a tree per field), and a partner
+    # from another field is further than the cap, so it costs the cap either
+    # way. One query per candidate instead of one per field - which, with a
+    # field per frame in signal registration, was most of the calibration.
+    sep = 2.0 * np.sqrt(tol_sq) + 1.0
+    rows = np.concatenate([ri for ri, _ in groups])
+    ref_z = np.repeat(
+        np.arange(len(groups)) * sep, [len(ri) for ri, _ in groups]
+    )
+    c_rows = np.concatenate([ci for _, ci in groups])
+    c_z = np.repeat(
+        np.arange(len(groups)) * sep, [len(ci) for _, ci in groups]
+    )
+    tree = KDTree(np.column_stack([c_xy[c_rows], c_z]))
+    ends = np.cumsum([len(ri) for ri, _ in groups])
+    bounds = list(zip(ends - [len(ri) for ri, _ in groups], ends))
+
+    def msac_cost(pred: np.ndarray) -> float:
+        dist, _ = tree.query(np.column_stack([pred[rows], ref_z]), k=1)
+        cost = np.minimum(dist**2, tol_sq)
+        # summed per field, then across the fields, as with a tree per field
+        # (np.add.reduceat would add up differently in the last bits)
+        total = 0.0
+        for start, end in bounds:
+            total += float(np.sum(cost[start:end]))
+        return total
+
+    return msac_cost
+
+
+def _ransac_samples(n_pairs: int, max_iter: int) -> np.ndarray:
+    """Index-pair samples to try: every combination, or - above ``max_iter``
+    - a deterministic random draw, so a calibration stays reproducible."""
+    n_samples = n_pairs * (n_pairs - 1) // 2
+    if n_samples > max_iter:
+        rs = np.random.RandomState(0)  # deterministic for reproducible calib
+        return rs.randint(0, n_pairs, size=(max_iter, 2))
+    return np.asarray(list(combinations(range(n_pairs), 2)), dtype=int)
+
+
+def _ransac_best_transform(
+    ref_xy: np.ndarray,
+    c_xy: np.ndarray,
+    pairs: np.ndarray,
+    samples: np.ndarray,
+    msac_cost: Callable[[np.ndarray], float],
+) -> tform.AffineTransform | None:
+    """The lowest-MSAC-cost similarity transform among the sampled candidate
+    pairs, or None if none was scorable."""
+    best_M, best_cost = None, np.inf
+    for a, b in samples:
+        (i0, j0), (i1, j1) = pairs[a], pairs[b]
+        if i0 == i1 or j0 == j1:  # need two distinct ref and channel beads
+            continue
+        # the two sampled pairs may come from different fields - that is
+        # welcome, the transform is global and a longer baseline pins it down
+        # better; only the correspondences themselves stay within a field
+        for M in _similarity_from_two(
+            ref_xy[i0], ref_xy[i1], c_xy[j0], c_xy[j1]
+        ):
+            cost = msac_cost(M.apply(ref_xy))
+            if cost < best_cost:
+                best_cost, best_M = cost, M
+    return best_M
+
+
+def _ransac_final_inliers(
+    best_M: tform.AffineTransform,
+    ref_xy: np.ndarray,
+    c_xy: np.ndarray,
+    groups: list[tuple[np.ndarray, np.ndarray]] | None,
+    inlier_tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The winning transform's inliers (unique nearest-neighbor assignment),
+    within a field of view when ``groups`` is given."""
+    pred = best_M.apply(ref_xy)
+    if groups is None:
+        return match_points(pred, c_xy, inlier_tol)
+    acc_ref, acc_c = [], []
+    for ri, ci in groups:
+        a, b = match_points(pred[ri], c_xy[ci], inlier_tol)
+        if len(a):
+            acc_ref.append(ri[a])
+            acc_c.append(ci[b])
+    if not acc_ref:
+        return np.array([], dtype=int), np.array([], dtype=int)
+    return np.concatenate(acc_ref), np.concatenate(acc_c)
+
+
 def ransac_match(
     ref_xy: np.ndarray,
     c_xy: np.ndarray,
@@ -255,20 +411,21 @@ def ransac_match(
     """Robustly match beads across channels via RANSAC on a similarity
     transform.
 
-    Correspondence candidates are proposed from ``aligned_c`` (``c_xy`` coarsely
-    overlaid onto the reference frame - a flip orientation plus an approximate
-    shift), but the transform is fit on the original **absolute** ``ref_xy`` /
-    ``c_xy``. Two candidate pairs are sampled, the similarity transforms they
-    imply (see :func:`_similarity_from_two`) are formed, and each is scored by
-    how well it maps the reference cloud onto the other one - every bead
-    contributing its squared distance to the nearest partner, capped at
-    ``inlier_tol`` for the ones with no partner at all (the MSAC cost). The
-    cheapest wins and its inliers (unique nearest-neighbor assignment) are
-    returned. Capped-square rather than plain inlier counting because a dense
-    cloud, such as the blinking signal registration pairs, maps *every* bead
-    within ``inlier_tol`` under hundreds of different candidates, which all tie
-    at the maximum count and leave the winner to the sampling order; the
-    residuals still separate the true transform from the coincidental ones.
+    Correspondence candidates are proposed from ``aligned_c`` (``c_xy``
+    coarsely overlaid onto the reference frame - a flip orientation plus an
+    approximate shift), but the transform is fit on the original
+    **absolute** ``ref_xy`` / ``c_xy``. Two candidate pairs are sampled, the
+    similarity transforms they imply (see :func:`_similarity_from_two`) are
+    formed, and each is scored by how well it maps the reference cloud onto
+    the other one - every bead contributing its squared distance to the
+    nearest partner, capped at ``inlier_tol`` for the ones with no partner at
+    all (the MSAC cost). The cheapest wins and its inliers (unique
+    nearest-neighbor assignment) are returned. Capped-square rather than
+    plain inlier counting because a dense cloud, such as the blinking signal
+    registration pairs, maps *every* bead within ``inlier_tol`` under
+    hundreds of different candidates, which all tie at the maximum count and
+    leave the winner to the sampling order; the residuals still separate the
+    true transform from the coincidental ones.
 
     Because only the *candidate proposal* uses the coarse overlay - not the fit
     - an inaccurate overlay (e.g. an imperfectly placed split-FOV ROI) cannot
@@ -329,86 +486,20 @@ def ransac_match(
     # per-field index blocks (ref rows, channel rows), or None to pool
     groups = _fov_groups(ref_fov, c_fov, len(ref_xy), len(c_xy))
 
-    # candidate (ref_i, c_j) pairs: c beads near ref_i in the coarse overlay
-    if groups is None:
-        overlay_tree = KDTree(aligned_c)
-        pairs = [
-            (i, j)
-            for i in range(len(ref_xy))
-            for j in overlay_tree.query_ball_point(ref_xy[i], radius)
-        ]
-    else:
-        pairs = []
-        for ri, ci in groups:
-            overlay_tree = KDTree(aligned_c[ci])
-            for i in ri:
-                pairs.extend(
-                    (int(i), int(ci[j]))
-                    for j in overlay_tree.query_ball_point(ref_xy[i], radius)
-                )
+    pairs = _ransac_candidate_pairs(ref_xy, aligned_c, groups, radius)
     if len(pairs) < 2:
         return empty
     pairs = np.asarray(pairs, dtype=int)
 
     # Candidates are scored by the M-estimator (MSAC) cost
     tol_sq = float(inlier_tol) ** 2
-
-    if groups is None:
-        c_tree = KDTree(c_xy)
-
-        def msac_cost(pred: np.ndarray) -> float:
-            dist, _ = c_tree.query(pred, k=1)
-            return float(np.sum(np.minimum(dist**2, tol_sq)))
-
-    else:
-        # one tree per field, so a bead can only find partners in its own
-        group_trees = [(ri, KDTree(c_xy[ci])) for ri, ci in groups]
-
-        def msac_cost(pred: np.ndarray) -> float:
-            total = 0.0
-            for ri, tree in group_trees:
-                dist, _ = tree.query(pred[ri], k=1)
-                total += float(np.sum(np.minimum(dist**2, tol_sq)))
-            return total
-
-    n_samples = len(pairs) * (len(pairs) - 1) // 2
-    if n_samples > max_iter:
-        rs = np.random.RandomState(0)  # deterministic for reproducible calib
-        samples = rs.randint(0, len(pairs), size=(max_iter, 2))
-    else:
-        samples = np.asarray(
-            list(combinations(range(len(pairs)), 2)), dtype=int
-        )
-
-    best_M, best_cost = None, np.inf
-    for a, b in samples:
-        (i0, j0), (i1, j1) = pairs[a], pairs[b]
-        if i0 == i1 or j0 == j1:  # need two distinct ref and channel beads
-            continue
-        # the two sampled pairs may come from different fields - that is
-        # welcome, the transform is global and a longer baseline pins it down
-        # better; only the correspondences themselves stay within a field
-        for M in _similarity_from_two(
-            ref_xy[i0], ref_xy[i1], c_xy[j0], c_xy[j1]
-        ):
-            cost = msac_cost(M.apply(ref_xy))
-            if cost < best_cost:
-                best_cost, best_M = cost, M
+    msac_cost = _ransac_msac_cost(c_xy, groups, tol_sq)
+    samples = _ransac_samples(len(pairs), max_iter)
+    best_M = _ransac_best_transform(ref_xy, c_xy, pairs, samples, msac_cost)
 
     if best_M is None:
         return empty
-    pred = best_M.apply(ref_xy)
-    if groups is None:
-        return match_points(pred, c_xy, inlier_tol)
-    acc_ref, acc_c = [], []
-    for ri, ci in groups:
-        a, b = match_points(pred[ri], c_xy[ci], inlier_tol)
-        if len(a):
-            acc_ref.append(ri[a])
-            acc_c.append(ci[b])
-    if not acc_ref:
-        return empty
-    return np.concatenate(acc_ref), np.concatenate(acc_c)
+    return _ransac_final_inliers(best_M, ref_xy, c_xy, groups, inlier_tol)
 
 
 def match_points(
@@ -702,6 +793,85 @@ def _icp_from_seed(
     return transform, matched_ref, matched_c, fitted_model
 
 
+def _bootstrap_seed(
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    common: list,
+    model: str,
+    radius: float,
+    tol_hi: float,
+) -> tform.Transform:
+    """A first reference->channel transform for a seedless
+    :func:`register_from_point_sets` call, raising if RANSAC finds no
+    consistent set of correspondences to bootstrap from."""
+    seed = _bootstrap_transform(
+        ref_by_frame, chan_by_frame, common, model, radius, tol_hi
+    )
+    if seed is None:
+        raise ValueError(
+            "Could not find a consistent set of correspondences between "
+            "the reference and this channel. The channels may not share "
+            "signal, or the offset between them may exceed the search "
+            "radius."
+        )
+    return seed
+
+
+def _best_icp_across_seeds(
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    common: list,
+    seeds: list,
+    model: str,
+    tols: np.ndarray,
+    tol_lo: float,
+) -> tuple:
+    """Run ICP from every candidate seed and keep the one with the most
+    correspondences among the geometrically plausible - how a mirrored
+    channel is recovered in :func:`register_from_point_sets`. Falls back to
+    the first seed's result when none is plausible, so the caller's own
+    pair-count check reports the real problem rather than a bare
+    implausibility."""
+    with warnings.catch_warnings():
+        if len(seeds) > 1:
+            # Only one candidate is kept, so a losing orientation's "thin
+            # data" warning would be noise about a registration nobody sees.
+            # The winner is refitted by the caller, outside this block, so a
+            # genuine warning about the *kept* transform still reaches the
+            # user.
+            warnings.simplefilter("ignore")
+        best = None
+        for candidate in seeds:
+            result = _icp_from_seed(
+                ref_by_frame,
+                chan_by_frame,
+                common,
+                candidate,
+                model,
+                tols,
+                tol_lo,
+            )
+            # A wrong mirror orientation converges onto coincidental pairs,
+            # which are few at the tightest radius and usually imply an
+            # absurd scale - so the most pairs wins, among the
+            # geometrically sane.
+            if not tform.is_plausible(result[0]):
+                continue
+            if best is None or len(result[1]) > len(best[1]):
+                best = result
+        if best is None:
+            best = _icp_from_seed(
+                ref_by_frame,
+                chan_by_frame,
+                common,
+                seeds[0],
+                model,
+                tols,
+                tol_lo,
+            )
+    return best
+
+
 def register_from_point_sets(
     ref_by_frame: dict,
     chan_by_frame: dict,
@@ -788,7 +958,7 @@ def register_from_point_sets(
             # nothing is known about the offset, so candidates are proposed
             # over a generous fraction of the frame
             bootstrap_radius = 20.0 * float(box)
-        seed = _bootstrap_transform(
+        seed = _bootstrap_seed(
             ref_by_frame,
             chan_by_frame,
             common,
@@ -796,55 +966,12 @@ def register_from_point_sets(
             bootstrap_radius,
             tol_hi,
         )
-        if seed is None:
-            raise ValueError(
-                "Could not find a consistent set of correspondences between "
-                "the reference and this channel. The channels may not share "
-                "signal, or the offset between them may exceed the search "
-                "radius."
-            )
     seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed]
 
     tols = np.linspace(tol_hi, tol_lo, max(1, int(n_iter)))
-    with warnings.catch_warnings():
-        if len(seeds) > 1:
-            # Only one candidate is kept, so a losing orientation's "thin data"
-            # warning would be noise about a registration nobody sees. The
-            # winner is refitted below, outside this block, so a genuine
-            # warning about the *kept* transform still reaches the user.
-            warnings.simplefilter("ignore")
-        best = None
-        for candidate in seeds:
-            result = _icp_from_seed(
-                ref_by_frame,
-                chan_by_frame,
-                common,
-                candidate,
-                model,
-                tols,
-                tol_lo,
-            )
-            # A wrong mirror orientation converges onto coincidental pairs,
-            # which are few at the tightest radius and usually imply an absurd
-            # scale - so the most pairs wins, among the geometrically sane.
-            if not tform.is_plausible(result[0]):
-                continue
-            if best is None or len(result[1]) > len(best[1]):
-                best = result
-        if best is None:
-            # every orientation folded over; keep the first so the pair-count
-            # check below reports the real problem rather than a bare
-            # implausibility
-            best = _icp_from_seed(
-                ref_by_frame,
-                chan_by_frame,
-                common,
-                seeds[0],
-                model,
-                tols,
-                tol_lo,
-            )
-    transform, matched_ref, matched_c, fitted_model = best
+    transform, matched_ref, matched_c, fitted_model = _best_icp_across_seeds(
+        ref_by_frame, chan_by_frame, common, seeds, model, tols, tol_lo
+    )
     if len(seeds) > 1 and len(matched_ref) >= _icp_min_pairs(model):
         # refit the winner audibly, so a thin-data warning is raised for the
         # registration that is actually kept
@@ -875,7 +1002,7 @@ def register_from_point_sets(
 
 def detections_by_frame(
     movie,
-    minimum_ng: float,
+    identification_method: localize.IdentificationMethod,
     box: int,
     frames: np.ndarray,
 ) -> dict:
@@ -885,8 +1012,10 @@ def detections_by_frame(
     ----------
     movie : AbstractPicassoMovie
         The movie to detect in.
-    minimum_ng : float
-        Minimum net gradient for a spot to be kept.
+    identification_method : NetGradient or wavelet.WaveletParameters
+        How the spots are detected: local maxima above a minimum net
+        gradient (``localize.NetGradient``) or wavelet segmentation (see
+        ``localize.IdentificationParameters``).
     box : int
         Box side length (camera pixels) used for the detection.
     frames : np.ndarray
@@ -904,7 +1033,10 @@ def detections_by_frame(
         frame indices rather than positions within that stack.
     """
     stack = np.stack([np.asarray(movie[int(f)]) for f in frames])
-    ids, _ = localize.identify(stack, minimum_ng, box)
+    parameters = localize.IdentificationParameters(
+        method=identification_method, box=box, edge_spots=False
+    )
+    ids, _ = localize.identify(stack, parameters=parameters)
     if len(ids) == 0:
         return {}
     frame = np.asarray(ids["frame"], dtype=np.int64)
@@ -916,13 +1048,6 @@ def detections_by_frame(
     )
     frames = np.asarray(frames)
     return {int(frames[f]): xy[frame == f] for f in np.unique(frame)}
-
-
-def _minimum_ng_for(minimum_ng: float | list, channel: int) -> float:
-    """``minimum_ng`` for one channel, from a scalar or a per-channel list."""
-    if isinstance(minimum_ng, (list, tuple, np.ndarray)):
-        return float(minimum_ng[channel])
-    return float(minimum_ng)
 
 
 def _region_mask(xy: np.ndarray, region: list) -> np.ndarray:
@@ -952,10 +1077,11 @@ def _split_fov_flip_seeds(regions: list, reference: int, channel: int) -> list:
     """Candidate reference->channel seeds for a split-FOV channel, one per
     mirror orientation.
 
-    The drawn ROIs fix where the channel sits, so no search over *placement* is
-    needed - but not how it is oriented, and a splitter that folds one channel
-    about an axis is common. :func:`flip_seed_transforms` reads the reference as
-    ``region_rects[0]``, so the pair is handed over reference-first.
+    The drawn ROIs fix where the channel sits, so no search over *placement*
+    is needed - but not how it is oriented, and a splitter that folds one
+    channel about an axis is common. :func:`flip_seed_transforms` reads the
+    reference as ``region_rects[0]``, so the pair is handed over
+    reference-first.
     """
     rects = [
         localize._normalize_rect(regions[reference]),
@@ -994,7 +1120,7 @@ def _registration_calibration(
     reference: int,
     model: str,
     box: int,
-    minimum_ng: float | list,
+    identification_method: localize.IdentificationMethod | list,
     source: str,
     infos: list,
     channel_paths: list[str] | None,
@@ -1005,7 +1131,11 @@ def _registration_calibration(
     ``transforms`` is one entry per channel in channel order, the reference's
     being the identity, stored in the same wire format as a multichannel spline
     calibration's ``channel_transforms`` so every consumer of those works
-    unchanged.
+    unchanged. They map camera pixel positions (detector geometry), as do
+    ``box`` and the ``rms`` residuals; nothing here is in nm. The detection
+    settings are recorded for traceability under ``"Identification"``, in
+    the format of the identification metadata of a localization file (see
+    ``localize.IdentificationParameters.to_info``).
     """
     calibration = {
         "model": REGISTRATION_MODEL,
@@ -1015,24 +1145,207 @@ def _registration_calibration(
         "reference": int(reference),
         "source": source,
         "box": int(box),
-        "minimum_ng": minimum_ng,
+        "Identification": localize._calibration_identification_info(
+            identification_method, box
+        ),
         # per non-reference channel, in channel order
         "n_pairs": [int(i["n_matches"]) for i in infos],
         "rms": [float(i["rms"]) for i in infos],
         "fitted_model": [i["model"] for i in infos],
         "channel_paths": list(channel_paths or []),
         "date": datetime.datetime.now().isoformat(),
-        "Generated by": f"Picasso v{__version__} Channel registration",
+        **lib.step_info("Channel registration"),
     }
     if extra:
         calibration.update(extra)
     return calibration
 
 
+def _validate_channel_setup(
+    movies: list,
+    regions: list | None,
+    reference: int,
+    movie_noun: str = "movie",
+) -> tuple[bool, int]:
+    """Validate the channel setup of a registration calibration.
+
+    The channel-count / split-FOV / reference-index checks shared by
+    both calibration builders.
+
+    Parameters
+    ----------
+    movies : list
+        The input movies (or bead movies), one per channel, or a single
+        one in split-FOV mode.
+    regions : list or None
+        Split field of view: one ``[[y_min, x_min], [y_max, x_max]]``
+        rectangle per channel, or None for separate movies.
+    reference : int
+        Index of the reference channel.
+    movie_noun : str, optional
+        Noun naming the movies in error messages. Default is
+        ``"movie"``.
+
+    Returns
+    -------
+    split_fov : bool
+        True if the channels are regions of a single movie.
+    n_channels : int
+        Number of channels.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than 2 channels, split-FOV mode is not given
+        exactly one movie, or ``reference`` is out of range.
+    """
+    split_fov = regions is not None
+    n_channels = len(regions) if split_fov else len(movies)
+    if n_channels < 2:
+        raise ValueError(
+            f"Channel registration needs at least 2 channels, got "
+            f"{n_channels}."
+        )
+    if split_fov and len(movies) != 1:
+        raise ValueError(
+            f"Split-FOV registration takes the single {movie_noun} whose "
+            f"regions are the channels, got {len(movies)} movies."
+        )
+    if not (0 <= reference < n_channels):
+        raise ValueError(f"reference={reference} out of range.")
+    return split_fov, n_channels
+
+
+def _can_mirror(model: str) -> bool:
+    """Whether a registration fitted with ``model`` can represent a mirror.
+
+    A translation cannot, and :func:`picasso.transforms.estimate` fits a
+    rigid transform as a proper rotation, so a mirrored channel is out of
+    reach of both and seeding them at a mirror orientation is pointless.
+    """
+    return model not in ("translation", "rigid")
+
+
+def overlapping_channel_seeds(
+    model: str,
+    ref_xy: np.ndarray,
+    chan_xy: np.ndarray,
+    frame_shape: tuple[int, int] | None,
+) -> list[tform.Transform]:
+    """Candidate reference->channel seeds for two separate images of one
+    field.
+
+    The identity comes first: the channels of most setups overlap to begin
+    with, and :func:`register_from_point_sets` keeps the earlier seed on a
+    tie, so overlapping channels register as they would from the identity
+    alone. One seed per mirror orientation follows (see
+    :func:`flip_seed_transforms`), its translation lining up the centroids
+    of the two point sets, so that a channel which a second camera or an
+    image splitter mirrors, or which sits far off, is paired as well. A
+    translation or rigid model cannot represent a mirror, so only the
+    unmirrored centroid seed is added for those.
+
+    Parameters
+    ----------
+    model : str
+        The transform model the registration is fitted with, as in
+        :mod:`picasso.transforms`.
+    ref_xy, chan_xy : np.ndarray
+        ``(n, 2)`` ``[x, y]`` detections of the reference and of the channel,
+        pooled over all frames.
+    frame_shape : tuple or None
+        ``(height, width)`` of the frame the mirrors are taken about.
+
+    Returns
+    -------
+    seeds : list of picasso.transforms.Transform
+        To be passed as ``seed`` to :func:`register_from_point_sets`.
+    """
+    flips = flip_seed_transforms(
+        0,
+        None,
+        frame_shape,
+        np.asarray(ref_xy, dtype=np.float64).reshape(-1, 2),
+        np.asarray(chan_xy, dtype=np.float64).reshape(-1, 2),
+    )
+    if not _can_mirror(model):
+        flips = flips[:1]
+    return [tform.identity(model)] + flips
+
+
+def _pooled_xy(by_frame: dict) -> np.ndarray:
+    """All detections of a per-frame mapping in one ``(n, 2)`` array."""
+    if not by_frame:
+        return np.empty((0, 2))
+    return np.vstack(list(by_frame.values()))
+
+
+def _bead_channel_seed(
+    model: str,
+    regions: list | None,
+    reference: int,
+    channel: int,
+    split_fov: bool,
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    frame_shape: tuple[int, int] | None,
+) -> tuple:
+    """Seed transforms and pairing radius for one bead channel.
+
+    Every mirror orientation either way. For split-FOV the ROIs fix where the
+    channel sits but not how it is oriented. Separate bead movies of the same
+    field usually overlap, so the identity is tried first and wins a tie; the
+    mirror orientations (see :func:`overlapping_channel_seeds`) recover a
+    channel that a second camera mirrors or that sits far off.
+    """
+    if split_fov:
+        return _split_fov_flip_seeds(regions, reference, channel), None
+    seeds = overlapping_channel_seeds(
+        model,
+        _pooled_xy(ref_by_frame),
+        _pooled_xy(chan_by_frame),
+        frame_shape,
+    )
+    return seeds, _BEAD_MATCH_RADIUS_PX
+
+
+def _register_bead_channel(
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    model: str,
+    box: int,
+    seed,
+    radius: float | None,
+    min_pairs: int,
+    channel: int,
+) -> dict:
+    """One channel's bead registration, wrapping a thin-data failure with
+    bead-specific advice."""
+    try:
+        info = register_from_point_sets(
+            ref_by_frame,
+            chan_by_frame,
+            model,
+            box,
+            seed=seed,
+            max_pair_distance=radius,
+            min_pairs=min_pairs,
+        )
+    except ValueError as e:
+        raise ValueError(
+            f"Channel {channel}: {e} Too few matched bead pairs - check the "
+            "bead images and the detection parameters, or choose a "
+            "simpler transform model."
+        ) from e
+    info["channel"] = channel
+    return info
+
+
 def calibrate_channel_registration_from_beads(
     movies: list,
+    *,
     box: int,
-    minimum_ng: float | list,
+    identification_method: localize.IdentificationMethod | list,
     model: str = "affine",
     reference: int = 0,
     regions: list | None = None,
@@ -1046,6 +1359,8 @@ def calibrate_channel_registration_from_beads(
     Beads are detected and refined to sub-pixel accuracy, matched to the
     reference channel's beads, and a transform is fitted per channel.
 
+    Since v1.0.0: only ``movies`` is accepted positionally.
+
     Parameters
     ----------
     movies : list
@@ -1054,8 +1369,10 @@ def calibrate_channel_registration_from_beads(
         channels. Multi-frame movies are averaged unless ``multi_fov``.
     box : int
         Box size used to detect and fit the beads.
-    minimum_ng : float or list
-        Minimum net gradient for a bead candidate, shared or per channel.
+    identification_method : NetGradient, wavelet.WaveletParameters or list
+        How the bead candidates are detected: local maxima above a minimum
+        net gradient (``localize.NetGradient``) or wavelet segmentation (see
+        ``localize.IdentificationParameters``), shared or one per channel.
     model : str, optional
         Transform model, as in :mod:`picasso.transforms`. Default "affine".
     reference : int, optional
@@ -1063,9 +1380,11 @@ def calibrate_channel_registration_from_beads(
     regions : list, optional
         Split field of view: one ``[[y_min, x_min], [y_max, x_max]]`` rectangle
         per channel, reference first, marking where each channel sits on the
-        single sensor. The beads are detected once and split by region, and
-        every mirror orientation is tried so a folded channel is recovered.
-        Default None (separate bead movies per channel).
+        single sensor. The beads are detected once and split by region.
+        Default None (separate bead movies per channel). Either way, every
+        mirror orientation is tried, so a channel folded by a splitter or
+        mirrored by a second camera is recovered; separate movies start from
+        the identity, which wins a tie, since they usually overlap.
     multi_fov : bool, optional
         Each **frame** of the bead movie images a different field of view. The
         beads are then detected frame by frame and a bead is only ever paired
@@ -1092,23 +1411,14 @@ def calibrate_channel_registration_from_beads(
         ROI-agnostic ``channel_registration``, so it can be re-placed at
         re-drawn ROIs.
     """
-    split_fov = regions is not None
-    n_channels = len(regions) if split_fov else len(movies)
-    if n_channels < 2:
-        raise ValueError(
-            f"Channel registration needs at least 2 channels, got {n_channels}."
-        )
-    if split_fov and len(movies) != 1:
-        raise ValueError(
-            "Split-FOV registration takes the single bead movie whose regions "
-            f"are the channels, got {len(movies)} movies."
-        )
-    if not (0 <= reference < n_channels):
-        raise ValueError(f"reference={reference} out of range.")
+    split_fov, n_channels = _validate_channel_setup(
+        movies, regions, reference, movie_noun="bead movie"
+    )
 
     needed = tform.min_points(model)
     if min_pairs is None:
         min_pairs = needed
+    methods = localize._as_method_list(identification_method, n_channels)
 
     def beads_by_frame(index: int) -> dict:
         """Sub-pixel bead positions of one channel, keyed by field of view.
@@ -1118,7 +1428,6 @@ def calibrate_channel_registration_from_beads(
         key, so a bead can only ever be paired within it; otherwise the frames
         are averaged into one image under a single key."""
         movie = movies[0] if split_fov else movies[index]
-        mng = _minimum_ng_for(minimum_ng, index)
         frames = (
             range(int(np.asarray(movie).shape[0])) if multi_fov else [None]
         )
@@ -1129,7 +1438,7 @@ def calibrate_channel_registration_from_beads(
                 if multi_fov
                 else localize._movie_to_image(movie)
             )
-            coarse = localize._lateral_detect_beads(image, box, mng)
+            coarse = localize._lateral_detect_beads(image, box, methods[index])
             refined = localize._lateral_refine_bead_positions(
                 image, coarse, box
             )
@@ -1147,9 +1456,15 @@ def calibrate_channel_registration_from_beads(
     if not ref_by_frame:
         raise ValueError(
             "No beads detected in the reference channel; lower the minimum "
-            "net gradient or check the bead image."
+            "net gradient (or the wavelet threshold) or check the bead image."
         )
 
+    # the frame the mirror orientations of separate movies are taken about
+    frame_shape = (
+        None
+        if split_fov
+        else tuple(int(v) for v in np.shape(movies[reference][0])[-2:])
+    )
     transforms: list = [None] * n_channels
     transforms[reference] = tform.identity(model)
     infos = []
@@ -1157,36 +1472,27 @@ def calibrate_channel_registration_from_beads(
         if c == reference:
             continue
         chan_by_frame = beads_by_frame(c)
-        if split_fov:
-            # The ROIs fix where the channel sits but not how it is oriented,
-            # so every mirror orientation is tried and the best kept.
-            seed, radius = _split_fov_flip_seeds(regions, reference, c), None
-        else:
-            # Separate bead movies of the same field: the channels overlap to
-            # begin with, so the pairing starts from the identity and only has
-            # to close the residual misalignment. This is the assumption the
-            # single-pair bead calibration has always made - a mirrored or
-            # far-displaced channel needs the split-FOV form or a signal
-            # registration, which search for the orientation.
-            seed, radius = tform.identity(model), _BEAD_MATCH_RADIUS_PX
-        try:
-            info = register_from_point_sets(
-                ref_by_frame,
-                chan_by_frame,
-                model,
-                box,
-                seed=seed,
-                max_pair_distance=radius,
-                min_pairs=min_pairs,
-            )
-        except ValueError as e:
-            raise ValueError(
-                f"Channel {c}: {e} Too few matched bead pairs - check the "
-                "bead images and the detection parameters, or choose a "
-                "simpler transform model."
-            ) from e
+        seed, radius = _bead_channel_seed(
+            model,
+            regions,
+            reference,
+            c,
+            split_fov,
+            ref_by_frame,
+            chan_by_frame,
+            frame_shape,
+        )
+        info = _register_bead_channel(
+            ref_by_frame,
+            chan_by_frame,
+            model,
+            box,
+            seed,
+            radius,
+            min_pairs,
+            c,
+        )
         transforms[c] = info["transform"]
-        info["channel"] = c
         infos.append(info)
 
     calibration = _registration_calibration(
@@ -1194,7 +1500,7 @@ def calibrate_channel_registration_from_beads(
         reference,
         model,
         box,
-        minimum_ng,
+        localize._validate_method(identification_method),
         "beads",
         infos,
         channel_paths,
@@ -1209,10 +1515,178 @@ def calibrate_channel_registration_from_beads(
     return calibration
 
 
+def _sample_frames_for_signal(
+    movies: list,
+    frame_bounds: tuple[int, int] | list | None,
+    max_frames: int,
+) -> np.ndarray:
+    """An evenly spaced sample of frames every movie has, within
+    ``frame_bounds``, so the per-frame pairing stays aligned across
+    channels."""
+    n_frames = min(int(m.shape[0]) for m in movies)
+    allowed = frames_in_bounds(n_frames, frame_bounds)
+    if allowed.size == 0:
+        raise ValueError("No frames in the requested frame range.")
+    pick = np.unique(
+        np.linspace(
+            0, allowed.size - 1, min(int(max_frames), allowed.size)
+        ).astype(int)
+    )
+    return allowed[pick]
+
+
+def _signal_detections(
+    movies: list,
+    regions: list | None,
+    reference: int,
+    methods: list,
+    box: int,
+    sample_frames: np.ndarray,
+    split_fov: bool,
+    progress: lib.Progress,
+) -> list[dict]:
+    """Per-frame detections for every channel, in channel order.
+
+    For split-FOV the single movie is detected once, with the reference
+    channel's identification method, and split by region; otherwise each
+    channel's own movie is detected with its own method. Reports the phase
+    "Detecting spots" over the movies detected on ``progress`` (a
+    normalized tracker).
+    """
+    n_movies = 1 if split_fov else len(movies)
+    lib.start_phase(progress, "Detecting spots", n_movies, unit="movie")
+    progress.set_value(0)
+    if split_fov:
+        movie_by_frame = detections_by_frame(
+            movies[0], methods[reference], box, sample_frames
+        )
+        progress.set_value(1)
+        return [_by_frame_in_region(movie_by_frame, r) for r in regions]
+    by_channel = []
+    for c, m in enumerate(movies):
+        by_channel.append(
+            detections_by_frame(m, methods[c], box, sample_frames)
+        )
+        progress.set_value(c + 1)
+    return by_channel
+
+
+def _signal_channel_seed(
+    seed_transforms: list | None,
+    regions: list | None,
+    reference: int,
+    channel: int,
+    split_fov: bool,
+):
+    """Seed transform(s) for one signal channel: the given
+    ``seed_transforms`` entry when provided, else every mirror orientation
+    for split-FOV (the ROIs fix placement but not orientation), else None to
+    bootstrap the pairing from scratch."""
+    if seed_transforms is not None:
+        entry = seed_transforms[channel]
+        return tform.from_dict(entry) if isinstance(entry, dict) else entry
+    if split_fov:
+        return _split_fov_flip_seeds(regions, reference, channel)
+    return None
+
+
+def _register_signal_channel(
+    ref_by_frame: dict,
+    chan_by_frame: dict,
+    model: str,
+    box: int,
+    seed,
+    n_iter: int,
+    min_pairs: int,
+    channel: int,
+) -> dict:
+    """One channel's signal registration, wrapping a thin-data failure with
+    signal-specific advice."""
+    try:
+        info = register_from_point_sets(
+            ref_by_frame,
+            chan_by_frame,
+            model,
+            box,
+            seed=seed,
+            n_iter=n_iter,
+            min_pairs=min_pairs,
+        )
+    except ValueError as e:
+        raise ValueError(
+            f"Channel {channel}: {e} Use a longer / denser movie, lower the "
+            "minimum net gradient, or register on beads instead."
+        ) from e
+    info["channel"] = channel
+    return info
+
+
+def _register_signal_channels(
+    by_channel: list[dict],
+    seed_transforms: list | None,
+    regions: list | None,
+    reference: int,
+    model: str,
+    box: int,
+    n_iter: int,
+    min_pairs: int,
+    n_channels: int,
+    split_fov: bool,
+    progress: lib.Progress,
+) -> tuple[list, list[dict]]:
+    """Register every channel to the reference from its per-frame
+    detections, reporting the phase "Registering channels" over the
+    channels other than the reference on ``progress`` (a normalized
+    tracker).
+
+    Returns
+    -------
+    transforms : list
+        One transform per channel, the identity for the reference.
+    infos : list of dict
+        The registration record of each non-reference channel.
+    """
+    ref_by_frame = by_channel[reference]
+    if not ref_by_frame:
+        raise ValueError(
+            "No detections in the reference channel; lower the minimum net "
+            "gradient (or the wavelet threshold) or check the frame range."
+        )
+
+    transforms: list = [None] * n_channels
+    transforms[reference] = tform.identity(model)
+    infos = []
+    lib.start_phase(
+        progress, "Registering channels", n_channels - 1, unit="channel"
+    )
+    progress.set_value(0)
+    for c in range(n_channels):
+        if c == reference:
+            continue
+        seed = _signal_channel_seed(
+            seed_transforms, regions, reference, c, split_fov
+        )
+        info = _register_signal_channel(
+            ref_by_frame,
+            by_channel[c],
+            model,
+            box,
+            seed,
+            n_iter,
+            min_pairs,
+            c,
+        )
+        transforms[c] = info["transform"]
+        infos.append(info)
+        progress.set_value(len(infos))
+    return transforms, infos
+
+
 def calibrate_channel_registration_from_signal(
     movies: list,
+    *,
     box: int,
-    minimum_ng: float | list,
+    identification_method: localize.IdentificationMethod | list,
     model: str = "affine",
     reference: int = 0,
     frame_bounds: tuple[int, int] | list | None = None,
@@ -1223,7 +1697,7 @@ def calibrate_channel_registration_from_signal(
     regions: list | None = None,
     channel_paths: list[str] | None = None,
     path: str | None = None,
-    progress_callback: Callable[[int], None] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> dict:
     """Register channels from the experimental (blinking) signal.
 
@@ -1232,14 +1706,21 @@ def calibrate_channel_registration_from_signal(
     spaced sample of frames and paired frame by frame, which registers the
     channels without a separate bead acquisition.
 
+    Since v1.0.0: only ``movies`` is accepted positionally.
+
     Parameters
     ----------
     movies : list
         One movie per channel, in channel order. For split field of view
         (``regions`` given) the single movie whose regions are the channels.
-    box, minimum_ng : int, float or list
-        Detection settings, as used for localization. ``minimum_ng`` may be
-        per channel.
+    box : int
+        Box side length (camera pixels) of the detection, as used for
+        localization.
+    identification_method : NetGradient, wavelet.WaveletParameters or list
+        How the molecules are detected, as used for localization: local
+        maxima above a minimum net gradient (``localize.NetGradient``) or
+        wavelet segmentation (see ``localize.IdentificationParameters``),
+        shared or one per channel.
     model : str, optional
         Transform model. Default "affine".
     reference : int, optional
@@ -1266,111 +1747,53 @@ def calibrate_channel_registration_from_signal(
         Source paths, recorded for traceability.
     path : str, optional
         If given, the calibration is saved there (YAML).
-    progress_callback : callable, optional
-        Called with the number of channels registered so far.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports two phases: "Detecting spots"
+        over the movies detected (one for split field of view, else one
+        per channel), then "Registering channels" over the channels other
+        than the reference. Default is None.
 
     Returns
     -------
     calibration : dict
         As :func:`calibrate_channel_registration_from_beads`.
     """
-    split_fov = regions is not None
-    n_channels = len(regions) if split_fov else len(movies)
-    if n_channels < 2:
-        raise ValueError(
-            f"Channel registration needs at least 2 channels, got {n_channels}."
-        )
-    if split_fov and len(movies) != 1:
-        raise ValueError(
-            "Split-FOV registration takes the single movie whose regions are "
-            f"the channels, got {len(movies)} movies."
-        )
-    if not (0 <= reference < n_channels):
-        raise ValueError(f"reference={reference} out of range.")
+    split_fov, n_channels = _validate_channel_setup(movies, regions, reference)
     if seed_transforms is not None and len(seed_transforms) != n_channels:
         raise ValueError(
             f"Got {len(seed_transforms)} seed transforms but "
             f"{n_channels} channels."
         )
 
-    # sample frames every movie has, so the per-frame pairing stays aligned
-    n_frames = min(int(m.shape[0]) for m in movies)
-    allowed = frames_in_bounds(n_frames, frame_bounds)
-    if allowed.size == 0:
-        raise ValueError("No frames in the requested frame range.")
-    pick = np.unique(
-        np.linspace(
-            0, allowed.size - 1, min(int(max_frames), allowed.size)
-        ).astype(int)
-    )
-    sample_frames = allowed[pick]
-
-    if split_fov:
-        # One movie holds every channel, so it is detected once and the
-        # detections are split by region afterwards.
-        movie_by_frame = detections_by_frame(
-            movies[0],
-            _minimum_ng_for(minimum_ng, reference),
+    sample_frames = _sample_frames_for_signal(movies, frame_bounds, max_frames)
+    with lib.tracked_progress(
+        progress, "Detecting spots", unit="movie"
+    ) as progress:
+        by_channel = _signal_detections(
+            movies,
+            regions,
+            reference,
+            localize._as_method_list(identification_method, n_channels),
             box,
             sample_frames,
+            split_fov,
+            progress,
         )
-        ref_by_frame = _by_frame_in_region(movie_by_frame, regions[reference])
-    else:
-        ref_by_frame = detections_by_frame(
-            movies[reference],
-            _minimum_ng_for(minimum_ng, reference),
+        transforms, infos = _register_signal_channels(
+            by_channel,
+            seed_transforms,
+            regions,
+            reference,
+            model,
             box,
-            sample_frames,
+            n_iter,
+            min_pairs,
+            n_channels,
+            split_fov,
+            progress,
         )
-    if not ref_by_frame:
-        raise ValueError(
-            "No detections in the reference channel; lower the minimum net "
-            "gradient or check the frame range."
-        )
-
-    transforms: list = [None] * n_channels
-    transforms[reference] = tform.identity(model)
-    infos = []
-    done = 0
-    for c in range(n_channels):
-        if c == reference:
-            continue
-        if split_fov:
-            chan_by_frame = _by_frame_in_region(movie_by_frame, regions[c])
-        else:
-            chan_by_frame = detections_by_frame(
-                movies[c], _minimum_ng_for(minimum_ng, c), box, sample_frames
-            )
-        seed = None
-        if seed_transforms is not None:
-            entry = seed_transforms[c]
-            seed = tform.from_dict(entry) if isinstance(entry, dict) else entry
-        elif split_fov:
-            # The drawn ROIs say where the channel sits, but not how it is
-            # oriented: a splitter commonly folds one channel about an axis.
-            # Seed at every mirror orientation and let the best one win.
-            seed = _split_fov_flip_seeds(regions, reference, c)
-        try:
-            info = register_from_point_sets(
-                ref_by_frame,
-                chan_by_frame,
-                model,
-                box,
-                seed=seed,
-                n_iter=n_iter,
-                min_pairs=min_pairs,
-            )
-        except ValueError as e:
-            raise ValueError(
-                f"Channel {c}: {e} Use a longer / denser movie, lower the "
-                "minimum net gradient, or register on beads instead."
-            ) from e
-        transforms[c] = info["transform"]
-        info["channel"] = c
-        infos.append(info)
-        done += 1
-        if callable(progress_callback):
-            progress_callback(done)
 
     extra = {
         "frame_bounds": frame_bounds,
@@ -1386,7 +1809,7 @@ def calibrate_channel_registration_from_signal(
         reference,
         model,
         box,
-        minimum_ng,
+        localize._validate_method(identification_method),
         "signal",
         infos,
         channel_paths,
@@ -1395,3 +1818,328 @@ def calibrate_channel_registration_from_signal(
     if path:
         io.save_any_calibration(path, calibration)
     return calibration
+
+
+# ---------------------------------------------------------------------------
+# Registration onto a template
+# ---------------------------------------------------------------------------
+
+#: The reflection of the mirrored orientations, ``y -> -y``, as in
+#: ``transforms.RigidTransform``.
+_MIRROR_Y = np.diag([1.0, -1.0])
+
+
+def register_to_template(
+    points,
+    template,
+    *,
+    mirror: bool = True,
+    gate: float | None = None,
+    angle_step: float = 2.0,
+    n_seeds: int = 4,
+    max_iter: int = 20,
+) -> dict:
+    """Register points onto a template without known correspondences:
+    the rigid transform (a rotation and a shift, optionally with a
+    reflection) that maps as many points as possible onto distinct
+    template points.
+
+    For example, the docking sites resolved in a DNA origami onto the
+    sites of its design, in any orientation, with sites missing (not
+    incorporated) or extra (unspecific binding).
+
+    The orientation is searched first: the points are rotated in steps of
+    ``angle_step`` (and mirrored, if ``mirror``), and each orientation is
+    scored by the optimal one-to-one matching of the points to the
+    template points within ``gate``
+    (``scipy.optimize.linear_sum_assignment``): the most matched pairs,
+    then the smallest root mean square distance (RMSE) of the pairs. Each
+    orientation is shifted two ways, of which the better scores: its
+    center of mass onto the template's, and by the shift most
+    point-template pairs agree on (the densest differences of their
+    coordinates), which missing or extra points do not move. The
+    ``n_seeds`` best orientations are refined by iterative closest points
+    (ICP) with the rigid fit of the matched pairs (see
+    ``transforms.estimate``), and the best refinement is returned. A
+    symmetric template (e.g., a grid) maps onto itself in several
+    orientations, which register equally well; the first found is
+    returned.
+
+    The method was written by Heinrich Grabmayr for picasso-workflow
+    (https://github.com/jungmannlab/picasso-workflow). Here, the matching
+    takes the most pairs within the gate, rather than gating the pairs of
+    a matching that ignores it, the orientations are also shifted by the
+    shift the pairs agree on rather than only by the centers of mass, and
+    the transform maps onto the template as given rather than onto the
+    template centered at the origin.
+
+    Parameters
+    ----------
+    points : array
+        ``(n, 2)`` coordinates of the points to register.
+    template : array
+        ``(m, 2)`` coordinates of the template points (at least 2), in
+        the same unit.
+    mirror : bool, optional
+        Whether the mirrored orientations are searched as well. Default
+        is True.
+    gate : float, optional
+        Largest distance of a matched pair, in the unit of the
+        coordinates. Default is None: half the median distance of the
+        template points to their nearest neighbor.
+    angle_step : float, optional
+        Step of the orientations searched, in degrees. Default is 2.0.
+    n_seeds : int, optional
+        Number of the best orientations refined by ICP. Default is 4.
+    max_iter : int, optional
+        Maximum number of ICP iterations per orientation. Default is 20.
+
+    Returns
+    -------
+    result : dict
+        "transform" (``transforms.RigidTransform`` mapping ``points``
+        onto ``template``, None if no pair matched), "point_indices" and
+        "template_indices" (the matched pairs, in the order of the
+        points), "n_matched" and "rmse" (of the matched pairs after the
+        transform, NaN if none matched).
+
+    Raises
+    ------
+    ValueError
+        If the coordinates are not ``(n, 2)``, the template has fewer
+        than 2 points, or ``gate`` or ``angle_step`` are not positive.
+
+    Examples
+    --------
+    A 3 x 4 grid of sites 20 nm apart, rotated and shifted, with one site
+    missing:
+
+    >>> template = np.array(
+    ...     [(x, y) for x in range(0, 80, 20) for y in range(0, 60, 20)],
+    ...     dtype=float,
+    ... )
+    >>> moved = transforms.RigidTransform.from_params(35.0, (500.0, 300.0))
+    >>> result = registration.register_to_template(
+    ...     moved.apply(template[1:]), template
+    ... )
+    >>> result["n_matched"], round(result["rmse"], 3)
+    (11, 0.0)
+    """
+    points = _as_point_array(points, "points")
+    template = _as_point_array(template, "template")
+    if len(template) < 2:
+        raise ValueError(
+            "The template needs at least 2 points to fix a rotation, got "
+            f"{len(template)}."
+        )
+    if not angle_step > 0:
+        raise ValueError(f"angle_step must be positive, got {angle_step}.")
+    if gate is None:
+        gate = 0.5 * _median_nn_distance(template)
+    if not gate > 0:
+        raise ValueError(
+            f"gate must be positive, got {gate} (the default is 0 for a "
+            "template whose points coincide)."
+        )
+    best = None
+    if len(points) >= 2:
+        orientations = _template_orientations(
+            points, template, mirror, gate, angle_step
+        )
+        for mirrored, matrix in orientations[: max(1, int(n_seeds))]:
+            src = points @ _MIRROR_Y if mirrored else points
+            matrix, rows, cols, distances = _icp_rigid(
+                src, template, matrix, gate, max_iter
+            )
+            key = (len(rows), -_rms(distances))
+            if best is None or key > best[0]:
+                best = (key, mirrored, matrix, rows, cols, distances)
+    if best is None or best[0][0] == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return {
+            "transform": None,
+            "point_indices": empty,
+            "template_indices": empty.copy(),
+            "n_matched": 0,
+            "rmse": np.nan,
+        }
+    _, mirrored, matrix, rows, cols, distances = best
+    if mirrored:
+        # the fit maps the mirrored points: reflect them first
+        matrix = matrix @ np.diag([1.0, -1.0, 1.0])
+    return {
+        "transform": tform.RigidTransform(matrix=matrix),
+        "point_indices": rows.astype(np.int64),
+        "template_indices": cols.astype(np.int64),
+        "n_matched": int(len(rows)),
+        "rmse": _rms(distances),
+    }
+
+
+def _as_point_array(xy, name: str) -> np.ndarray:
+    """``xy`` as a ``(n, 2)`` float array, or a ValueError."""
+    xy = np.asarray(xy, dtype=np.float64)
+    if xy.ndim != 2 or xy.shape[1] != 2:
+        raise ValueError(
+            f"{name} must be (n, 2) coordinates, got shape {xy.shape}."
+        )
+    return xy
+
+
+def _median_nn_distance(xy: np.ndarray) -> float:
+    """Median distance of the points to their nearest neighbor."""
+    distances, _ = KDTree(xy).query(xy, k=2)
+    return float(np.median(distances[:, 1]))
+
+
+def _rms(distances: np.ndarray) -> float:
+    """Root mean square of ``distances``; infinite if empty."""
+    if not len(distances):
+        return np.inf
+    return float(np.sqrt(np.mean(distances**2)))
+
+
+def _rigid_matrix(rotation: np.ndarray, shift: np.ndarray) -> np.ndarray:
+    """The ``(3, 3)`` homogeneous matrix of a rotation and a shift."""
+    matrix = np.eye(3)
+    matrix[:2, :2] = rotation
+    matrix[:2, 2] = shift
+    return matrix
+
+
+def _match_within_gate(
+    xy: np.ndarray, template: np.ndarray, gate: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The optimal one-to-one matching of ``xy`` to ``template`` with the
+    most pairs closer than ``gate``, then the smallest total distance:
+    ``(rows, cols, distances)`` of those pairs, ordered by ``rows``."""
+    cost = np.hypot(
+        xy[:, None, 0] - template[None, :, 0],
+        xy[:, None, 1] - template[None, :, 1],
+    )
+    within = cost <= gate
+    if not within.any():
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty.copy(), np.empty(0)
+    # a pair beyond the gate costs more than all pairs within it together,
+    # so the matching first takes as many pairs within the gate as it can
+    penalty = (min(cost.shape) + 1) * gate + 1.0
+    rows, cols = linear_sum_assignment(np.where(within, cost, penalty))
+    keep = within[rows, cols]
+    return rows[keep], cols[keep], cost[rows[keep], cols[keep]]
+
+
+def _template_orientations(
+    points: np.ndarray,
+    template: np.ndarray,
+    mirror: bool,
+    gate: float,
+    angle_step: float,
+) -> list[tuple[bool, np.ndarray]]:
+    """The orientations of ``points`` searched by ``register_to_template``,
+    best first: ``(mirrored, matrix)`` with the rigid matrix that maps the
+    (mirrored) points, centered on the template, onto it."""
+    center = template.mean(axis=0)
+    scored = []
+    for mirrored in (False, True) if mirror else (False,):
+        src = points @ _MIRROR_Y if mirrored else points
+        src_center = src.mean(axis=0)
+        for angle in np.radians(np.arange(0.0, 360.0, angle_step)):
+            rotation = np.array(
+                [
+                    [np.cos(angle), -np.sin(angle)],
+                    [np.sin(angle), np.cos(angle)],
+                ]
+            )
+            rotated = src @ rotation.T
+            # the shift that moves the center of mass onto the template's,
+            # and the one most point-template pairs agree on, which missing
+            # or extra points do not move
+            centered = center - rotation @ src_center
+            for shift in (centered, _voted_shift(rotated, template, gate)):
+                rows, _, distances = _match_within_gate(
+                    rotated + shift, template, gate
+                )
+                key = (len(rows), -_rms(distances))
+                scored.append((key, mirrored, _rigid_matrix(rotation, shift)))
+    # stable: equally good orientations keep their order
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [(mirrored, matrix) for _, mirrored, matrix in scored]
+
+
+def _voted_shift(
+    xy: np.ndarray, template: np.ndarray, gate: float
+) -> np.ndarray:
+    """The shift of ``xy`` that most point-template pairs agree on.
+
+    The differences of all pairs are binned in bins of ``gate``; the 2 x 2
+    block of bins that holds most of them (2 gates wide) is where the
+    differences of the matching pairs gather, and its median is the
+    shift."""
+    differences = (template[None, :, :] - xy[:, None, :]).reshape(-1, 2)
+    bins = np.floor((differences - differences.min(axis=0)) / gate)
+    bins = bins.astype(np.int64)
+    stride = int(bins[:, 1].max()) + 2
+    keys = bins[:, 0] * stride + bins[:, 1]
+    occupied, counts = np.unique(keys, return_counts=True)
+
+    def count(key):
+        index = np.minimum(np.searchsorted(occupied, key), len(occupied) - 1)
+        return np.where(occupied[index] == key, counts[index], 0)
+
+    # each occupied bin as the lower corner of a 2 x 2 block
+    blocks = (
+        counts
+        + count(occupied + 1)
+        + count(occupied + stride)
+        + count(occupied + stride + 1)
+    )
+    corner = occupied[np.argmax(blocks)]
+    in_block = (
+        (keys == corner)
+        | (keys == corner + 1)
+        | (keys == corner + stride)
+        | (keys == corner + stride + 1)
+    )
+    return np.median(differences[in_block], axis=0)
+
+
+def _icp_rigid(
+    src: np.ndarray,
+    template: np.ndarray,
+    matrix: np.ndarray,
+    gate: float,
+    max_iter: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Refine the rigid ``matrix`` mapping ``src`` onto ``template`` by
+    iterative closest points, as long as the matching improves:
+    ``(matrix, rows, cols, distances)`` of the best one."""
+
+    def match(matrix):
+        moved = src @ matrix[:2, :2].T + matrix[:2, 2]
+        return _match_within_gate(moved, template, gate)
+
+    rows, cols, distances = match(matrix)
+    for _ in range(max_iter):
+        if len(rows) < 2:
+            break
+        try:
+            fitted, _ = fit_registration(
+                src[rows], template[cols], "rigid", final=False
+            )
+        except ValueError:  # coincident points fix no rotation
+            break
+        new_rows, new_cols, new_distances = match(fitted.matrix)
+        if (len(new_rows), -_rms(new_distances)) < (
+            len(rows),
+            -_rms(distances),
+        ):
+            break
+        converged = np.array_equal(new_rows, rows) and np.array_equal(
+            new_cols, cols
+        )
+        matrix = fitted.matrix
+        rows, cols, distances = new_rows, new_cols, new_distances
+        if converged:
+            break
+    return matrix, rows, cols, distances

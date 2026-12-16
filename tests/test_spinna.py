@@ -5,13 +5,14 @@
 """
 
 import math
+from concurrent import futures
 
 import numpy as np
 import pandas as pd
 import pytest
 import yaml
 
-from picasso import io, spinna
+from picasso import io, lib, spinna
 from picasso.spinna import (
     MaskGenerator,
     SPINNA,
@@ -196,8 +197,31 @@ def test_find_target_counts_missing_target_zero(monomer_dimer_structures):
 def test_targets_from_structures_is_unique_and_order_preserving(
     het_structures,
 ):
-    targets = spinna._targets_from_structures(het_structures)
+    targets = spinna.targets_from_structures(het_structures)
     assert targets == ["A", "B"]
+
+
+def test_fit_label_uncertainty_with_one_value_fits_nothing(
+    monomer_dimer_structures, monkeypatch
+):
+    def fail(*args, **kwargs):
+        raise AssertionError("nothing may be fitted")
+
+    monkeypatch.setattr(spinna, "compare_models_given_label_unc", fail)
+    label_unc = {"target": [4.0]}
+    fitted, scores = spinna.fit_label_uncertainty(
+        [monomer_dimer_structures],
+        {"target": np.zeros((10, 2))},
+        3,
+        label_unc,
+        {"target": LE},
+        width=ROI,
+        height=ROI,
+        parallel=False,
+    )
+    assert fitted == {"target": 4.0}
+    assert scores == {}
+    assert label_unc == {"target": [4.0]}  # not modified
 
 
 def test_get_structures_permutation_homo_dimer(monomer_dimer_structures):
@@ -357,26 +381,28 @@ def test_random_rotation_invalid_mode_raises():
 # ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("pixelsize", [130, 100])
 @pytest.mark.parametrize("lp", [1.0, 5.0])
-def test_coords_to_locs_2d_unit_conversion(pixelsize, lp):
-    coords = np.array([[0.0, 0.0], [pixelsize, 2 * pixelsize]])
-    locs = spinna.coords_to_locs(coords, lp=lp, pixelsize=pixelsize)
+def test_coords_to_locs_2d_keeps_nm(lp):
+    """The coordinates stay in nm, as simulated: nothing
+    is divided by a camera pixel size any more."""
+    coords = np.array([[0.0, 0.0], [130.0, 260.0]])
+    locs = spinna.coords_to_locs(coords, lp=lp)
     assert isinstance(locs, pd.DataFrame)
     assert set(locs.columns) == {"frame", "x", "y", "lpx", "lpy"}
-    assert np.allclose(locs["x"].to_numpy(), [0.0, 1.0])
-    assert np.allclose(locs["y"].to_numpy(), [0.0, 2.0])
-    # localization precision in pixels
-    assert np.allclose(locs["lpx"].to_numpy(), lp / pixelsize)
-    assert np.allclose(locs["lpy"].to_numpy(), lp / pixelsize)
+    assert np.allclose(locs["x"].to_numpy(), [0.0, 130.0])
+    assert np.allclose(locs["y"].to_numpy(), [0.0, 260.0])
+    # localization precision in nm
+    assert np.allclose(locs["lpx"].to_numpy(), lp)
+    assert np.allclose(locs["lpy"].to_numpy(), lp)
+    assert locs["x"].dtype == np.float32
 
 
 def test_coords_to_locs_3d_keeps_z_in_nm():
     coords = np.array([[0.0, 0.0, 50.0], [130.0, 260.0, -25.0]])
-    locs = spinna.coords_to_locs(coords, lp=1.0, pixelsize=130)
+    locs = spinna.coords_to_locs(coords, lp=1.0)
     assert "z" in locs.columns
     assert np.allclose(locs["z"].to_numpy(), [50.0, -25.0])
-    assert np.allclose(locs["x"].to_numpy(), [0.0, 1.0])
+    assert np.allclose(locs["x"].to_numpy(), [0.0, 130.0])
 
 
 # ---------------------------------------------------------------------
@@ -398,6 +424,31 @@ def test_get_NN_dist_excludes_self_when_data1_is_data2():
     d = spinna.get_NN_dist(pts, pts, n_neighbors=1)
     # distance is 5.0 (NOT 0.0 self-distance)
     assert np.allclose(d[:, 0], 5.0)
+
+
+def test_get_NN_dist_keeps_zero_for_identical_different_targets():
+    # the same file loaded as two targets: copies with equal coordinates
+    pts = np.array([[0.0, 0.0], [3.0, 4.0]])
+    d = spinna.get_NN_dist(pts, pts.copy(), n_neighbors=1)
+    assert np.allclose(d[:, 0], 0.0)
+    d = spinna.get_NN_dist(pts, pts, n_neighbors=1, exclude_self=False)
+    assert np.allclose(d[:, 0], 0.0)
+    d = spinna.get_NN_dist(pts, pts.copy(), n_neighbors=1, exclude_self=True)
+    assert np.allclose(d[:, 0], 5.0)
+
+
+def test_get_NN_dist_experimental_same_file_twice():
+    pts = np.array([[0.0, 0.0], [3.0, 4.0], [10.0, 0.0]])
+    coords = {"A": pts, "B": pts.copy()}
+
+    class _Mixer:
+        def get_neighbor_idx(self, duplicate=False):
+            return [("A", "A", 1), ("A", "B", 1), ("B", "A", 1)]
+
+    aa, ab, ba = spinna.get_NN_dist_experimental(coords, _Mixer())
+    assert np.allclose(aa[:, 0], [5.0, 5.0, np.sqrt(65.0)])
+    assert np.allclose(ab[:, 0], 0.0)
+    assert np.allclose(ba[:, 0], 0.0)
 
 
 def test_get_NN_dist_empty_input_returns_empty():
@@ -530,7 +581,7 @@ def test_structure_save_and_load_round_trip(
     # save_info appends — write each structure to its own file then merge
     info = [s.get_info() for s in monomer_dimer_structures]
     io.save_info(str(out), info)
-    structures, targets = spinna.load_structures(str(out))
+    structures, targets = io.load_structures(str(out))
     assert targets == ["target"]
     assert [s.title for s in structures] == ["Monomer", "Dimer"]
     assert structures[1].x["target"] == [-10.5, 10.5]
@@ -555,7 +606,7 @@ def test_load_structures_bad_path_raises_TypeError(tmp_path):
     with open(bad, "w") as f:
         yaml.dump({"unrelated": "data"}, f)
     with pytest.raises(TypeError):
-        spinna.load_structures(str(bad))
+        io.load_structures(str(bad))
 
 
 # ---------------------------------------------------------------------
@@ -636,6 +687,18 @@ def test_mask_generator_save_mask_round_trip(tmp_path):
     assert loaded_mask.shape == mg.mask.shape
     assert "Generated by" in loaded_info
     assert "SPINNA" in loaded_info["Generated by"]
+
+
+def test_mask_generator_save_mask_png_leaves_the_mask(tmp_path):
+    """The preview image of a 2D mask is written, and normalizing it for
+    the image does not change the mask."""
+    mg = MaskGenerator(REAL_LOCS_PATH, binsize=130, sigma=200)
+    mg.generate_mask(mode="loc_den")
+    before = mg.mask.copy()
+    out = tmp_path / "mask.npy"
+    mg.save_mask(str(out), save_png=True)
+    assert out.with_suffix(".png").exists()
+    np.testing.assert_array_equal(mg.mask, before)
 
 
 def test_mask_generator_area_none_before_generate():
@@ -1104,7 +1167,7 @@ def test_spinna_fit_brute_force_returns_pair(
     spinner = SPINNA(mixer=mixer, gt_coords=gt, N_sim=1)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="brute-force", asynch=False
+        N_structures=ss, fitting_mode="brute-force", parallel=False
     )
     assert isinstance(score, float) and np.isfinite(score)
     assert isinstance(props, np.ndarray)
@@ -1132,7 +1195,7 @@ def test_spinna_fit_with_bootstrap_returns_pair_of_pairs(
     props_pair, score_pair = spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode="brute-force",
-        asynch=False,
+        parallel=False,
         bootstrap=True,
     )
     assert isinstance(props_pair, tuple) and len(props_pair) == 2
@@ -1163,7 +1226,7 @@ def test_spinna_fit_return_scores_adds_extra_element(
     out = spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode="brute-force",
-        asynch=False,
+        parallel=False,
         return_scores=True,
     )
     assert len(out) == 3
@@ -1193,7 +1256,7 @@ def test_spinna_fit_save_csv_creates_file(
     spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode="brute-force",
-        asynch=False,
+        parallel=False,
         save=str(out_csv),
     )
     assert out_csv.exists()
@@ -1261,7 +1324,7 @@ def test_spinna_fit_save_csv_single_row_search_space(
     spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode=fitting_mode,
-        asynch=False,
+        parallel=False,
         save=str(out_csv),
     )
     df = pd.read_csv(out_csv)
@@ -1295,7 +1358,7 @@ def test_spinna_fit_save_csv_non_brute_force_modes(
     spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode=fitting_mode,
-        asynch=False,
+        parallel=False,
         save=str(out_csv),
     )
     if fitting_mode == "coarse-to-fine":
@@ -1337,7 +1400,7 @@ def test_coarse_to_fine_save_with_single_candidate_fine_pass(
     np.random.seed(0)
     out_csv = tmp_path / "c2f.csv"
     spinner.fit_coarse_to_fine(
-        ss, radius=1e-6, save=str(out_csv), asynch=False
+        ss, radius=1e-6, save=str(out_csv), parallel=False
     )
     written = sorted(tmp_path.glob("*.csv"))
     assert written, "no csv written"
@@ -1442,7 +1505,7 @@ def test_spinna_real_data_smoke(mols_real, monomer_dimer_structures):
     spinner = SPINNA(mixer=mixer, gt_coords={"target": coords}, N_sim=N_SIM)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="brute-force", asynch=False
+        N_structures=ss, fitting_mode="brute-force", parallel=False
     )
     assert isinstance(score, float) and 0 <= score <= 1
     assert isinstance(props, np.ndarray)
@@ -1471,7 +1534,7 @@ def test_spinna_real_data_masked_smoke(
     spinner = SPINNA(mixer=mixer, gt_coords={"target": coords}, N_sim=N_SIM)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="brute-force", asynch=False
+        N_structures=ss, fitting_mode="brute-force", parallel=False
     )
     assert isinstance(score, float) and 0 <= score <= 1
     assert math.isclose(props.sum(), 100.0, abs_tol=1.0)
@@ -1513,7 +1576,7 @@ def test_spinna_recovers_known_dimer_fraction(
     spinner = SPINNA(mixer=fit_mixer, gt_coords=gt, N_sim=RECOVERY_N_SIM)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="brute-force", asynch=False
+        N_structures=ss, fitting_mode="brute-force", parallel=False
     )
     # convert truth to props (in 0–100 scale)
     prop_dimer_truth = p_dimer_truth * 100.0
@@ -1544,7 +1607,7 @@ def test_spinna_fit_coarse_to_fine_returns_pair(
     spinner = SPINNA(mixer=mixer, gt_coords=gt, N_sim=1)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="coarse-to-fine", asynch=False
+        N_structures=ss, fitting_mode="coarse-to-fine", parallel=False
     )
     assert isinstance(score, float) and np.isfinite(score)
     assert props.shape == (2,)
@@ -1576,7 +1639,7 @@ def test_spinna_fit_bayesian_returns_pair(
 
 
 @pytest.mark.slow
-def test_spinna_fit_asynch_runs(mixer_2d_csr, monomer_dimer_structures):
+def test_spinna_fit_parallel_runs(mixer_2d_csr, monomer_dimer_structures):
     np.random.seed(0)
     gt = mixer_2d_csr.run_simulation([100, 50])
     mixer = StructureMixer(
@@ -1592,7 +1655,7 @@ def test_spinna_fit_asynch_runs(mixer_2d_csr, monomer_dimer_structures):
     spinner = SPINNA(mixer=mixer, gt_coords=gt, N_sim=1)
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
-        N_structures=ss, fitting_mode="brute-force", asynch=True
+        N_structures=ss, fitting_mode="brute-force", parallel=True
     )
     assert isinstance(score, float) and np.isfinite(score)
     assert props.shape == (2,)
@@ -1711,7 +1774,7 @@ def test_compare_models_given_label_unc_returns_best(
             width=ROI,
             height=ROI,
             N_sim=1,
-            asynch=False,
+            parallel=False,
         )
     )
     assert isinstance(best_score, float) and np.isfinite(best_score)
@@ -1742,7 +1805,7 @@ def test_compare_models_full_fits_label_unc(
             width=ROI,
             height=ROI,
             N_sim=1,
-            asynch=False,
+            parallel=False,
         )
     )
     assert np.isfinite(best_score)
@@ -1752,6 +1815,40 @@ def test_compare_models_full_fits_label_unc(
     assert label_unc_out["target"] in (3.0, 6.0)
     assert isinstance(best_mixer, StructureMixer)
     assert len(best_props) == 2
+
+
+@pytest.mark.slow
+def test_fit_label_uncertainty_scores_each_candidate(
+    mols_real, monomer_dimer_structures
+):
+    coords = mols_real[["x", "y"]].to_numpy()
+    models = [monomer_dimer_structures]
+    kwargs = dict(
+        exp_data={"target": coords},
+        granularity=3,
+        le={"target": LE},
+        width=ROI,
+        height=ROI,
+        N_sim=1,
+        parallel=False,
+    )
+    label_unc = {"target": [3.0, 6.0]}
+    np.random.seed(0)
+    fitted, scores = spinna.fit_label_uncertainty(
+        models, label_unc=label_unc, **kwargs
+    )
+    assert label_unc == {"target": [3.0, 6.0]}  # not modified
+    assert scores["target"]["candidates"] == [3.0, 6.0]
+    target_scores = scores["target"]["scores"]
+    assert len(target_scores) == 2
+    assert np.isfinite(target_scores).all()
+    best = scores["target"]["candidates"][int(np.argmin(target_scores))]
+    assert fitted == {"target": best}
+    # the first step of compare_models
+    np.random.seed(0)
+    label_unc_compared = {"target": [3.0, 6.0]}
+    spinna.compare_models(models, label_unc=label_unc_compared, **kwargs)
+    assert label_unc_compared == fitted
 
 
 def test_fit_le_smoke(mols_real):
@@ -1770,7 +1867,7 @@ def test_fit_le_smoke(mols_real):
             N_sim=1,
             width=ROI,
             height=ROI,
-            asynch=False,
+            parallel=False,
         )
     )
     assert np.isfinite(best_score)
@@ -1840,15 +1937,15 @@ def small_spinner(mols_real, monomer_dimer_structures):
 @pytest.mark.parametrize(
     "fitting_mode", ["brute-force", "coarse-to-fine", "bayesian"]
 )
-@pytest.mark.parametrize("callback", [None, "console"])
-def test_fit_progress_modes(small_spinner, fitting_mode, callback):
+@pytest.mark.parametrize("progress", [None, "console"])
+def test_fit_progress_modes(small_spinner, fitting_mode, progress):
     spinner, ss = small_spinner
     np.random.seed(0)
     props, score = spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode=fitting_mode,
-        asynch=False,
-        callback=callback,
+        parallel=False,
+        progress=progress,
     )
     assert np.isfinite(score)
     assert props.shape == (2,)
@@ -1866,8 +1963,8 @@ def test_fit_reports_progress_to_duck_typed_tracker(
     spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode=fitting_mode,
-        asynch=False,
-        callback=tracker,
+        parallel=False,
+        progress=tracker,
     )
     assert tracker.values, "no progress was reported"
     assert tracker.maxima, "progress range was never set"
@@ -1876,11 +1973,11 @@ def test_fit_reports_progress_to_duck_typed_tracker(
     assert max(tracker.values) <= max(tracker.maxima)
 
 
-def test_invalid_callback_raises(small_spinner):
+def test_invalid_progress_raises(small_spinner):
     spinner, ss = small_spinner
     with pytest.raises((TypeError, ValueError)):
         spinner.fit_stoichiometry(
-            N_structures=ss, fitting_mode="brute-force", callback="bogus"
+            N_structures=ss, fitting_mode="brute-force", progress="bogus"
         )
 
 
@@ -1891,9 +1988,378 @@ def test_coarse_to_fine_labels_both_passes(small_spinner):
     spinner.fit_stoichiometry(
         N_structures=ss,
         fitting_mode="coarse-to-fine",
-        asynch=False,
-        callback=tracker,
+        parallel=False,
+        progress=tracker,
     )
     titles = " | ".join(t for t in tracker.titles if t)
     assert "Coarse pass" in titles
     assert "Fine pass" in titles
+
+
+class _PhaseRecorder(lib.MockProgress):
+    """Progress tracker recording the phases it is driven through."""
+
+    def __init__(self, cancel_in=None):
+        super().__init__()
+        self.phases = []  # dicts with "label", "maximum" and "values"
+        self.cancel_in = cancel_in  # cancel in a phase with this label
+
+    def zero_progress(self, description=None, *args, **kwargs):
+        super().zero_progress(description)
+        self.phases.append({"label": description, "maximum": 0, "values": []})
+
+    def setMaximum(self, maximum, *args, **kwargs):
+        super().setMaximum(maximum)
+        assert self.phases, "setMaximum before the first phase"
+        self.phases[-1]["maximum"] = maximum
+
+    def set_value(self, value, *args, **kwargs):
+        assert self.phases, "set_value before the first phase"
+        self.phases[-1]["values"].append(value)
+        if self.cancel_in and self.cancel_in in self.phases[-1]["label"]:
+            raise lib.OperationCanceled
+
+    def labels(self):
+        return [phase["label"] for phase in self.phases]
+
+
+def _assert_phases_end_at_maximum(recorder):
+    assert recorder.phases, "no phase was reported"
+    for phase in recorder.phases:
+        values = phase["values"]
+        assert values, f"{phase['label']!r} reported nothing"
+        assert values[0] >= 0
+        assert values == sorted(values), phase
+        assert values[-1] == phase["maximum"] > 0, phase
+
+
+@pytest.mark.parametrize(
+    "fitting_mode, labels",
+    [
+        ("brute-force", ["Spinning structures"]),
+        (
+            "coarse-to-fine",
+            [
+                "Spinning structures | Coarse pass",
+                "Spinning structures | Fine pass",
+            ],
+        ),
+        # the small search space is covered by the initial sampling
+        ("bayesian", ["Spinning structures | Bayesian (initial sampling)"]),
+    ],
+)
+def test_fit_phases_end_at_maximum(small_spinner, fitting_mode, labels):
+    spinner, ss = small_spinner
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinner.fit(
+        ss, fitting_mode=fitting_mode, parallel=False, progress=recorder
+    )
+    assert recorder.labels() == labels
+    _assert_phases_end_at_maximum(recorder)
+
+
+def test_bayesian_phases_end_at_maximum(small_spinner):
+    spinner, ss = small_spinner
+    # a search space larger than the initial sampling
+    ss = spinna.generate_N_structures(
+        spinner.mixer.structures,
+        {"target": int(ss["Monomer"].max())},
+        granularity=10,
+    )
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinner.fit_bayesian(ss, 3, 5, "", False, recorder)
+    assert recorder.labels() == [
+        "Spinning structures | Bayesian (initial sampling)",
+        "Spinning structures | Bayesian (GP-guided)",
+    ]
+    assert recorder.phases[0]["maximum"] == 3
+    # at most 5, fewer if it stopped early
+    assert 0 < recorder.phases[1]["maximum"] <= 5
+    _assert_phases_end_at_maximum(recorder)
+
+
+def test_nn_scorer_reaches_maximum(small_spinner):
+    # regression: NN_scorer reported the 0-based index, ending one short
+    spinner, ss = small_spinner
+    N = spinner.mixer.convert_N_structures_to_array(ss)
+    assert len(N) == 3
+    recorder = _PhaseRecorder()
+    spinner.NN_scorer(N, progress=recorder)
+    assert recorder.phases == [
+        {"label": "Spinning structures", "maximum": 3, "values": [1, 2, 3, 3]}
+    ]
+
+
+def test_coarse_to_fine_keeps_the_title(small_spinner):
+    # regression: the pass titles accumulated in progress_title
+    spinner, ss = small_spinner
+    for _ in range(2):
+        recorder = _PhaseRecorder()
+        np.random.seed(0)
+        spinner.fit_coarse_to_fine(ss, 0.1, 30.0, "", False, False, recorder)
+        assert recorder.labels() == [
+            "Spinning structures | Coarse pass",
+            "Spinning structures | Fine pass",
+        ]
+    assert spinner.progress_title == "Spinning structures"
+
+
+def test_bootstrap_phases_keep_the_title(small_spinner):
+    # regression: bootstrapping left "Bootstrapping 20/20; ..." as title
+    spinner, ss = small_spinner
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinner.fit(
+        ss,
+        fitting_mode="brute-force",
+        parallel=False,
+        bootstrap=True,
+        progress=recorder,
+    )
+    assert recorder.labels() == ["Spinning structures"] + [
+        f"Spinning structures | Bootstrapping {i}/{spinna.N_BOOTSTRAPS}"
+        for i in range(1, spinna.N_BOOTSTRAPS + 1)
+    ]
+    _assert_phases_end_at_maximum(recorder)
+    assert spinner.progress_title == "Spinning structures"
+
+
+def test_canceled_bootstrap_restores_the_data(small_spinner):
+    spinner, ss = small_spinner
+    dists_gt = [d.copy() for d in spinner.dists_gt]
+    np.random.seed(0)
+    with pytest.raises(lib.OperationCanceled):
+        spinner.fit(
+            ss,
+            fitting_mode="brute-force",
+            parallel=False,
+            bootstrap=True,
+            progress=_PhaseRecorder(cancel_in="Bootstrapping"),
+        )
+    assert len(spinner.dists_gt) == len(dists_gt)
+    for restored, original in zip(spinner.dists_gt, dists_gt):
+        np.testing.assert_array_equal(restored, original)
+
+
+def test_fit_none_is_silent_and_console_works(small_spinner, capsys):
+    spinner, ss = small_spinner
+    np.random.seed(0)
+    spinner.fit(ss, fitting_mode="coarse-to-fine", parallel=False)
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    spinner.fit(
+        ss, fitting_mode="coarse-to-fine", parallel=False, progress="console"
+    )
+    err = capsys.readouterr().err
+    assert "Coarse pass" in err and "Fine pass" in err
+
+
+@pytest.fixture
+def counted_tqdm(monkeypatch):
+    """Count the console trackers created and closed."""
+    created = []
+
+    class CountedTqdmProgress(lib.TqdmProgress):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.n_closes = 0
+            created.append(self)
+
+        def close(self, *args, **kwargs):
+            self.n_closes += 1
+            super().close(*args, **kwargs)
+
+    monkeypatch.setattr(lib, "TqdmProgress", CountedTqdmProgress)
+    return created
+
+
+def test_console_tracker_is_closed(small_spinner, counted_tqdm):
+    # regression: no TqdmProgress was ever closed
+    spinner, ss = small_spinner
+    np.random.seed(0)
+    spinner.fit(
+        ss, fitting_mode="bayesian", parallel=False, progress="console"
+    )
+    assert len(counted_tqdm) == 1
+    assert counted_tqdm[0].n_closes > 0
+    assert counted_tqdm[0].iterator is None  # the last bar ended
+
+
+def _two_models():
+    mono = Structure("Mono")
+    mono.define_coordinates("target", [0], [0], [0])
+    dimer = Structure("Dimer")
+    dimer.define_coordinates("target", [-10.5, 10.5], [0, 0], [0, 0])
+    return [[mono], [mono, dimer]]
+
+
+def test_compare_models_normalizes_once(mols_real, counted_tqdm):
+    # regression: "console" made a new tqdm tracker per candidate model
+    coords = mols_real[["x", "y"]].to_numpy()
+    np.random.seed(0)
+    spinna.compare_models_given_label_unc(
+        models=_two_models(),
+        exp_data={"target": coords},
+        granularity=3,
+        label_unc={"target": LABEL_UNC},
+        le={"target": LE},
+        width=ROI,
+        height=ROI,
+        parallel=False,
+        progress="console",
+    )
+    assert len(counted_tqdm) == 1
+    assert counted_tqdm[0].iterator is None
+
+
+def test_compare_models_phases(mols_real):
+    coords = mols_real[["x", "y"]].to_numpy()
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinna.compare_models(
+        models=_two_models(),
+        exp_data={"target": coords},
+        granularity=3,
+        label_unc={"target": [3.0, 6.0]},
+        le={"target": LE},
+        width=ROI,
+        height=ROI,
+        parallel=False,
+        fitting_mode="brute-force",
+        progress=recorder,
+    )
+    labels = recorder.labels()
+    # 2 label uncertainties x 2 models, then the final comparison
+    assert len(labels) == 6
+    assert labels[0].startswith("[Round 1/6] Fitting label uncertainty")
+    assert labels[0].endswith("| model 1/2")
+    assert labels[-1].startswith("[Round 6/6] Final comparison")
+    _assert_phases_end_at_maximum(recorder)
+
+
+def test_fit_le_reports_phases(mols_real):
+    coords = mols_real[["x", "y"]].to_numpy()
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinna.fit_le(
+        target_a="A",
+        target_b="B",
+        exp_data={"A": coords, "B": coords},
+        granularity=3,
+        label_unc={"A": [3.0], "B": [3.0]},
+        distances=[10.0],
+        width=ROI,
+        height=ROI,
+        parallel=False,
+        fitting_mode="brute-force",
+        progress=recorder,
+    )
+    assert recorder.labels() == [
+        "[Round 1/1] Final comparison, label_unc={'A': 3.0, 'B': 3.0} | "
+        "model 1/1"
+    ]
+    _assert_phases_end_at_maximum(recorder)
+
+
+def test_fit_le_bootstrap_std(mols_real, monkeypatch):
+    coords = mols_real[["x", "y"]].to_numpy()
+    # whether the refits find another candidate than the best fit is
+    # down to floating-point details that differ between platforms, so
+    # compare against the refits actually found
+    samples = []
+    bootstrap_samples = spinna.SPINNA._bootstrap_samples
+
+    def recording_bootstrap_samples(self, *args, **kwargs):
+        result = bootstrap_samples(self, *args, **kwargs)
+        samples.append((self.mixer, result[0]))
+        return result
+
+    monkeypatch.setattr(
+        spinna.SPINNA, "_bootstrap_samples", recording_bootstrap_samples
+    )
+
+    def fit_le(**kwargs):
+        # compare_models replaces the lists of label_unc by the fit
+        return spinna.fit_le(
+            target_a="A",
+            target_b="B",
+            exp_data={"A": coords, "B": coords},
+            # fine enough for the refits to find different candidates
+            granularity=40,
+            label_unc={"A": [3.0], "B": [3.0]},
+            distances=[10.0],
+            width=ROI,
+            height=ROI,
+            parallel=False,
+            fitting_mode="brute-force",
+            **kwargs,
+        )
+
+    np.random.seed(0)
+    recorder = _PhaseRecorder()
+    result = fit_le(bootstrap=True, progress=recorder)
+    assert len(result) == 7
+    le_values, le_std = result[0], result[6]
+    assert set(le_std) == set(le_values) == {"A", "B"}
+    assert all(np.isfinite(v) and v >= 0 for v in le_std.values())
+    # the spread of the LE values of the refits, from their proportions
+    (mixer, boot_props), *_ = samples
+    assert len(samples) == 1 and len(boot_props) == spinna.N_BOOTSTRAPS
+    le_samples = [
+        spinna.get_le_from_props(mixer.structures, props)
+        for props in boot_props
+    ]
+    for target, std in le_std.items():
+        assert std == pytest.approx(np.std([le[target] for le in le_samples]))
+    # the refits around the best fit come after the fit itself
+    labels = recorder.labels()
+    assert labels[0].startswith("[Round 1/1] Final comparison")
+    assert labels[1:] == [
+        f"Labeling efficiency uncertainty | Bootstrapping {i}/20"
+        for i in range(1, 21)
+    ]
+    _assert_phases_end_at_maximum(recorder)
+    # without bootstrapping, the same best fit and no le_std
+    np.random.seed(0)
+    unbootstrapped = fit_le()
+    assert len(unbootstrapped) == 6
+    assert unbootstrapped[0] == pytest.approx(le_values)
+
+
+@pytest.mark.slow
+def test_parallel_fit_reports_finished_candidates(small_spinner):
+    # regression: the parallel fit set the label directly, bypassing
+    # zero_progress, and reported estimates from the finished tasks
+    spinner, ss = small_spinner
+    recorder = _PhaseRecorder()
+    np.random.seed(0)
+    spinner.fit(
+        ss, fitting_mode="brute-force", parallel=True, progress=recorder
+    )
+    assert recorder.labels() == ["Spinning structures"]
+    _assert_phases_end_at_maximum(recorder)
+
+
+@pytest.mark.slow
+def test_fit_stoichiometry_async_returns_futures(small_spinner, monkeypatch):
+    """The futures carry every candidate's score, and the process pool
+    the method starts itself is shut down without waiting for them."""
+    spinner, ss = small_spinner
+    ss = spinner.mixer.convert_N_structures_to_array(ss)
+    shutdowns = []
+    original = futures.ProcessPoolExecutor.shutdown
+
+    def record_shutdown(self, wait=True, **kwargs):
+        shutdowns.append(wait)
+        return original(self, wait=wait, **kwargs)
+
+    monkeypatch.setattr(
+        futures.ProcessPoolExecutor, "shutdown", record_shutdown
+    )
+    fs = spinner.fit_stoichiometry_async(ss)
+    assert shutdowns == [False]
+    N_structures, scores = spinner.scores_from_futures(fs)
+    assert np.array_equal(np.sort(N_structures, axis=0), np.sort(ss, axis=0))
+    assert len(scores) == len(ss)

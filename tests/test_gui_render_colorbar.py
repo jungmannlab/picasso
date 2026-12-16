@@ -35,11 +35,11 @@ def _locs(n: int = 500, seed: int = 0) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "frame": rng.integers(0, 1000, size=n).astype(np.int32),
-            "x": rng.uniform(0.0, WIDTH, size=n),
-            "y": rng.uniform(0.0, HEIGHT, size=n),
+            "x": rng.uniform(0.0, WIDTH, size=n) * PIXELSIZE,
+            "y": rng.uniform(0.0, HEIGHT, size=n) * PIXELSIZE,
             "z": rng.uniform(Z_MIN, Z_MAX, size=n),
-            "lpx": np.full(n, 0.1),
-            "lpy": np.full(n, 0.1),
+            "lpx": np.full(n, 13.0),
+            "lpy": np.full(n, 13.0),
             "photons": np.full(n, 1000.0),
         }
     )
@@ -70,7 +70,10 @@ def window(qt_offscreen, tmp_path):
     window = gui_render.Window(plugins_loaded=True)
     path = str(tmp_path / "locs.hdf5")
     window.view.add(path, _locs(), _info(), render_=False)
-    window.view.viewport = [(0.0, 0.0), (HEIGHT, WIDTH)]
+    window.view.viewport = [
+        (0.0, 0.0),
+        (HEIGHT * PIXELSIZE, WIDTH * PIXELSIZE),
+    ]
     window.view.resize(128, 128)
     d_dialog = window.display_settings_dlg
     d_dialog.parameter.setCurrentText("z")
@@ -186,3 +189,47 @@ class TestExportColorbarRotation:
         view_rot.x_render_state = False
         view_rot.save_property_colorbar(str(tmp_path / "view_rotated.png"))
         assert not os.path.exists(str(tmp_path / "view_rotated_colorbar.png"))
+
+
+class TestRotationFollowsPropertyRendering:
+    """Switching rendering by property on or off in the main window
+    while the 3D window is open: the 3D window splits its localizations
+    again, so its colors and per-channel contrast match the rendered
+    channels (it used to raise in ``render.color_range``)."""
+
+    @staticmethod
+    def _render(window):
+        view_rot = window.window_rot.view_rot
+        request = view_rot._build_render_request()
+        n_channels = (
+            1
+            if isinstance(request["locs"], pd.DataFrame)
+            else (len(request["locs"]))
+        )
+        assert len(request["colors"]) == n_channels
+        assert len(request["channel_contrast"]) == n_channels
+        render.render_scene(**request)
+        return view_rot, n_channels
+
+    def test_switched_on_after_opening(self, window):
+        window.open_3d_view()
+        view_rot, n_channels = self._render(window)
+        assert not view_rot.x_render_state and n_channels == 1
+        _enable_property_rendering(window)
+        view_rot, n_channels = self._render(window)
+        assert view_rot.x_render_state and n_channels == N_COLORS
+
+    def test_switched_off_after_opening(self, window):
+        _enable_property_rendering(window)
+        window.open_3d_view()
+        window.display_settings_dlg.render_check.setChecked(False)
+        view_rot, n_channels = self._render(window)
+        assert not view_rot.x_render_state and n_channels == 1
+
+    def test_number_of_colors_changed_after_opening(self, window):
+        _enable_property_rendering(window)
+        window.open_3d_view()
+        window.display_settings_dlg.color_step.setValue(N_COLORS // 2)
+        view_rot, n_channels = self._render(window)
+        assert n_channels == N_COLORS // 2
+        assert view_rot.x_n_colors == N_COLORS // 2

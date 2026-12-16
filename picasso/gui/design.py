@@ -22,8 +22,9 @@ from PyQt6 import QtCore, QtGui, QtWidgets, QtPrintSupport
 
 from .. import io as _io
 from .. import design, design_sequences
-from .. import lib, __version__
+from .. import lib, __version__, docs_url
 from .app import run_gui
+from . import shortcuts, theme
 
 BASE_SEQUENCES = design_sequences.base_sequences
 PAINT_SEQUENCES = design_sequences.paint_sequences
@@ -155,7 +156,6 @@ allSeqShort = "None"
 allSeqLong = " "
 
 for i in range(1, len(PaintHandles)):
-
     allSeqShort = allSeqShort + ", " + PaintHandles[i][0]
     allSeqLong = allSeqLong + ", " + PaintHandles[i][1]
 
@@ -282,6 +282,16 @@ defaultcolor = allcolors[0]
 maxcolor = 8
 
 
+def set_item_color(
+    item: QtWidgets.QTableWidgetItem, color: QtGui.QColor
+) -> None:
+    """Fill a table cell with ``color`` and write it in black or white,
+    whichever reads better, also in a dark theme."""
+    item.setBackground(color)
+    text = "black" if QtGui.QColor(color).lightnessF() > 0.5 else "white"
+    item.setForeground(QtGui.QColor(text))
+
+
 def indextoHex(y: int, x: int) -> tuple[float, float]:
     """Convert 2D index (row, col) to hexagonal coordinates."""
     hex_center_x = x * 1.5 * HEX_SIDE_HALF
@@ -372,6 +382,7 @@ class PipettingDialog(lib.Dialog):
             )
         if path:
             self.folderEdit.setText(path)
+            self.fulllist = []  # the sequences of this folder only
             csvFiles = glob.glob(os.path.join(path, "*.csv"))
             csvCounter = len(csvFiles)
             self.csvCounter.setText(
@@ -380,8 +391,7 @@ class PipettingDialog(lib.Dialog):
             platelist = []
             sequencelist = []
             for element in csvFiles:
-                os.chdir(path)
-                data = design.readPlate(element)
+                data = design.read_plate(element)
                 for i in range(0, len(data)):
                     platelist.append(data[i][0])
                     sequencelist.append(data[i][3])
@@ -484,9 +494,10 @@ class SeqDialog(lib.Dialog):
             Long names for the docking sequences (i.e., the DNA
             sequences).
         """
-        noseq = _np.count_nonzero(colorcounts)
-        # table defintion
-        self.table.setRowCount(noseq - 1)
+        # one row per color used; the last count is of uncolored sites
+        noseq = _np.count_nonzero(colorcounts[:-1])
+        # table definition
+        self.table.setRowCount(noseq)
         rowRunner = 0
         for i in range(len(colorcounts) - 1):
             if colorcounts[i] > 0:
@@ -498,7 +509,7 @@ class SeqDialog(lib.Dialog):
                 self.table.setItem(
                     rowRunner, 1, QtWidgets.QTableWidgetItem(f"Ext {i + 1}")
                 )
-                self.table.item(rowRunner, 1).setBackground(allcolors[i + 1])
+                set_item_color(self.table.item(rowRunner, 1), allcolors[i + 1])
                 self.table.setItem(
                     rowRunner, 3, QtWidgets.QTableWidgetItem(tableshort[i])
                 )
@@ -559,23 +570,12 @@ class SeqDialog(lib.Dialog):
         tablelong = ["None", "None", "None", "None", "None", "None", "None"]
 
         for i in range(self.table.rowCount()):
-            try:
-                tableshort[int(self.table.item(i, 0).text()) - 1] = (
-                    self.table.item(i, 3).text()
-                )
-                if tableshort[i] == "":
-                    tableshort[i] = "None"
-            except AttributeError:
-                tableshort[i] = "None"
-
-            try:
-                tablelong[int(self.table.item(i, 0).text()) - 1] = (
-                    self.table.item(i, 4).text()
-                )
-                if tablelong[i] == "":
-                    tablelong[i] = "None"
-            except AttributeError:
-                tablelong[i] = "None"
+            # the row of color ``ext``; an empty cell sets no extension
+            ext = int(self.table.item(i, 0).text()) - 1
+            for column, table in ((3, tableshort), (4, tablelong)):
+                item = self.table.item(i, column)
+                if item is not None and item.text() != "":
+                    table[ext] = item.text()
         return tablelong, tableshort
 
 
@@ -664,9 +664,23 @@ class FoldingDialog(lib.Dialog):
                 self, "Export folding table to.", filter="*.csv"
             )
         if path:
-            design.savePlate(path, table)
+            design.save_plate(path, table)
 
     def clcExcess(self) -> None:
+        """Calculate and update volumes to match desired
+        concentrations, warning about values that are not numbers."""
+        try:
+            self._calculate_volumes()
+        except (ValueError, ZeroDivisionError):
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Folding table",
+                "The volumes cannot be calculated. Please enter non-zero"
+                " numbers for the concentrations and the total volume and"
+                " whole numbers for the parts and the excess.",
+            )
+
+    def _calculate_volumes(self) -> None:
         """Calculate and update volumes to match desired
         concentrations."""
         rowCount = self.table.rowCount()
@@ -685,7 +699,12 @@ class FoldingDialog(lib.Dialog):
         for i in range(rowCount - 3):
             iconc = float(self.table.item(i, 1).text())
             parts = int(self.table.item(i, 2).text())
-            content = _np.round((iconc / parts * 1000), decimals=3)
+            # a mix without staples, e.g., the core mix of a design with
+            # every site colored, is not added
+            if parts == 0:
+                content = 0
+            else:
+                content = _np.round((iconc / parts * 1000), decimals=3)
             self.writeTable(i, 3, str(content))
 
         # Calculate Volume based on pool and final concentration
@@ -693,7 +712,8 @@ class FoldingDialog(lib.Dialog):
         for i in range(rowCount - 3):
             target = float(self.table.item(i, 4).text())
             pool = float(self.table.item(i, 3).text())
-            volume[i] = target / pool * totalvolume
+            parts = int(self.table.item(i, 2).text())
+            volume[i] = 0 if parts == 0 else target / pool * totalvolume
             self.writeTable(i, 5, str(_np.round(volume[i], decimals=3)))
         foldingbuffer = totalvolume / 10
 
@@ -704,30 +724,19 @@ class FoldingDialog(lib.Dialog):
         water = totalvolume - foldingbuffer - _np.sum(volume)
 
         self.writeTable(rowCount - 3, 5, str(_np.round(water, decimals=3)))
+        # mark a negative volume; otherwise the table's own colors
+        item = self.table.item(rowCount - 3, 5)
         if water < 0:
-            self.table.item(rowCount - 3, 5).setBackground(QtGui.QColor("red"))
+            set_item_color(item, QtGui.QColor("red"))
         else:
-            self.table.item(rowCount - 3, 5).setBackground(
-                QtGui.QColor("white")
-            )
+            item.setBackground(QtGui.QBrush())
+            item.setForeground(QtGui.QBrush())
 
     def writeTable(self, row: int, col: int, content: str) -> None:
         self.table.setItem(row, col, QtWidgets.QTableWidgetItem(content))
 
     def colorTable(self, row: int, col: int, color: QtGui.QColor) -> None:
-        self.table.item(row, col).setBackground(color)
-
-    def setExt(
-        parent: QtWidgets.QWidget | None = None,
-    ) -> tuple[list[str], list[str], bool]:
-        dialog = FoldingDialog(parent)
-        result = dialog.exec()
-        tablelong, tableshort = dialog.evalTable()
-        return (
-            tablelong,
-            tableshort,
-            result == QtWidgets.QDialog.DialogCode.Accepted,
-        )
+        set_item_color(self.table.item(row, col), color)
 
 
 class PlateDialog(lib.Dialog):
@@ -784,8 +793,10 @@ class PlateDialog(lib.Dialog):
         self.buttons.rejected.connect(self.reject)
 
     def evalSelection(self) -> int:
-        """Evaluate the selected export option:
-        0 = Cancel, 1 = Design, 2 = Full Plates"""
+        """Evaluate the selected export option.
+
+        Returns 0 for Cancel, 1 for Design and 2 for Full Plates.
+        """
         if self.radio1.isChecked():
             selection = 1
         elif self.radio2.isChecked():
@@ -877,6 +888,27 @@ class Scene(QtWidgets.QGraphicsScene):
     window : QtWidgets.QMainWindow
         The main window of the application.
     """
+
+    def addItem(self, item: QtWidgets.QGraphicsItem) -> None:
+        """Add ``item`` to the scene; text in the windows' text color,
+        see ``apply_theme``."""
+        if isinstance(item, QtWidgets.QGraphicsTextItem):
+            item.setDefaultTextColor(
+                QtWidgets.QApplication.palette().color(
+                    QtGui.QPalette.ColorRole.Text
+                )
+            )
+        super().addItem(item)
+
+    def apply_theme(self) -> None:
+        """Draw the background and the text of the design in the colors
+        of the windows (light or dark, see ``picasso.gui.theme``)."""
+        palette = QtWidgets.QApplication.palette()
+        self.setBackgroundBrush(palette.color(QtGui.QPalette.ColorRole.Base))
+        text = palette.color(QtGui.QPalette.ColorRole.Text)
+        for item in self.items():
+            if isinstance(item, QtWidgets.QGraphicsTextItem):
+                item.setDefaultTextColor(text)
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__()
@@ -1183,7 +1215,7 @@ class Scene(QtWidgets.QGraphicsScene):
         structureex = self.vectorToStringInt(structureex)
 
         info = {
-            "Generated by": f"Picasso v{__version__} Design",
+            **lib.step_info("Design"),
             "Structure": structureInd,
             "Extensions Short": self.tableshort,
             "Extensions Long": self.tablelong,
@@ -1191,17 +1223,26 @@ class Scene(QtWidgets.QGraphicsScene):
             "Structure.StructureY": structurey,
             "Structure.StructureEx": structureex,
         }
-        design.saveInfo(path, info)
+        design.save_info(path, info)
 
-    def loadCanvas(self, path: str) -> None:
-        """Load the origami design from the given path."""
+    def loadCanvas(self, path: str) -> bool:
+        """Load the origami design from the given path.
+
+        Returns
+        -------
+        loaded : bool
+            False if the file holds no design; the canvas is unchanged.
+        """
         info = _io.load_info(path)
         try:
             structure = info[0]["Structure"]
-        except KeyError:
+            tableshort = info[0]["Extensions Short"]
+            tablelong = info[0]["Extensions Long"]
+        except (KeyError, IndexError, TypeError):
             self.window.statusBar().showMessage(
                 "Error. Filetype not recognized"
             )
+            return False
         structure = structure[::-1]
         allitems = self.items()
         lenitems = len(allitems)
@@ -1216,9 +1257,10 @@ class Scene(QtWidgets.QGraphicsScene):
             )
 
         self.evaluateCanvas()
-        self.tableshort = info[0]["Extensions Short"]
-        self.tablelong = info[0]["Extensions Long"]
+        self.tableshort = tableshort
+        self.tablelong = tablelong
         self.updateExtensions(self.tableshort)
+        return True
 
     def readCanvas(self) -> dict:
         """Load the designed origami into plates containing the plate
@@ -1254,7 +1296,7 @@ class Scene(QtWidgets.QGraphicsScene):
                     canvascolors[i],
                 ]
 
-        allplates[0] = design.convertPlateIndexColor(ExportPlate, "CUSTOM")
+        allplates[0] = design.convert_plate_index_color(ExportPlate, "CUSTOM")
         return allplates
 
     def preparePlate(self, mode: int) -> dict:
@@ -1272,7 +1314,7 @@ class Scene(QtWidgets.QGraphicsScene):
             noplates = len(set(canvascolors))
             for j in range(0, noplates):
                 if colors[j] == 0:
-                    allplates[j] = design.convertPlateIndex(
+                    allplates[j] = design.convert_plate_index(
                         deepcopy(BASE_SEQUENCES), "BLK"
                     )
                 else:
@@ -1287,7 +1329,7 @@ class Scene(QtWidgets.QGraphicsScene):
                             ExportPlate[1 + i][1][:-3]
                             + self.tableshort[colors[j] - 1]
                         )
-                    allplates[j] = design.convertPlateIndex(
+                    allplates[j] = design.convert_plate_index(
                         ExportPlate, self.tableshort[colors[j] - 1]
                     )
 
@@ -1307,7 +1349,7 @@ class Scene(QtWidgets.QGraphicsScene):
                         + self.tableshort[canvascolors[i] - 1]
                     )
 
-            allplates[0] = design.convertPlateIndex(ExportPlate, "CUSTOM")
+            allplates[0] = design.convert_plate_index(ExportPlate, "CUSTOM")
 
         return allplates
 
@@ -1395,7 +1437,12 @@ class Window(QtWidgets.QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        # long messages end with "..." instead of being cut off
+        lib.use_elided_status_bar(self)
         self.mainscene = Scene(self)
+        # the design follows the light or dark theme of the windows
+        self.mainscene.apply_theme()
+        theme.hub().changed.connect(self._on_theme_changed)
         self.view = QtWidgets.QGraphicsView(self.mainscene)
         self.view.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         self.setCentralWidget(self.view)
@@ -1415,9 +1462,9 @@ class Window(QtWidgets.QMainWindow):
                 self, "Open design", filter="*.yaml"
             )
         if path:
-            self.mainscene.loadCanvas(path)
-            self.statusBar().showMessage("File loaded from: " + path)
-            self.pwd = os.path.dirname(path)
+            if self.mainscene.loadCanvas(path):
+                self.statusBar().showMessage("File loaded from: " + path)
+                self.pwd = os.path.dirname(path)
         else:
             self.statusBar().showMessage(
                 "Filename not specified. File not loaded."
@@ -1446,9 +1493,23 @@ class Window(QtWidgets.QMainWindow):
             )
 
     def clearDialog(self) -> None:
-        """Reset the origami design."""
+        """Reset the origami design, asking first."""
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Clear design",
+            "This clears the current design; unsaved changes are lost.\n"
+            "Do you want to continue?",
+            QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Discard:
+            return
         self.mainscene.clearCanvas()
         self.statusBar().showMessage("Cleared.")
+
+    def _on_theme_changed(self, _appearance) -> None:
+        self.mainscene.apply_theme()
 
     def takeScreenshot(self) -> None:
         """Screenshot the current view."""
@@ -1468,7 +1529,9 @@ class Window(QtWidgets.QMainWindow):
                 p.save(path, filter[2:])
             else:
                 pdf_printer = QtPrintSupport.QPrinter()
-                pdf_printer.setOutputFormat(QtPrintSupport.QPrinter.PdfFormat)
+                pdf_printer.setOutputFormat(
+                    QtPrintSupport.QPrinter.OutputFormat.PdfFormat
+                )
                 pdf_printer.setOutputFileName(path)
                 pdf_painter = QtGui.QPainter()
                 pdf_painter.begin(pdf_printer)
@@ -1511,9 +1574,10 @@ class Window(QtWidgets.QMainWindow):
         or vice versa."""
         colorcounts = self.mainscene.colorcounts
         tableshort = self.mainscene.tableshort
+        tablelong = self.mainscene.tablelong
         errors = 0
         for i in range(len(colorcounts) - 1):
-            if colorcounts[i] != 0 and tableshort[i] == "None":
+            if colorcounts[i] != 0 and "None" in (tableshort[i], tablelong[i]):
                 errors += 1
 
         return errors
@@ -1565,7 +1629,7 @@ class Window(QtWidgets.QMainWindow):
                             self, "Save csv files to.", filter="*.csv"
                         )
                     if path:
-                        design.savePlate(path, allplates)
+                        design.save_plate(path, allplates)
                         self.statusBar().showMessage(
                             "Plates saved to : " + path
                         )
@@ -1575,8 +1639,14 @@ class Window(QtWidgets.QMainWindow):
                             "Filename not specified. Plates not saved."
                         )
 
-    def _save_pipett_pdf(self, allfig: dict, platenames: list) -> None:
-        """Open a save dialog and export all plate figures to a PDF."""
+    def _save_pipett_pdf(self, allfig: dict, platenames: list) -> str:
+        """Open a save dialog and export all plate figures to a PDF.
+
+        Returns
+        -------
+        path : str
+            The saved PDF, or an empty string if saving was canceled.
+        """
         if hasattr(self, "pwd"):
             path, ext = lib.get_save_filename_ext_dialog(
                 self,
@@ -1604,8 +1674,9 @@ class Window(QtWidgets.QMainWindow):
                         dpi=200,
                     )
             progress.close()
-            self.statusBar().showMessage("Pippetting scheme saved to: " + path)
+            self.statusBar().showMessage("Pipetting scheme saved to: " + path)
             self.pwd = os.path.dirname(path)
+        return path
 
     def pipettingScheme(self) -> None:
         """Creates the pipetting scheme (i.e., the .pdf file showing
@@ -1627,7 +1698,10 @@ class Window(QtWidgets.QMainWindow):
 
         structureData = self.mainscene.readCanvas()[0]
         pwd = getattr(self, "pwd", [])
-        fulllist, _ = PipettingDialog.getSchemes(pwd=pwd)
+        fulllist, ok = PipettingDialog.getSchemes(pwd=pwd)
+        if not ok:
+            self.statusBar().showMessage("Canceled. Scheme not created.")
+            return
         if not fulllist:
             self.statusBar().showMessage("No *.csv found. Scheme not created.")
             return
@@ -1636,31 +1710,52 @@ class Window(QtWidgets.QMainWindow):
             structureData, fulllist
         )
         noplates = len(set(platelist))
-        if (len(structureData) - 1 - 16) == len(pipettlist):
+        n_needed = len(structureData) - 1 - 16
+        n_missing = n_needed - len(pipettlist)
+        if n_missing == 0:
             self.statusBar().showMessage(
                 f"All sequences found in {noplates} Plates."
                 " Pipetting scheme complete."
             )
         else:
-            self.statusBar().showMessage(
-                "Error: Sequences sequences missing."
-                " Please check *.csv file.."
+            # said before saving, and not only in the status bar, which
+            # the saved message would replace
+            missing = (
+                f"{n_missing} of the {n_needed} sequences of the design "
+                "were not found in the .csv files of the chosen folder."
+            )
+            self.statusBar().showMessage("Error: " + missing)
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Sequences missing",
+                missing + " The pipetting scheme shows only the sequences"
+                " that were found. Please check the .csv files.",
             )
 
         allfig, platenames = _build_plate_figures(pipettlist, platelist)
-        self._save_pipett_pdf(allfig, platenames)
+        try:
+            path = self._save_pipett_pdf(allfig, platenames)
+        finally:
+            for fig in allfig.values():
+                plt.close(fig)
+        if path and n_missing:
+            self.statusBar().showMessage(
+                f"Pipetting scheme saved to: {path} ({n_missing} sequences "
+                "missing)."
+            )
 
     def foldingScheme(self) -> None:
         """Run the folding dialog to get volumes to mix."""
-        fdialog = FoldingDialog()  # Intitialize FoldingDialog Class
+        fdialog = FoldingDialog()  # Initialize FoldingDialog Class
         # Fill with Data
         colorcounts = self.mainscene.colorcounts
-        noseq = _np.count_nonzero(colorcounts)
+        # one mix per color used; the last count is of uncolored sites
+        noseq = _np.count_nonzero(colorcounts[:-1])
 
         if hasattr(self, "pwd"):
             fdialog.pwd = self.pwd
 
-        fdialog.table.setRowCount(noseq + 5)
+        fdialog.table.setRowCount(noseq + 6)
 
         fdialog.writeTable(0, 0, "Scaffold")
         fdialog.writeTable(0, 1, str(0.1))
@@ -1716,7 +1811,7 @@ class Window(QtWidgets.QMainWindow):
 class MainWindow(QtWidgets.QWidget):
     """Main window for the Picasso application."""
 
-    DOCS_URL = "https://picassosr.readthedocs.io/en/latest/design.html"
+    DOCS_URL = docs_url("design.html")
 
     def __init__(self):
         super(MainWindow, self).__init__()
@@ -1750,6 +1845,17 @@ class MainWindow(QtWidgets.QWidget):
         pipettbtn.setToolTip("Generate a pipetting scheme (.pdf) for mixing.")
         foldbtn = QtWidgets.QPushButton("Folding scheme")
         foldbtn.setToolTip("Calculate concentrations and volumes for folding.")
+        for button, name in (
+            (loadbtn, "open"),
+            (savebtn, "save"),
+            (clearbtn, "clear"),
+            (sshotbtn, "export-view"),
+            (seqbtn, "extensions"),
+            (platebtn, "plates"),
+            (pipettbtn, "pipetting"),
+            (foldbtn, "folding"),
+        ):
+            button.setIcon(theme.icon(name))
 
         loadbtn.clicked.connect(self.window.openDialog)
         savebtn.clicked.connect(self.window.saveDialog)
@@ -1777,20 +1883,17 @@ class MainWindow(QtWidgets.QWidget):
         vbox.addLayout(hbox)
         self.setLayout(vbox)
 
-        # make white background
-        palette = QtGui.QPalette()
-        palette.setColor(
-            QtGui.QPalette.ColorRole.Window, QtCore.Qt.GlobalColor.white
-        )
-        self.setPalette(palette)
-
         menu_bar = QtWidgets.QMenuBar(self)
         file_menu = menu_bar.addMenu("File")
         picasso_settings_action = file_menu.addAction("Picasso settings...")
+        picasso_settings_action.setIcon(theme.icon("picasso-settings"))
         picasso_settings_action.triggered.connect(
             self.window.user_settings_dialog.show
         )
+        theme.add_menu_action(file_menu)
+        shortcuts.add_menu_action(file_menu)
         self.plugin_menu = menu_bar.addMenu("Plugins")  # do not delete
+        shortcuts.install(self, "Design")
 
 
 def main() -> None:

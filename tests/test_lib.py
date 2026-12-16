@@ -75,6 +75,179 @@ class TestOverwriteMetadata:
             lib.overwrite_metadata({"Width": 32}, "Missing", 1)
 
 
+#: camera pixel size of the canvas tests (nm); their positions are
+#: written in camera pixels for readability and converted here
+PS = 130.0
+
+
+def _canvas_locs(x, y):
+    n = len(x)
+    return pd.DataFrame(
+        {
+            "frame": np.zeros(n, dtype=np.uint32),
+            "x": np.asarray(x, dtype=np.float32) * np.float32(PS),
+            "y": np.asarray(y, dtype=np.float32) * np.float32(PS),
+            "lpx": np.full(n, 10.0, dtype=np.float32),
+            "lpy": np.full(n, 10.0, dtype=np.float32),
+        }
+    )
+
+
+def _canvas_info(width=32, height=32):
+    return [
+        {"Width": width, "Height": height, "Frames": 1},
+        {"Pixelsize": PS},
+    ]
+
+
+def _px(values):
+    """Camera pixels -> nm, for comparisons."""
+    return [v * PS for v in values]
+
+
+class TestFitCanvas:
+    def test_in_bounds_is_unchanged(self):
+        locs = _canvas_locs([1.0, 30.5], [2.0, 31.9])
+        info = _canvas_info()
+        _, _, shifts = lib.fit_canvas([locs], [info])
+        assert shifts == [(0, 0)]
+        assert locs["x"].tolist() == pytest.approx(_px([1.0, 30.5]))
+        assert info[0]["Width"] == 32 and info[0]["Height"] == 32
+        # no new keys while the canvas is the camera image
+        for key in lib.CANVAS_OFFSET_KEYS + lib.CAMERA_SIZE_KEYS:
+            assert key not in info[-1]
+
+    def test_negative_translates_all_channels(self):
+        moved = _canvas_locs([-2.5, 10.0], [5.0, -0.2])
+        other = _canvas_locs([0.0, 31.0], [0.0, 31.0])
+        infos = [_canvas_info(), _canvas_info()]
+        _, _, shifts = lib.fit_canvas([moved, other], infos)
+        # whole camera pixels, in nm
+        assert shifts == [(3 * PS, 1 * PS), (3 * PS, 1 * PS)]
+        assert moved["x"].min() >= 0 and moved["y"].min() >= 0
+        # the relative position of channels is kept
+        assert other["x"].tolist() == pytest.approx(_px([3.0, 34.0]))
+        assert other["y"].tolist() == pytest.approx(_px([1.0, 32.0]))
+        for info in infos:
+            assert info[-1][lib.CANVAS_OFFSET_KEYS[0]] == 3 * PS
+            assert info[-1][lib.CANVAS_OFFSET_KEYS[1]] == 1 * PS
+            assert info[-1][lib.CAMERA_SIZE_KEYS[0]] == 32
+            # grown by the offset, so the camera FOV stays inside
+            assert info[0]["Width"] == 35 and info[0]["Height"] == 33
+
+    def test_canvas_follows_the_bottom_right(self):
+        locs = _canvas_locs([40.0], [32.0])  # x == Width is invalid
+        info = _canvas_info()
+        lib.fit_canvas([locs], [info])
+        assert info[0]["Width"] == 41 and info[0]["Height"] == 33
+        # shrinks back, but not below the camera image
+        locs["x"] = np.float32([1.0 * PS])
+        locs["y"] = np.float32([1.0 * PS])
+        lib.fit_canvas([locs], [info])
+        assert info[0]["Width"] == 32 and info[0]["Height"] == 32
+
+    def test_moving_back_restores_the_canvas(self):
+        moved = _canvas_locs([0.5, 31.5], [1.0, 1.0])
+        other = _canvas_locs([0.5, 31.5], [1.0, 1.0])
+        infos = [_canvas_info(), _canvas_info()]
+        moved["x"] = moved["x"].to_numpy() - np.float32(10 * PS)
+        _, _, shifts = lib.fit_canvas([moved, other], infos)
+        assert shifts[0] == (10 * PS, 0)
+        assert infos[0][0]["Width"] == 42
+        moved["x"] = moved["x"].to_numpy() + np.float32(10 * PS)
+        _, _, shifts = lib.fit_canvas([moved, other], infos)
+        assert shifts[0] == (-10 * PS, 0)
+        assert moved["x"].tolist() == pytest.approx(_px([0.5, 31.5]))
+        assert other["x"].tolist() == pytest.approx(_px([0.5, 31.5]))
+        for info in infos:
+            assert info[0]["Width"] == 32
+            assert info[-1][lib.CANVAS_OFFSET_KEYS[0]] == 0
+
+    def test_offset_follows_the_camera_frame(self):
+        locs = _canvas_locs([-1.5], [1.0])
+        info = _canvas_info()
+        lib.fit_canvas([locs], [info])
+        assert info[-1][lib.CANVAS_OFFSET_KEYS[0]] == 2 * PS
+        locs["x"] = locs["x"].to_numpy() - np.float32(4.0 * PS)
+        lib.fit_canvas([locs], [info])
+        assert info[-1][lib.CANVAS_OFFSET_KEYS[0]] == (2 + 4) * PS
+        assert info[0]["Width"] == 32 + 6
+
+    def test_channels_with_different_offsets_are_aligned(self):
+        # e.g., a file saved after a translation, opened with a raw one
+        saved = _canvas_locs([0.0, 5.0], [1.0, 1.0])
+        saved_info = _canvas_info(width=37)
+        saved_info[-1][lib.CANVAS_OFFSET_KEYS[0]] = 5 * PS
+        saved_info[-1][lib.CAMERA_SIZE_KEYS[0]] = 32
+        raw = _canvas_locs([2.0], [1.0])
+        infos = [saved_info, _canvas_info()]
+        _, _, shifts = lib.fit_canvas([saved, raw], infos)
+        assert shifts == [(0, 0), (5 * PS, 0)]
+        assert raw["x"].tolist() == pytest.approx(_px([7.0]))
+        for info in infos:
+            assert info[-1][lib.CANVAS_OFFSET_KEYS[0]] == 5 * PS
+            assert info[0]["Width"] == 37
+
+    def test_replaces_column_arrays(self):
+        # the GPU backend keys its uploads on the array memory
+        locs = _canvas_locs([-1.0], [1.0])
+        before = locs["x"].to_numpy()
+        lib.fit_canvas([locs], [_canvas_info()])
+        assert not np.shares_memory(before, locs["x"].to_numpy())
+        assert before[0] == -1.0 * PS
+
+    def test_ignores_non_finite(self):
+        locs = _canvas_locs([np.nan, -np.inf, 3.0], [1.0, 1.0, 1.0])
+        _, _, shifts = lib.fit_canvas([locs], [_canvas_info()])
+        assert shifts == [(0, 0)]
+
+    def test_save_keeps_every_loc(self, tmp_path):
+        from picasso import io
+
+        locs = _canvas_locs([-3.2, 12.0, 40.7], [-0.5, 33.0, 4.0])
+        info = _canvas_info()
+        lib.fit_canvas([locs], [info])
+        path = str(tmp_path / "locs.hdf5")
+        io.save_locs(path, locs, info)
+        loaded, _ = io.load_locs(path)
+        assert len(loaded) == 3
+
+
+class TestTranslatePicks:
+    @pytest.mark.parametrize(
+        "shape, picks, expected",
+        [
+            ("Circle", [(1.0, 2.0)], [(2.0, 4.0)]),
+            ("Square", [(1.0, 2.0)], [(2.0, 4.0)]),
+            (
+                "Rectangle",
+                [((0.0, 0.0), (3.0, 1.0))],
+                [((1.0, 2.0), (4.0, 3.0))],
+            ),
+            ("Box", [((0.0, 0.0), (3.0, 1.0))], [((1.0, 2.0), (4.0, 3.0))]),
+            (
+                "Polygon",
+                [[(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]],
+                [[(1.0, 2.0), (2.0, 2.0), (1.0, 2.0)]],
+            ),
+            (
+                "Brush",
+                [[(0.5, [(0.0, 0.0), (1.0, 1.0)])]],
+                [[(0.5, [(1.0, 2.0), (2.0, 3.0)])]],
+            ),
+        ],
+    )
+    def test_shapes(self, shape, picks, expected):
+        assert lib.translate_picks(picks, shape, 1.0, 2.0) == expected
+
+    def test_no_picks(self):
+        assert lib.translate_picks([], None, 1.0, 2.0) == []
+
+    def test_unknown_shape_raises(self):
+        with pytest.raises(ValueError):
+            lib.translate_picks([(0.0, 0.0)], "Hexagon", 1.0, 1.0)
+
+
 # ---------------------------------------------------------------------------
 # Color / path utilities
 # ---------------------------------------------------------------------------
@@ -176,6 +349,16 @@ class TestFitCumExp:
         # Fit should land in the same order of magnitude
         assert result["best_values"]["t"] == pytest.approx(true_tau, rel=0.4)
 
+    def test_leaves_the_localizations_unchanged(self):
+        # the dark times passed as a view of the column used to be
+        # sorted in place, reordering them among the localizations
+        rng = np.random.default_rng(2)
+        locs = pd.DataFrame({"dark": rng.exponential(scale=20.0, size=500)})
+        before = locs["dark"].to_numpy().copy()
+        result = lib.fit_cum_exp(locs["dark"].to_numpy())
+        np.testing.assert_array_equal(locs["dark"].to_numpy(), before)
+        np.testing.assert_array_equal(result["data"], np.sort(before))
+
 
 class TestEstimateKineticRate:
     def test_returns_finite_for_long_data(self):
@@ -252,7 +435,7 @@ class TestHist2DNumba:
         inside = (x > x_min) & (x < x_max) & (y > y_min) & (y < y_max)
         x = x[inside]
         y = y[inside]
-        counts = lib.hist2d_numba(x, y, x_min, x_max, y_min, y_max, nx, ny)
+        counts = lib.hist2d(x, y, x_min, x_max, y_min, y_max, nx, ny)
         x_edges = np.linspace(x_min, x_max, nx + 1)
         y_edges = np.linspace(y_min, y_max, ny + 1)
         expected, _, _ = np.histogram2d(x, y, bins=[x_edges, y_edges])
@@ -267,7 +450,7 @@ class TestHist2DNumba:
     def test_skips_non_finite(self):
         x = np.array([0.0, 1.0, np.nan, 2.0, np.inf], dtype=np.float64)
         y = np.array([0.0, 1.0, 1.0, np.nan, 2.0], dtype=np.float64)
-        counts = lib.hist2d_numba(x, y, 0.0, 3.0, 0.0, 3.0, 3, 3)
+        counts = lib.hist2d(x, y, 0.0, 3.0, 0.0, 3.0, 3, 3)
         # only two points are fully finite and inside the range
         assert counts.sum() == 2
 
@@ -286,34 +469,6 @@ class TestRmsdAtCom:
     def test_zero_for_identical_points(self):
         xy = np.full((2, 5), 3.0)
         assert lib.rmsd_at_com(xy) == pytest.approx(0.0)
-
-
-# ---------------------------------------------------------------------------
-# Recarray manipulation (deprecated path — explicit warnings expected)
-# ---------------------------------------------------------------------------
-
-
-class TestRecarrayHelpers:
-    def _toy_rec(self):
-        return pd.DataFrame(
-            {"x": [0.0, 1.0, 2.0], "y": [3.0, 4.0, 5.0]}
-        ).to_records(index=False)
-
-    def test_append_to_rec_adds_column(self):
-        rec = self._toy_rec()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            out = lib.append_to_rec(rec, np.array([10.0, 11.0, 12.0]), "z")
-        assert "z" in out.dtype.names
-        np.testing.assert_array_equal(out["z"], [10.0, 11.0, 12.0])
-
-    def test_remove_from_rec_drops_column(self):
-        rec = self._toy_rec()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            out = lib.remove_from_rec(rec, "y")
-        assert "y" not in out.dtype.names
-        assert "x" in out.dtype.names
 
 
 # ---------------------------------------------------------------------------
@@ -349,18 +504,167 @@ class TestMergeLocs:
         assert merged["frame"].max() == 4
 
 
+class TestConcatLocs:
+    """Localization tables need not share their columns (no
+    ``net_gradient`` after the wavelet identification, no ``ellipticity``
+    for spherical fits, no ``z`` in 2D, ...); combining them must not lose
+    localizations to ``ensure_sanity``'s NaN filter."""
+
+    INFO = [{"Width": 32, "Height": 32, "Frames": 100, "Pixelsize": 130}]
+
+    @staticmethod
+    def _locs(n: int, net_gradient: bool = True, **extra) -> pd.DataFrame:
+        locs = pd.DataFrame(
+            {
+                "frame": np.arange(n, dtype=int),
+                "x": np.linspace(1, 20, n),
+                "y": np.linspace(1, 20, n),
+                "lpx": np.full(n, 0.1),
+                "lpy": np.full(n, 0.1),
+            }
+        )
+        if net_gradient:
+            locs["net_gradient"] = np.full(n, 5000.0, dtype=np.float32)
+        for column, value in extra.items():
+            locs[column] = np.full(n, value)
+        return locs
+
+    def test_net_gradient_column(self):
+        ids = self._locs(3)
+        column = lib.net_gradient_column(ids)["net_gradient"]
+        np.testing.assert_array_equal(column, [5000.0] * 3)
+        assert column.dtype == np.float32
+        assert lib.net_gradient_column(self._locs(3, False)) == {}
+
+    def test_mixed_tables_drop_the_column_with_a_warning(self):
+        with pytest.warns(UserWarning, match="net_gradient"):
+            locs = lib.concat_locs([self._locs(3), self._locs(4, False)])
+        assert len(locs) == 7
+        assert "net_gradient" not in locs.columns
+        assert len(lib.ensure_sanity(locs, self.INFO)) == 7
+
+    def test_any_partial_column_is_dropped(self):
+        # a 3D elliptical fit next to a 2D spherical one
+        with pytest.warns(UserWarning, match="ellipticity, z"):
+            locs = lib.concat_locs(
+                [
+                    self._locs(3, ellipticity=0.1, z=5.0),
+                    self._locs(2, photons_unc=3.0),
+                    self._locs(2, photons_unc=4.0, z=1.0),
+                ]
+            )
+        assert list(locs.columns) == [
+            "frame",
+            "x",
+            "y",
+            "lpx",
+            "lpy",
+            "net_gradient",
+        ]
+        assert len(lib.ensure_sanity(locs, self.INFO)) == 7
+
+    @pytest.mark.parametrize("net_gradient", [True, False])
+    def test_matching_tables_are_left_alone(self, net_gradient):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            locs = lib.concat_locs(
+                [
+                    self._locs(3, net_gradient, z=1.0),
+                    self._locs(2, net_gradient, z=2.0),
+                ]
+            )
+        assert len(locs) == 5
+        assert ("net_gradient" in locs.columns) == net_gradient
+        assert list(locs["z"]) == [1.0] * 3 + [2.0] * 2
+        assert list(locs.index) == list(range(5))
+
+    def test_empty_tables_do_not_decide_the_columns(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            locs = lib.concat_locs(
+                [
+                    self._locs(0, False),
+                    pd.DataFrame(),
+                    self._locs(3, z=1.0),
+                ]
+            )
+        assert len(locs) == 3
+        assert {"net_gradient", "z"} <= set(locs.columns)
+        assert locs["frame"].dtype.kind == "i"
+        # nothing to combine at all
+        assert len(lib.concat_locs([self._locs(0), self._locs(0)])) == 0
+
+    def test_source_column_marks_each_table(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            locs = lib.concat_locs(
+                [self._locs(3), self._locs(0), self._locs(2)],
+                source_column="channel",
+            )
+        # the position in the list, empty tables included
+        assert list(locs["channel"]) == [0, 0, 0, 2, 2]
+        assert locs["channel"].dtype == np.int32
+
+    def test_source_column_keeps_an_existing_one_as_input(self):
+        # e.g., combining a file that was combined before with another
+        old = self._locs(2).assign(
+            channel=np.int32(5), channel_input=np.int32(7)
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # nothing partial is dropped
+            locs = lib.concat_locs(
+                [self._locs(1), old], source_column="channel"
+            )
+        assert list(locs["channel"]) == [0, 1, 1]
+        # the earlier input is replaced; -1 without an earlier channel
+        assert list(locs["channel_input"]) == [-1, 5, 5]
+        assert locs["channel_input"].dtype == np.int32
+
+    def test_source_column_input_only_when_needed(self):
+        locs = lib.concat_locs(
+            [self._locs(1), self._locs(2)], source_column="channel"
+        )
+        assert "channel_input" not in locs.columns
+
+    def test_merge_locs_source_column(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            merged = lib.merge_locs(
+                [self._locs(3), self._locs(2)],
+                increment_groups=False,
+                source_column="channel",
+            )
+        assert sorted(merged["channel"]) == [0, 0, 0, 1, 1]
+
+    def test_source_column_of_nothing_to_combine(self):
+        locs = lib.concat_locs(
+            [self._locs(0), self._locs(0)], source_column="channel"
+        )
+        assert len(locs) == 0
+        assert "channel" in locs.columns
+
+    def test_merge_locs_keeps_every_localization(self):
+        with pytest.warns(UserWarning, match="net_gradient"):
+            merged = lib.merge_locs(
+                [self._locs(3), self._locs(4, False)],
+                increment_groups=False,
+            )
+        assert len(lib.ensure_sanity(merged, self.INFO)) == 7
+
+
 class TestEnsureSanity:
     def test_drops_outside_image(self):
         locs = pd.DataFrame(
             {
                 "frame": [0, 0, 0],
-                "x": [1.0, 100.0, 5.0],  # 100 is outside Width=32
-                "y": [1.0, 5.0, 50.0],  # 50 is outside Height=32
+                # 10000 nm is outside Width = 32 px of 130 nm (4160 nm)
+                "x": [1.0, 10000.0, 5.0],
+                "y": [1.0, 5.0, 5000.0],  # 5000 is outside Height
                 "lpx": [0.1, 0.1, 0.1],
                 "lpy": [0.1, 0.1, 0.1],
             }
         )
-        info = [{"Width": 32, "Height": 32, "Frames": 100}]
+        info = [{"Width": 32, "Height": 32, "Frames": 100, "Pixelsize": 130}]
         out = lib.ensure_sanity(locs, info)
         assert len(out) == 1
 
@@ -373,13 +677,13 @@ class TestEnsureSanity:
                 "photons": [100.0, -5.0],
             }
         )
-        info = [{"Width": 32, "Height": 32, "Frames": 1}]
+        info = [{"Width": 32, "Height": 32, "Frames": 1, "Pixelsize": 130}]
         out = lib.ensure_sanity(locs, info)
         assert len(out) == 1
 
     def test_missing_key_raises(self):
         locs = pd.DataFrame({"frame": [0], "x": [1.0], "y": [1.0]})
-        info = [{"Width": 32}]  # missing Height + Frames
+        info = [{"Width": 32}]  # missing Height, Frames and Pixelsize
         with pytest.raises(KeyError):
             lib.ensure_sanity(locs, info)
 
@@ -445,12 +749,12 @@ class TestSquareContainment:
         locs_xy = np.array(
             [[10.0, 10.9, 11.0, 10.0], [10.0, 10.0, 10.0, 12.0]]
         )
-        mask = lib.is_loc_in_square_numba(10.0, 10.0, locs_xy, 2.0)
+        mask = lib.is_loc_in_square(10.0, 10.0, locs_xy, 2.0)
         assert mask.tolist() == [True, True, False, False]
 
     def test_locs_in_square_filters(self):
         locs_xy = np.array([[10.0, 20.0], [10.0, 20.0]])
-        out = lib.locs_in_square_numba(10.0, 10.0, locs_xy, 2.0)
+        out = lib.locs_in_square(10.0, 10.0, locs_xy, 2.0)
         assert out.shape == (2, 1)
         assert out[0, 0] == 10.0
 
@@ -471,7 +775,7 @@ class TestOrientedRectangleContainment:
             reference = lib.check_if_in_rectangle(
                 x, y, np.array(X), np.array(Y)
             )
-            mask = lib.is_loc_in_rectangle_numba(
+            mask = lib.is_loc_in_oriented_rectangle(
                 xc, yc, theta, length, width, locs_xy
             )
             # points right at the boundary may be classified either way
@@ -484,7 +788,7 @@ class TestOrientedRectangleContainment:
 
     def test_locs_in_rectangle_numba_filters(self):
         locs_xy = np.array([[0.0, 0.0, 3.0, 5.0], [0.0, 2.0, 0.0, 0.0]])
-        out = lib.locs_in_rectangle_numba(0.0, 0.0, 0.0, 8.0, 1.0, locs_xy)
+        out = lib.locs_in_oriented_rectangle(0.0, 0.0, 0.0, 8.0, 1.0, locs_xy)
         assert out.shape == (2, 2)
         assert out[0].tolist() == [0.0, 3.0]
 
@@ -566,7 +870,7 @@ def _rectangles_overlap_brute_force(rect_a, rect_b, rng, n=20000):
     y = ya + u * np.sin(ta) + v * np.cos(ta)
     xb, yb, tb, lb, wb = rect_b
     return bool(
-        lib.is_loc_in_rectangle_numba(
+        lib.is_loc_in_oriented_rectangle(
             xb, yb, tb, lb, wb, np.stack((x, y))
         ).any()
     )
@@ -753,27 +1057,27 @@ class TestBoxContainment:
     PICK = ((1.0, 2.0), (5.0, 4.0))  # 4 wide, 2 high, centered (3, 3)
 
     def test_inside(self):
-        assert lib.is_loc_in_box_numba(
-            3.0, 3.0, np.array([[3.0], [3.0]]), 4.0, 2.0
-        )[0]
+        assert lib.is_loc_in_box(3.0, 3.0, np.array([[3.0], [3.0]]), 4.0, 2.0)[
+            0
+        ]
 
     def test_outside_in_y_only(self):
         # inside the 4-wide extent (1..5) but outside the 2-high one
         # (2..4), so a square test of the longer side would wrongly
         # accept it
-        assert not lib.is_loc_in_box_numba(
+        assert not lib.is_loc_in_box(
             3.0, 3.0, np.array([[3.0], [4.5]]), 4.0, 2.0
         )[0]
 
     def test_bounds_are_exclusive(self):
         # matches postprocess._picked_box_locs
-        assert not lib.is_loc_in_box_numba(
+        assert not lib.is_loc_in_box(
             3.0, 3.0, np.array([[5.0], [3.0]]), 4.0, 2.0
         )[0]
 
     def test_locs_in_box_numba_filters(self):
         locs_xy = np.array([[3.0, 9.0, 2.0], [3.0, 9.0, 2.5]])
-        out = lib.locs_in_box_numba(3.0, 3.0, locs_xy, 4.0, 2.0)
+        out = lib.locs_in_box(3.0, 3.0, locs_xy, 4.0, 2.0)
         assert out.shape == (2, 2)
 
 
@@ -1166,6 +1470,172 @@ class TestMinimizeShifts:
         np.testing.assert_allclose(shift_x, offsets[:, 1], atol=1e-9)
         np.testing.assert_allclose(shift_z, offsets[:, 2], atol=1e-9)
 
+    @staticmethod
+    def _pairwise(offsets, sigma=None, rng=None):
+        """Pairwise shifts ``offsets[j] - offsets[i]``, with Gaussian
+        noise of standard deviation ``sigma[i, j]``."""
+        shifts = offsets[None, :] - offsets[:, None]
+        if sigma is not None:
+            shifts = shifts + rng.normal(size=shifts.shape) * sigma
+        return shifts
+
+    def test_unweighted_result_is_unchanged(self):
+        """Without weights and missing pairs, the result equals that of
+        the original implementation exactly."""
+        rng = np.random.default_rng(0)
+        n = 6
+        shifts_x, shifts_y = rng.normal(size=(2, n, n))
+        steps = np.linalg.pinv(
+            np.array(
+                [
+                    [1.0 if i <= k < j else 0.0 for k in range(n - 1)]
+                    for i in range(n - 1)
+                    for j in range(i + 1, n)
+                ]
+            )
+        )
+        rows, columns = np.triu_indices(n, 1)
+        for shifts, result in zip(
+            (shifts_y, shifts_x), lib.minimize_shifts(shifts_x, shifts_y)
+        ):
+            expected = np.insert(
+                np.cumsum(steps @ shifts[rows, columns]), 0, 0
+            )
+            np.testing.assert_array_equal(result, expected)
+
+    def test_weights(self):
+        rng = np.random.default_rng(1)
+        offsets = np.array([0.0, 2.0, -1.0, 4.0, 1.5])
+        n = len(offsets)
+        sigma = rng.uniform(0.1, 2.0, size=(n, n))
+        shifts = self._pairwise(offsets, sigma, rng)
+        weights = 1 / sigma**2
+        shift_y, shift_x = lib.minimize_shifts(shifts, shifts, weights=weights)
+        # weighted least squares of the shifts of segments 1, ..., n - 1
+        rows, columns = np.triu_indices(n, 1)
+        A = np.zeros((len(rows), n - 1))
+        A[np.arange(len(rows)), columns - 1] = 1
+        has_i = rows > 0
+        A[np.flatnonzero(has_i), rows[has_i] - 1] = -1
+        scale = np.sqrt(weights[rows, columns])
+        expected = np.linalg.lstsq(
+            A * scale[:, None], shifts[rows, columns] * scale, rcond=None
+        )[0]
+        np.testing.assert_allclose(shift_x[1:], expected, rtol=1e-10)
+        np.testing.assert_array_equal(shift_x, shift_y)
+        # equal weights give the unweighted result
+        np.testing.assert_allclose(
+            lib.minimize_shifts(shifts, shifts, weights=np.full((n, n), 3.0)),
+            lib.minimize_shifts(shifts, shifts),
+            atol=1e-12,
+        )
+
+    def test_a_wrong_pair_with_a_small_weight_hardly_matters(self):
+        offsets = np.array([0.0, 1.0, 2.0, 3.0])
+        shifts = self._pairwise(offsets)
+        shifts[0, 3] += 10.0  # an outlier
+        weights = np.ones((4, 4))
+        weights[0, 3] = 1e-6
+        _, unweighted = lib.minimize_shifts(shifts, shifts)
+        _, weighted = lib.minimize_shifts(shifts, shifts, weights=weights)
+        assert np.abs(unweighted - offsets).max() > 1
+        np.testing.assert_allclose(weighted, offsets, atol=1e-4)
+
+    def test_missing_pairs(self):
+        offsets = np.array([0.0, 2.0, -1.0, 4.0])
+        shifts = self._pairwise(offsets)
+        chain = np.full((4, 4), np.nan)  # only neighboring segments
+        for i in range(3):
+            chain[i, i + 1] = shifts[i, i + 1]
+        shift_y, shift_x, shift_z = lib.minimize_shifts(chain, chain, chain)
+        for result in (shift_y, shift_x, shift_z):
+            np.testing.assert_allclose(result, offsets, atol=1e-12)
+        # a weight of 0 leaves a pair out, too
+        weights = np.ones((4, 4))
+        weights[0, 1] = 0.0
+        shifts[0, 1] = np.inf
+        np.testing.assert_allclose(
+            lib.minimize_shifts(shifts, shifts, weights=weights)[0],
+            offsets,
+            atol=1e-12,
+        )
+        chain[1, 2] = np.nan  # segments 2 and 3 are not connected to 0
+        with pytest.raises(ValueError, match="do not connect"):
+            lib.minimize_shifts(chain, chain)
+
+    def test_covariance_matches_the_spread_of_the_shifts(self):
+        rng = np.random.default_rng(2)
+        offsets = np.array([0.0, 2.0, -1.0, 4.0, 1.5])
+        n = len(offsets)
+        sigma = rng.uniform(0.2, 1.0, size=(n, n))
+        weights = 1 / sigma**2
+        shifts = [self._pairwise(offsets, sigma, rng) for _ in range(4000)]
+        solved = np.array(
+            [lib.minimize_shifts(s, s, weights=weights)[1] for s in shifts]
+        )
+        *_, (cov_y, cov_x) = lib.minimize_shifts(
+            shifts[0], shifts[0], weights=weights, return_covariance=True
+        )
+        np.testing.assert_array_equal(cov_x[0], 0)
+        np.testing.assert_allclose(
+            cov_x[1:, 1:], np.cov(solved[:, 1:].T), rtol=0.1, atol=2e-3
+        )
+        np.testing.assert_array_equal(cov_x, cov_y)
+
+    def test_covariance_without_weights_from_the_residuals(self):
+        rng = np.random.default_rng(3)
+        offsets = np.array([0.0, 2.0, -1.0, 4.0, 1.5, 0.5])
+        n = len(offsets)
+        variances = []
+        for _ in range(500):
+            shifts = self._pairwise(offsets, np.full((n, n), 0.5), rng)
+            *_, (cov_y, _cov_x) = lib.minimize_shifts(
+                shifts, shifts, return_covariance=True
+            )
+            variances.append(np.diag(cov_y))
+        # equal weights of 1 / 0.25 give the exact covariance
+        *_, (exact, _) = lib.minimize_shifts(
+            shifts,
+            shifts,
+            weights=np.full((n, n), 4.0),
+            return_covariance=True,
+        )
+        np.testing.assert_allclose(
+            np.mean(variances, axis=0), np.diag(exact), rtol=0.1
+        )
+        # no redundant pair: the variance cannot be estimated
+        *_, (cov_y, _) = lib.minimize_shifts(
+            shifts[:2, :2], shifts[:2, :2], return_covariance=True
+        )
+        assert np.isnan(cov_y[1, 1])
+
+    def test_weights_per_dimension(self):
+        offsets = np.array([0.0, 1.0, 2.0])
+        shifts_x = self._pairwise(offsets)
+        shifts_y = self._pairwise(2 * offsets)
+        shifts_x[0, 2] += 3.0  # wrong in x only
+        down = np.ones((3, 3))
+        down[0, 2] = 1e-9
+        shift_y, shift_x = lib.minimize_shifts(
+            shifts_x, shifts_y, weights=[down, np.ones((3, 3))]
+        )
+        np.testing.assert_allclose(shift_x, offsets, atol=1e-6)
+        np.testing.assert_allclose(shift_y, 2 * offsets, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            (dict(weights=-np.ones((3, 3))), "negative"),
+            (dict(weights=np.ones((2, 2))), "shape"),
+            (dict(weights=[np.ones((3, 3))] * 3), "3 weight arrays"),
+            (dict(shifts_z=np.zeros((2, 2))), "shape"),
+        ],
+    )
+    def test_invalid_input(self, kwargs, match):
+        shifts = np.zeros((3, 3))
+        with pytest.raises(ValueError, match=match):
+            lib.minimize_shifts(shifts, shifts, **kwargs)
+
 
 # ---------------------------------------------------------------------------
 # Group syncing
@@ -1190,7 +1660,98 @@ class TestSyncGroups:
 
 
 # ---------------------------------------------------------------------------
-# Progress trackers (MockProgress / TqdmProgress / normalize_progress)
+# Unfolding groups onto a square grid
+# ---------------------------------------------------------------------------
+
+
+def _unfold_info() -> list[dict]:
+    return [{"Width": 100, "Height": 100, "Pixelsize": 130.0}]
+
+
+class TestUnfoldSquare:
+    def test_single_channel(self):
+        locs = pd.DataFrame(
+            {
+                "group": [5, 5, 9, 9, 7],
+                "x": [1000.0, 1010.0, 3000.0, 3010.0, 8000.0],
+                "y": [2000.0, 2010.0, 500.0, 510.0, 4000.0],
+            }
+        )
+        out, info = lib.unfold_localizations_square(
+            locs, _unfold_info(), n_square=2, spacing=1000.0
+        )
+        assert isinstance(out, pd.DataFrame)
+        assert list(out["group"]) == [0, 0, 2, 2, 1]
+        com = out.groupby("group")[["x", "y"]].mean()
+        # tiles (column, row) at (0, 0), (1, 0) and (0, 1), 1000 nm apart
+        np.testing.assert_allclose(com["x"] - com["x"][0], [0, 1000, 0])
+        np.testing.assert_allclose(com["y"] - com["y"][0], [0, 0, 1000])
+        assert out["x"].min() == 0 and out["y"].min() == 0
+        assert info[-1]["Step"] == "Unfold groups"
+        assert (
+            lib.get_from_metadata(info, "Width")
+            == int(out["x"].max() // 130) + 1
+        )
+
+    def test_channels_share_tiles_and_stay_registered(self):
+        a = pd.DataFrame(
+            {
+                "group": [0, 0, 3, 3],
+                "x": [1000.0, 1020.0, 5000.0, 5020.0],
+                "y": [1000.0, 1000.0, 9000.0, 9000.0],
+            }
+        )
+        # channel b is 40 nm to the right of a in group 0 and has a
+        # group that a lacks
+        b = pd.DataFrame(
+            {
+                "group": [0, 0, 8],
+                "x": [1050.0, 1050.0, 7000.0],
+                "y": [1000.0, 1000.0, 2000.0],
+            }
+        )
+        (out_a, out_b), (info_a, info_b) = lib.unfold_localizations_square(
+            [a, b],
+            [_unfold_info(), _unfold_info()],
+            n_square=3,
+            spacing=500.0,
+        )
+        assert list(out_a["group"]) == [0, 0, 1, 1]
+        assert list(out_b["group"]) == [0, 0, 2]
+        # the relative position of the channels within a tile is kept
+        np.testing.assert_allclose(
+            out_b["x"][:2].mean() - out_a["x"][:2].mean(), 40.0
+        )
+        # group 0 is centered on its center of mass pooled over both
+        # channels; groups are 500 nm apart in x
+        x0 = (out_a["x"][:2].sum() + out_b["x"][:2].sum()) / 4
+        np.testing.assert_allclose(out_a["x"][2:].mean() - x0, 500.0)
+        np.testing.assert_allclose(out_b["x"][2] - x0, 1000.0)
+        # one grid starting at the origin, the same field of view
+        assert min(out_a["x"].min(), out_b["x"].min()) == 0
+        assert lib.get_from_metadata(info_a, "Width") == (
+            lib.get_from_metadata(info_b, "Width")
+        )
+        assert a["group"].tolist() == [0, 0, 3, 3]  # input untouched
+
+    def test_empty_channel(self):
+        a = pd.DataFrame({"group": [0, 1], "x": [0.0, 900.0], "y": [0.0, 0.0]})
+        b = a.iloc[:0]
+        out, _ = lib.unfold_localizations_square(
+            [a, b], [_unfold_info(), _unfold_info()], spacing=100.0
+        )
+        assert len(out[1]) == 0
+        np.testing.assert_allclose(out[0]["x"], [0.0, 100.0])
+
+    def test_mismatched_lists(self):
+        a = pd.DataFrame({"group": [0], "x": [0.0], "y": [0.0]})
+        with pytest.raises(ValueError, match="metadata"):
+            lib.unfold_localizations_square([a, a], [_unfold_info()])
+
+
+# ---------------------------------------------------------------------------
+# Progress trackers (Progress / MockProgress / TqdmProgress /
+# normalize_progress / tracked_progress / start_phase)
 # ---------------------------------------------------------------------------
 
 
@@ -1204,7 +1765,28 @@ class TestMockProgress:
         p.setLabelText("text")
         p.play_sound_notification()
         p.close()
-        assert list(p.get_iterator(0, 5)) == [0, 1, 2, 3, 4]
+        assert p.description_base == "new phase"
+
+    def test_satisfies_protocol(self):
+        assert isinstance(lib.MockProgress(), lib.Progress)
+        assert isinstance(lib.TqdmProgress(), lib.Progress)
+
+    def test_subclass_as_custom_tracker(self):
+        # the documented way to write a custom tracker
+        class Recorder(lib.MockProgress):
+            def __init__(self):
+                super().__init__()
+                self.values = []
+
+            def set_value(self, value, *args, **kwargs):
+                self.values.append((value, self.maximum()))
+
+        tracker = Recorder()
+        assert lib.normalize_progress(tracker) is tracker
+        lib.start_phase(tracker, "phase", 3)
+        tracker.set_value(3)
+        assert tracker.values == [(3, 3)]
+        assert tracker.description_base == "phase"
 
     def test_maximum_roundtrip(self):
         p = lib.MockProgress()
@@ -1252,14 +1834,21 @@ class TestTqdmProgress:
         assert p.iterator.total == 7
         p.close()
 
-    def test_get_iterator_closes_previous_bar(self):
-        p = lib.TqdmProgress(description="loop")
-        p.setMaximum(3)
+    def test_zero_progress_sets_unit(self):
+        p = lib.TqdmProgress(description="phase 1", unit="loc")
+        p.zero_progress("phase 2", unit="spot")
         p.set_value(1)
-        first_bar = p.iterator
-        iterator = p.get_iterator(0, 4)
-        assert p.iterator is not first_bar
-        assert list(iterator) == [0, 1, 2, 3]
+        assert p.iterator.unit == "spot"
+        p.close()
+
+    def test_zero_maximum_is_unknown_total(self):
+        p = lib.TqdmProgress(description="busy")
+        p.setMaximum(0)
+        p.set_value(2)
+        assert p.iterator.total is None
+        p.setMaximum(5)
+        p.setMaximum(0)
+        assert p.iterator.total is None
         p.close()
 
 
@@ -1300,6 +1889,85 @@ class TestNormalizeProgress:
         with pytest.raises(TypeError):
             lib.normalize_progress(42)
 
+    def test_plain_function_raises(self):
+        # a bare callable is not a tracker; it must not be silently ignored
+        with pytest.raises(TypeError):
+            lib.normalize_progress(lambda value: None)
+
+
+class _RecordingTracker(lib.MockProgress):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.closed = False
+
+    def set_value(self, value, *args, **kwargs):
+        self.calls.append(("set_value", value))
+
+    def setMaximum(self, maximum, *args, **kwargs):
+        super().setMaximum(maximum)
+        self.calls.append(("setMaximum", maximum))
+
+    def zero_progress(self, description=None, *args, **kwargs):
+        super().zero_progress(description)
+        self.calls.append(("zero_progress", description))
+
+    def close(self, *args, **kwargs):
+        self.closed = True
+
+
+class TestTrackedProgress:
+    def test_caller_tracker_is_not_closed(self):
+        tracker = _RecordingTracker()
+        with lib.tracked_progress(tracker, "task") as progress:
+            assert progress is tracker
+        assert not tracker.closed
+
+    def test_console_tracker_is_closed(self):
+        with lib.tracked_progress("console", "task", unit="loc") as progress:
+            assert isinstance(progress, lib.TqdmProgress)
+            progress.setMaximum(2)
+            progress.set_value(1)
+            assert progress.iterator is not None
+        assert progress.iterator is None
+
+    def test_closed_on_exception(self):
+        with pytest.raises(lib.OperationCanceled):
+            with lib.tracked_progress("console") as progress:
+                progress.set_value(1)
+                raise lib.OperationCanceled
+        assert progress.iterator is None
+
+    def test_none_is_silent(self, capsys):
+        with lib.tracked_progress(None, "task") as progress:
+            lib.start_phase(progress, "phase", 3)
+            progress.set_value(3)
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
+
+
+class TestStartPhase:
+    def test_label_then_maximum(self):
+        tracker = _RecordingTracker()
+        lib.start_phase(tracker, "phase 1", 7)
+        assert tracker.calls == [
+            ("zero_progress", "phase 1"),
+            ("setMaximum", 7),
+        ]
+        assert tracker.maximum() == 7
+
+    def test_previous_console_bar_keeps_its_total(self):
+        p = lib.TqdmProgress(description="phase 1")
+        lib.start_phase(p, "phase 1", 5)
+        p.set_value(5)
+        first_bar = p.iterator
+        lib.start_phase(p, "phase 2", 0, unit="pair")
+        assert first_bar.total == 5
+        p.set_value(1)
+        assert p.iterator.desc == "phase 2"
+        assert p.iterator.unit == "pair"
+        p.close()
+
 
 # ---------------------------------------------------------------------------
 # Lazy Qt imports (PyQt6 must not load with the core library; the Qt
@@ -1314,7 +1982,9 @@ class TestLazyQtImports:
         code = (
             "import sys\n"
             "from picasso import lib, io, render, g5m, clusterer, aim\n"
-            "lib.normalize_progress('console').set_value(0)\n"
+            "with lib.tracked_progress('console') as progress:\n"
+            "    lib.start_phase(progress, 'phase', 1)\n"
+            "    progress.set_value(1)\n"
             "assert 'PyQt6' not in sys.modules, 'PyQt6 imported eagerly'\n"
         )
         result = subprocess.run(
@@ -1328,19 +1998,192 @@ class TestLazyQtImports:
         from picasso import lib_qt
 
         assert lib.Dialog is lib_qt.Dialog
-        assert lib.ProgressType is lib_qt.ProgressType
+        assert lib.TaskProgress is lib_qt.TaskProgress
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(AttributeError):
             lib.no_such_attribute
 
 
+# ---------------------------------------------------------------------------
+# Render worker budget
+# ---------------------------------------------------------------------------
+
+
+class TestNWorkersFromSettings:
+    """``lib.n_workers(..., settings_section=...)`` reads the given
+    settings section with the same defensive semantics as Localize's
+    ``cpu_utilization`` handling and caps the result with the optional
+    ``max_workers``."""
+
+    def _render_workers(self):
+        return lib.n_workers(
+            lib.RENDER_CPU_UTILIZATION_DEFAULT, settings_section="Render"
+        )
+
+    def _set_settings(self, monkeypatch, render_section):
+        settings = {} if render_section is None else {"Render": render_section}
+        monkeypatch.setattr(lib.io, "load_user_settings", lambda: settings)
+
+    def test_no_section_never_reads_settings(self, monkeypatch):
+        def _boom():
+            raise AssertionError("settings must not be read")
+
+        monkeypatch.setattr(lib.io, "load_user_settings", _boom)
+        assert lib.n_workers(0.75) >= 1
+
+    def test_default_when_section_missing(self, monkeypatch):
+        self._set_settings(monkeypatch, None)
+        assert self._render_workers() == lib.n_workers(
+            lib.RENDER_CPU_UTILIZATION_DEFAULT
+        )
+
+    def test_valid_fraction(self, monkeypatch):
+        self._set_settings(monkeypatch, {"cpu_utilization": 0.25})
+        assert self._render_workers() == lib.n_workers(0.25)
+
+    @pytest.mark.parametrize("bad", [1.5, -0.2, 0.0, 1, True, "half", None])
+    def test_invalid_fraction_falls_back(self, monkeypatch, bad):
+        self._set_settings(monkeypatch, {"cpu_utilization": bad})
+        assert self._render_workers() == lib.n_workers(
+            lib.RENDER_CPU_UTILIZATION_DEFAULT
+        )
+
+    def test_max_workers_caps(self, monkeypatch):
+        self._set_settings(
+            monkeypatch, {"cpu_utilization": 0.9, "max_workers": 1}
+        )
+        assert self._render_workers() == 1
+
+    @pytest.mark.parametrize("bad", [0, -3, True, "two", 2.5, None])
+    def test_invalid_max_workers_ignored(self, monkeypatch, bad):
+        self._set_settings(
+            monkeypatch, {"cpu_utilization": 0.25, "max_workers": bad}
+        )
+        assert self._render_workers() == lib.n_workers(0.25)
+
+
+class TestStandardizeDtypes:
+    def test_float64_and_frame_are_cast(self):
+        locs = pd.DataFrame(
+            {
+                "frame": np.array([3, 1, 2], dtype=np.int64),
+                "x": np.array([1.5, 2.5, 3.5]),  # float64
+                "photons": np.array([1.0, 2.0, 3.0], dtype=np.float32),
+                "group": np.array([0, 0, 1], dtype=np.int32),
+                "flag": np.array([True, False, True]),
+            }
+        )
+        out = lib.standardize_dtypes(locs)
+        assert out["frame"].dtype == np.uint32
+        assert out["x"].dtype == np.float32
+        assert out["photons"].dtype == np.float32
+        assert out["group"].dtype == np.int32
+        assert out["flag"].dtype == bool
+        assert list(out["frame"]) == [3, 1, 2]
+        assert lib.standardize_dtypes(out) is out  # already standard
+
+    def test_ensure_sanity_standardizes(self):
+        locs = pd.DataFrame(
+            {"frame": [0, 1], "x": [1.0, 2.0], "y": [1.0, 2.0]}
+        )
+        info = [{"Width": 8, "Height": 8, "Frames": 2, "Pixelsize": 130}]
+        out = lib.ensure_sanity(locs, info)
+        assert out["x"].dtype == np.float32
+        assert out["frame"].dtype == np.uint32
+
+
+class TestSelectFrcRois:
+    @pytest.fixture
+    def uniform_locs(self):
+        rng = np.random.default_rng(0)
+        n = 50_000
+        return pd.DataFrame(
+            {
+                "x": rng.uniform(0, 10_000, n).astype(np.float32),
+                "y": rng.uniform(0, 10_000, n).astype(np.float32),
+            }
+        )
+
+    # a 10 x 10 um field with 1000 nm ROIs, i.e., 100 ROI places
+    info = [{"Pixelsize": 100}]
+    viewport = ((0, 0), (10_000, 10_000))
+
+    def test_rois_inside_viewport_and_not_overlapping(self, uniform_locs):
+        rois = lib.select_frc_rois(
+            uniform_locs,
+            self.info,
+            self.viewport,
+            n_rois=40,
+            roi_size=1000,
+            min_locs=100,
+        )
+        assert 0 < len(rois) <= 40
+        for (y0, x0), (y1, x1) in rois:
+            assert y1 - y0 == pytest.approx(1000)
+            assert x1 - x0 == pytest.approx(1000)
+            assert y0 >= 0 and x0 >= 0 and y1 <= 10_000 and x1 <= 10_000
+        for a, ((ay0, ax0), _) in enumerate(rois):
+            for (by0, bx0), _ in rois[a + 1 :]:
+                overlap_y = abs(ay0 - by0) < 1000 - 1e-6
+                overlap_x = abs(ax0 - bx0) < 1000 - 1e-6
+                assert not (overlap_y and overlap_x)
+
+    def test_min_locs_respected(self, uniform_locs):
+        # ~500 locs per 1 x 1 um ROI; the right half is emptied
+        locs = uniform_locs[uniform_locs["x"] < 5000]
+        rois = lib.select_frc_rois(
+            locs,
+            self.info,
+            self.viewport,
+            n_rois=50,
+            roi_size=1000,
+            min_locs=300,
+        )
+        assert len(rois) > 0
+        x = locs["x"].to_numpy()
+        y = locs["y"].to_numpy()
+        for (y0, x0), (y1, x1) in rois:
+            in_roi = (x >= x0) & (x < x1) & (y >= y0) & (y < y1)
+            assert in_roi.sum() >= 300
+
+    def test_no_rois_if_too_few_locs(self, uniform_locs):
+        rois = lib.select_frc_rois(
+            uniform_locs,
+            self.info,
+            self.viewport,
+            roi_size=1000,
+            min_locs=10_000,
+        )
+        assert rois == []
+
+    def test_deterministic_with_seed(self, uniform_locs):
+        kwargs = dict(n_rois=20, roi_size=1000, min_locs=100, random_seed=3)
+        a = lib.select_frc_rois(
+            uniform_locs, self.info, self.viewport, **kwargs
+        )
+        b = lib.select_frc_rois(
+            uniform_locs, self.info, self.viewport, **kwargs
+        )
+        assert a == b
+
+    def test_viewport_smaller_than_roi_raises(self, uniform_locs):
+        with pytest.raises(ValueError):
+            lib.select_frc_rois(
+                uniform_locs, self.info, ((0, 0), (5, 5)), roi_size=1000
+            )
+
+
 class TestBinZSteps:
     """``lib.bin_z_steps``: axial binning shared by the 3D calibrations."""
 
-    def test_no_binning_returns_the_input(self):
+    def test_no_binning_returns_a_copy(self):
+        # a copy: zfit.calibrate_z shifted the stage positions twice when
+        # the binned array was the input itself
         values = np.arange(7.0)
-        assert lib.bin_z_steps(values, 1) is values
+        binned = lib.bin_z_steps(values, 1)
+        np.testing.assert_array_equal(binned, values)
+        assert not np.shares_memory(binned, values)
 
     def test_averages_consecutive_groups_and_drops_the_remainder(self):
         # 7 steps in bins of 3: [0, 1, 2] and [3, 4, 5]; step 6 is dropped
@@ -1376,3 +2219,83 @@ class TestBinZSteps:
     def test_rejects_impossible_binning(self, z_binning):
         with pytest.raises(ValueError, match="z binning"):
             lib.bin_z_steps(np.arange(8.0), z_binning)
+
+
+# ---------------------------------------------------------------------------
+# Subclustering permutation test
+# ---------------------------------------------------------------------------
+
+
+class TestPermutationTest:
+    @staticmethod
+    def _fewer_and_more():
+        rng = np.random.default_rng(1)
+        return rng.poisson(8, 300), rng.poisson(10, 400)
+
+    def test_is_reproducible_with_the_default_seed(self):
+        fewer, more = self._fewer_and_more()
+        assert lib.permutation_test(fewer, more) == lib.permutation_test(
+            fewer, more
+        )
+
+    def test_p_value_is_never_zero(self):
+        fewer, more = self._fewer_and_more()
+        _, p_perm, _ = lib.permutation_test(fewer, more, iterations=99)
+        assert p_perm == pytest.approx(1 / 100)
+
+    def test_one_sided_detects_fewer_events_only(self):
+        fewer, more = self._fewer_and_more()
+        _, p_fewer, _ = lib.permutation_test(
+            fewer, more, alternative="greater"
+        )
+        _, p_more, _ = lib.permutation_test(more, fewer, alternative="greater")
+        assert p_fewer < 0.01
+        assert p_more > 0.5
+
+    def test_same_distribution_is_not_significant(self):
+        rng = np.random.default_rng(2)
+        _, p_perm, _ = lib.permutation_test(
+            rng.poisson(10, 300), rng.poisson(10, 400)
+        )
+        assert p_perm > 0.05
+
+    def test_title_names_the_one_sided_test(self):
+        fewer, more = self._fewer_and_more()
+        title = lib._subclustering_title(
+            True, True, fewer, more, one_sided=True
+        )
+        assert title.startswith("one-sided KS test")
+
+
+def test_column_descriptions_localizations():
+    """Columns are matched to the localization table, including
+    placeholders such as photons_ch<c>; unknown columns get None."""
+    descriptions = lib.column_descriptions(
+        ["frame", "lpx", "photons_ch1", "cbc_ch 2", "custom"]
+    )
+    assert list(descriptions) == [
+        "frame",
+        "lpx",
+        "photons_ch1",
+        "cbc_ch 2",
+        "custom",
+    ]
+    assert "frame in which the localization occurred" in descriptions["frame"]
+    assert "channel c" in descriptions["photons_ch1"]
+    assert "colocalization" in descriptions["cbc_ch 2"]
+    assert descriptions["custom"] is None
+    # no reStructuredText markup left
+    assert not any("**" in d or "``" in d for d in descriptions.values() if d)
+
+
+def test_column_descriptions_molecular_map():
+    """A column that only molecular maps have switches to their table,
+    with shorthands such as fitted_sigma_x/y/z expanded; columns the
+    molecular-map table lacks fall back to the localization table."""
+    descriptions = lib.column_descriptions(
+        ["x", "std_x", "fitted_sigma_z", "volume", "sy"]
+    )
+    assert "molecule/cluster center" in descriptions["x"]
+    assert "G5M" in descriptions["fitted_sigma_z"]
+    assert "volume" in descriptions["volume"]
+    assert "Point Spread Function in y" in descriptions["sy"]

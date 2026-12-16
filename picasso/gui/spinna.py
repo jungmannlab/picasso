@@ -3,7 +3,14 @@ picasso.gui.spinna
 ~~~~~~~~~~~~~~~~~~
 
 Graphical user interface for simulating single proteins in
-DNA-PAINT using SPINNA. DOI: 10.1038/s41467-025-59500-z
+DNA-PAINT using SPINNA (Masullo et al., 2025).
+
+References
+----------
+Masullo, L. A. et al. Spatial and stoichiometric in situ analysis of
+biomolecular oligomerization at single-protein resolution. Nat Commun
+16, 4202 (2025).
+https://doi.org/10.1038/s41467-025-59500-z
 
 :authors: Rafal Kowalewski, Luciano A Masullo
 :copyright: Copyright (c) 2022-2026 Jungmann Lab, MPI of Biochemistry
@@ -11,12 +18,13 @@ DNA-PAINT using SPINNA. DOI: 10.1038/s41467-025-59500-z
 
 from __future__ import annotations
 
+import html
+import inspect
 import os
 import sys
 import time
 import re
 from functools import partial
-from multiprocessing import cpu_count
 from datetime import datetime
 from copy import deepcopy
 from decimal import Decimal
@@ -24,7 +32,6 @@ from math import isclose
 from typing import Callable, Literal
 from PIL import Image
 
-import yaml
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -35,19 +42,22 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 # must come after the PyQt6 import so that matplotlib's qt_compat
 # selects the PyQt6 binding (picasso core no longer imports PyQt6)
 from matplotlib.backends.backend_qt5agg import FigureCanvas
+from matplotlib.figure import Figure
 from scipy.spatial.transform import Rotation
 
-from .. import io, lib, render, spinna, __version__
+from .. import io, lib, lib_qt, render, spinna, __version__, docs_url
 from .app import run_gui
+from . import shortcuts, theme
+from .scalebar_settings import ScaleBarOptions
 
 matplotlib.use("agg")
 
-MASK_PREVIEW_SIZE = 600
-MASK_PREVIEW_ZOOM = 9 / 7
-MASK_PREVIEW_PADDING = 0.3
-MASK_INFO_OFFSET = 18
+MASK_PREVIEW_MIN_SIZE = 300  # display pixels
+MASK_PREVIEW_WHEEL_ZOOM = 1.2  # zoom factor per mouse wheel notch
+MASK_PREVIEW_MIN_PX = 5  # max zoom: mask pixels across the preview
+MASK_PREVIEW_KEY_PAN = 0.2  # arrow key pan, fraction of the preview
 
-STRUCTURE_PREVIEW_SIZE = 512
+STRUCTURE_PREVIEW_SIZE = 584
 STRUCTURE_PREVIEW_SCALING = 0.8 * 1.44
 STRUCTURE_PREVIEW_MOL_SIZE = 12
 STRUCTURE_PREVIEW_COLORS = [
@@ -74,6 +84,9 @@ FIT_RESULT_LIM = 100
 # number of molecules (before labeling efficiency) of the first target
 # in a single simulation run without experimental data
 SINGLE_SIM_N_MOL = 10_000
+# errors of the loaders of structures and masks; both raise TypeError
+# for a file that was not written by SPINNA
+SPINNA_LOAD_ERRORS = lib.FILE_LOAD_ERRORS + (TypeError,)
 
 # The font matplotlib actually resolves for its default family
 # (e.g. "DejaVu Sans"), used as the default in the NND plot font
@@ -120,6 +133,18 @@ def ignore_escape_key(event: QtCore.QEvent) -> None:
     viewed tab."""
     if event.key() == QtCore.Qt.Key.Key_Escape:
         event.ignore()
+
+
+def _icon_only(
+    button: QtWidgets.QAbstractButton, name: str, tooltip: str
+) -> None:
+    """Show the icon ``name`` instead of the text of ``button``, with
+    ``tooltip``; without the icon file, the text stays."""
+    icon = theme.icon(name)
+    if not icon.isNull():
+        button.setIcon(icon)
+        button.setText("")
+    button.setToolTip(tooltip)
 
 
 def split_name(name: str) -> tuple[str, int]:
@@ -192,135 +217,325 @@ def check_search_space_loaded(f: Callable) -> Callable:
     return wrapper
 
 
-class ignoreArrowsSpinBox(QtWidgets.QSpinBox):
-    """Convenience class that ignores the right and left arrow keys.
-    Used in MaskGeneratorTab."""
+class MaskPreview(QtWidgets.QWidget):
+    """Interactive display of the mask.
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def keyPressEvent(self, event):
-        if event.key() in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right):
-            self.clearFocus()
-        else:
-            super().keyPressEvent(event)
-
-
-class ignoreArrowsDoubleSpinBox(QtWidgets.QDoubleSpinBox):
-    """Convenience class that ignores the right and left arrow keys.
-    Used in MaskGeneratorTab."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def keyPressEvent(self, event):
-        if event.key() in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right):
-            self.clearFocus()
-        else:
-            super().keyPressEvent(event)
-
-
-class MaskPreview(QtWidgets.QLabel):
-    """Rendering window for masking.
+    Scroll (or pinch) to zoom at the cursor, drag to pan, double-click
+    to fit the whole mask. When the preview has focus, the arrow keys
+    pan, +/- zoom and 0 fits the mask. The mask value under the cursor
+    is shown in ``mask_tab.cursor_info``.
 
     ...
 
     Attributes
     ----------
+    center : tuple[float, float]
+        Mask point ``(x, y)``, in mask pixels, shown at the widget
+        center.
+    fit : bool
+        Whether the view shows the whole mask; kept on resizing.
     image : lib.FloatArray2D
-        Currently shown image of the mask.
+        Displayed 2D mask (sum projection or z-slice of a 3D mask).
     mask_tab : MaskGeneratorTab
         Parent tab, used for generating masks.
     qimage : QtGui.QImage
-        Currently shown image of the mask.
-    viewport : tuple
-        FOV of the mask ``((y_min, x_min), (y_max, x_max))``.
+        Colormapped ``image``, one image pixel per mask pixel.
+    scale : float
+        Zoom, display pixels per mask pixel.
     """
 
     def __init__(self, mask_tab: MaskGeneratorTab) -> None:
         super().__init__(mask_tab)
         self.mask_tab = mask_tab
-        self.qimage = None  # currently shown image of the mask (QImage)
-        self.image = (
-            None  # currently shown image of the mask (lib.FloatArray2D)
+        self.image = None
+        self.qimage = None
+        self.scale = 1.0
+        self.center = (0.0, 0.0)
+        self.fit = True
+        self._drag_pos = None
+        self.setMinimumSize(MASK_PREVIEW_MIN_SIZE, MASK_PREVIEW_MIN_SIZE)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
         )
-        self.viewport = None
-        self.setFixedWidth(MASK_PREVIEW_SIZE)
-        self.setFixedHeight(MASK_PREVIEW_SIZE)
-
-    def render_image(self) -> None:
-        """Render image in the preview."""
-        self.mask_tab.on_preview_updated(self.image)
-        img = self.image
-        img = self.to_2D(img)
-        img = render.to_8bit(img)
-        img = render.apply_colormap(img, "magma")
-        self.qimage = render.rgb_to_qimage(img)
-        self.qimage = self.qimage.scaled(
-            self.width(),
-            self.height(),
-            QtCore.Qt.AspectRatioMode.KeepAspectRatio,  # ByExpanding,
-        )
-        self.qimage = self.draw_scalebar(self.qimage)
-        self.setPixmap(QtGui.QPixmap.fromImage(self.qimage))
+        self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
 
     def on_mask_generated(self, full_fov: bool = True) -> None:
-        """Render the whole FOV with the new mask."""
+        """Display the current mask, either fitted to the widget or
+        keeping the current view."""
         if self.mask_tab.mask is None:
             return
 
+        self.image = self.to_2D(self.mask_tab.mask)
+        img = render.to_8bit(self.image / (self.image.max() or 1))
+        img = render.apply_colormap(img, "magma")
+        self.qimage = render.rgb_to_qimage(img)
+        self.mask_tab.on_preview_updated(self.image)
+        self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
         if full_fov:
-            self.image = self.mask_tab.mask.copy()
-            self.viewport = (
-                (0, 0),
-                (self.image.shape[1], self.image.shape[0]),
-            )
+            self.fit_view()
         else:
-            if self.viewport is None:
-                self.viewport = (
-                    (0, 0),
-                    (self.mask_tab.mask.shape[0], self.mask_tab.mask.shape[1]),
-                )
-            (y_min, x_min), (y_max, x_max) = self.viewport
-            self.image = self.mask_tab.mask.copy()[y_min:y_max, x_min:x_max]
-        self.render_image()
+            self.set_view(self.scale, self.center)
 
-    def draw_scalebar(self, qimage: QtGui.QImage) -> QtGui.QImage:
-        if not self.mask_tab.scalebar_check.isChecked():
-            return qimage
+    def clear(self) -> None:
+        """Remove the displayed mask."""
+        self.image = None
+        self.qimage = None
+        self._drag_pos = None
+        self.unsetCursor()
+        self.mask_tab.cursor_info.setText("")
+        self.update()
 
-        binsize = self.mask_tab.mask_generator.binsize
-        if isinstance(binsize, (int, float)):
-            pixelsize = binsize
-        else:
-            pixelsize = binsize[0]
-        qimage = render.draw_scalebar(
-            qimage,
-            viewport=self.viewport,
-            scalebar_length_nm=self.mask_tab.scalebar_length.value(),
-            pixelsize=pixelsize,
-        )
-        return qimage
-
-    def to_2D(self, image: lib.FloatArray2D) -> lib.FloatArray2D:
+    def to_2D(
+        self, image: lib.FloatArray2D | lib.FloatArray3D
+    ) -> lib.FloatArray2D:
         """Convert mask to 2D that can be displayed (viewed from +z)."""
         if image.ndim == 3:
-            z_idx = (
-                self.mask_tab.zslice_slider.value()
-                if self.mask_tab.zslice_check.isChecked()
-                else None
-            )
-            if z_idx is None:
-                image = np.sum(image, axis=2)
+            if self.mask_tab.zslice_check.isChecked():
+                image = image[:, :, self.mask_tab.zslice_slider.value()]
             else:
-                image = image[:, :, z_idx]
+                image = np.sum(image, axis=2)
         elif image.ndim != 2:
             raise IndexError("Image is neither 3D or 2D.")
-        image /= image.max()
-        return image
+        return np.asarray(image, dtype=np.float64)
+
+    def fit_scale(self) -> float:
+        """Zoom at which the whole mask fits the widget."""
+        h, w = self.image.shape
+        return min(self.width() / w, self.height() / h)
+
+    def fit_view(self) -> None:
+        """Show the whole mask."""
+        if self.image is None:
+            return
+        h, w = self.image.shape
+        self.set_view(self.fit_scale(), (w / 2, h / 2))
+
+    def set_view(self, scale: float, center: tuple[float, float]) -> None:
+        """Set the zoom and center, limited so that the mask fills
+        the widget along each axis it does not fit in."""
+        if self.image is None:
+            return
+        h, w = self.image.shape
+        fit_scale = self.fit_scale()
+        max_scale = max(
+            fit_scale, min(self.width(), self.height()) / MASK_PREVIEW_MIN_PX
+        )
+        self.scale = min(max(scale, fit_scale), max_scale)
+        self.fit = isclose(self.scale, fit_scale)
+        clamped = []
+        for c, n, size in zip(center, (w, h), (self.width(), self.height())):
+            half = size / (2 * self.scale)
+            if 2 * half >= n:
+                clamped.append(n / 2)
+            else:
+                clamped.append(min(max(c, half), n - half))
+        self.center = tuple(clamped)
+        self.update()
+
+    def zoom(
+        self, factor: float, anchor: QtCore.QPointF | None = None
+    ) -> None:
+        """Zoom by ``factor``, keeping the mask point under ``anchor``
+        (widget coordinates; default: widget center) in place."""
+        if self.image is None:
+            return
+        if anchor is None:
+            anchor = QtCore.QPointF(self.width() / 2, self.height() / 2)
+        x, y = self.to_mask(anchor)
+        scale = self.scale * factor
+        dx = anchor.x() - self.width() / 2
+        dy = anchor.y() - self.height() / 2
+        self.set_view(scale, (x - dx / scale, y - dy / scale))
+
+    def pan(self, dx: float, dy: float) -> None:
+        """Move the mask by ``(dx, dy)`` display pixels."""
+        if self.image is None:
+            return
+        cx, cy = self.center
+        self.set_view(self.scale, (cx - dx / self.scale, cy - dy / self.scale))
+
+    def to_mask(self, pos: QtCore.QPointF) -> tuple[float, float]:
+        """Convert widget coordinates to mask pixels ``(x, y)``."""
+        cx, cy = self.center
+        x = cx + (pos.x() - self.width() / 2) / self.scale
+        y = cy + (pos.y() - self.height() / 2) / self.scale
+        return x, y
+
+    def pixelsize(self) -> float:
+        """Mask pixel size in the xy plane (nm)."""
+        binsize = self.mask_tab.mask_generator.binsize
+        if isinstance(binsize, (int, float)):
+            return binsize
+        return binsize[0]
+
+    def render_view(self) -> tuple[QtGui.QImage, QtCore.QPointF] | None:
+        """Render the visible part of the mask at display resolution,
+        with the scale bar if enabled.
+
+        Returns
+        -------
+        view : QtGui.QImage
+            Visible part of the mask.
+        origin : QtCore.QPointF
+            Position of ``view`` in the widget.
+        """
+        if self.qimage is None:
+            return None
+        h, w = self.image.shape
+        x_min, y_min = self.to_mask(QtCore.QPointF(0, 0))
+        x_max, y_max = self.to_mask(
+            QtCore.QPointF(self.width(), self.height())
+        )
+        x_min, y_min = max(x_min, 0), max(y_min, 0)
+        x_max, y_max = min(x_max, w), min(y_max, h)
+        view_w = round((x_max - x_min) * self.scale)
+        view_h = round((y_max - y_min) * self.scale)
+        if view_w < 1 or view_h < 1:
+            return None
+        view = QtGui.QImage(view_w, view_h, QtGui.QImage.Format.Format_RGB32)
+        painter = QtGui.QPainter(view)
+        # no smoothing: each mask pixel stays a crisp square
+        painter.scale(self.scale, self.scale)
+        painter.translate(-x_min, -y_min)
+        painter.drawImage(QtCore.QPointF(0, 0), self.qimage)
+        painter.end()
+        if self.mask_tab.scalebar_check.isChecked():
+            # the viewport is in nm; (x_min, ...) are mask pixels
+            pixelsize = self.pixelsize()
+            view = render.draw_scalebar(
+                view,
+                viewport=(
+                    (y_min * pixelsize, x_min * pixelsize),
+                    (y_max * pixelsize, x_max * pixelsize),
+                ),
+                scalebar_length_nm=self.mask_tab.scalebar_length.value(),
+                **self.mask_tab.scalebar_options.draw_kwargs(),
+            )
+        cx, cy = self.center
+        origin = QtCore.QPointF(
+            round((x_min - cx) * self.scale + self.width() / 2),
+            round((y_min - cy) * self.scale + self.height() / 2),
+        )
+        return view, origin
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        rendered = self.render_view()
+        if rendered is None:
+            painter.setPen(self.palette().color(QtGui.QPalette.ColorRole.Mid))
+            painter.drawText(
+                self.rect(),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                "Load molecules and generate a mask to preview it here.",
+            )
+        else:
+            view, origin = rendered
+            painter.drawImage(origin, view)
+        painter.end()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        if self.image is not None:
+            if self.fit:
+                self.fit_view()
+            else:
+                self.set_view(self.scale, self.center)
+        super().resizeEvent(event)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if self.image is None:
+            return
+        notches = event.angleDelta().y() / 120
+        self.zoom(MASK_PREVIEW_WHEEL_ZOOM**notches, event.position())
+        self.update_cursor_info(event.position())
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        # trackpad pinch (macOS)
+        if (
+            event.type() == QtCore.QEvent.Type.NativeGesture
+            and event.gestureType()
+            == QtCore.Qt.NativeGestureType.ZoomNativeGesture
+        ):
+            self.zoom(1 + event.value(), event.position())
+            return True
+        return super().event(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if (
+            event.button() == QtCore.Qt.MouseButton.LeftButton
+            and self.image is not None
+        ):
+            self._drag_pos = event.position()
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drag_pos is not None:
+            delta = event.position() - self._drag_pos
+            self._drag_pos = event.position()
+            self.pan(delta.x(), delta.y())
+        self.update_cursor_info(event.position())
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drag_pos = None
+            if self.image is not None:
+                self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        self.fit_view()
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self.mask_tab.cursor_info.setText("")
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        step = MASK_PREVIEW_KEY_PAN * min(self.width(), self.height())
+        key = event.key()
+        Key = QtCore.Qt.Key
+        if key == Key.Key_Left:
+            self.pan(step, 0)
+        elif key == Key.Key_Right:
+            self.pan(-step, 0)
+        elif key == Key.Key_Up:
+            self.pan(0, step)
+        elif key == Key.Key_Down:
+            self.pan(0, -step)
+        elif key in (Key.Key_Plus, Key.Key_Equal):
+            self.zoom(MASK_PREVIEW_WHEEL_ZOOM)
+        elif key == Key.Key_Minus:
+            self.zoom(1 / MASK_PREVIEW_WHEEL_ZOOM)
+        elif key in (Key.Key_0, Key.Key_Home):
+            self.fit_view()
+        else:
+            super().keyPressEvent(event)
+
+    def update_cursor_info(self, pos: QtCore.QPointF) -> None:
+        """Show the position and mask value under the cursor."""
+        if self.image is None:
+            return
+        x, y = self.to_mask(pos)
+        h, w = self.image.shape
+        if not (0 <= x < w and 0 <= y < h):
+            self.mask_tab.cursor_info.setText("")
+            return
+        pixelsize = self.pixelsize()
+        value = self.image[int(y), int(x)]
+        self.mask_tab.cursor_info.setText(
+            f"x = {x * pixelsize / 1e3:.2f} μm, "
+            f"y = {y * pixelsize / 1e3:.2f} μm, "
+            f"p = {value:.2E}"
+        )
 
     def save_current_view(self) -> None:
-        """Save self.image (QImage, the current view) as png or tif."""
+        """Save the current view as png or tif."""
+        # with the text sizes exports always had
+        with theme.unscaled_text():
+            rendered = self.render_view()
+        if rendered is None:
+            return
         path, _ = lib.get_save_filename_ext_dialog(
             self,
             "Save current view",
@@ -329,77 +544,7 @@ class MaskPreview(QtWidgets.QLabel):
         )
         if path:
             self.mask_tab.window.pwd = os.path.dirname(path)
-            self.qimage.save(path)
-
-    def zoom_in(self) -> None:
-        """Zoom in the viewport."""
-        self.zoom(1 / MASK_PREVIEW_ZOOM)
-
-    def zoom_out(self) -> None:
-        """Zoom out the viewport."""
-        self.zoom(MASK_PREVIEW_ZOOM)
-
-    def zoom(self, factor) -> None:
-        """Zoom the viewport by the given factor."""
-        viewport = render.zoom_viewport(self.viewport, factor)
-        self.viewport = self.verify_boundaries(viewport)
-        (y_min, x_min), (y_max, x_max) = self.viewport
-        self.image = self.mask_tab.mask.copy()[y_min:y_max, x_min:x_max]
-        self.render_image()
-
-    def up(self) -> None:
-        """Move viewport one unit up."""
-        self.move_viewport(-MASK_PREVIEW_PADDING, 0)
-
-    def down(self) -> None:
-        """Move viewport one unit down."""
-        self.move_viewport(MASK_PREVIEW_PADDING, 0)
-
-    def left(self) -> None:
-        """Move viewport one unit left."""
-        self.move_viewport(0, -MASK_PREVIEW_PADDING)
-
-    def right(self) -> None:
-        """Move viewport one unit right."""
-        self.move_viewport(0, MASK_PREVIEW_PADDING)
-
-    def move_viewport(self, dy: float, dx: float) -> None:
-        """Move viewport by proportions given by dy and dx."""
-        vh, vw = render.viewport_size(self.viewport)
-        dy *= vh
-        dx *= vw
-        viewport = render.shift_viewport(self.viewport, int(dx), int(dy))
-        self.viewport = self.verify_boundaries(viewport)
-        (y_min, x_min), (y_max, x_max) = self.viewport
-        self.image = self.mask_tab.mask.copy()[y_min:y_max, x_min:x_max]
-        self.render_image()
-
-    def verify_boundaries(
-        self,
-        viewport: tuple[tuple[int, int], tuple[int, int]],
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
-        """Check if the boundaries lie within the mask boundaries.
-        Return the verified boundaries."""
-        vh, vw = render.viewport_size(viewport)
-        ((y_min, x_min), (y_max, x_max)) = viewport
-        vh = y_max - y_min
-        vw = x_max - x_min
-        if x_min < 0:
-            x_min = 0
-            x_max = min(vw, self.mask_tab.mask.shape[1])
-        if y_min < 0:
-            y_min = 0
-            y_max = min(vh, self.mask_tab.mask.shape[0])
-        bounds_x_y = self.mask_tab.mask.shape
-        if x_max > bounds_x_y[1]:
-            x_max = bounds_x_y[1]
-            x_min = max(0, x_max - vw)
-        if y_max > bounds_x_y[0]:
-            y_max = bounds_x_y[0]
-            y_min = max(0, y_max - vh)
-
-        viewport = ((round(y_min), round(x_min)), (round(y_max), round(x_max)))
-        return viewport
+            rendered[0].save(path)
 
 
 class MaskGeneratorTab(lib.Dialog):
@@ -409,6 +554,11 @@ class MaskGeneratorTab(lib.Dialog):
 
     Attributes
     ----------
+    cursor_info : QtWidgets.QLabel
+        Position and mask value under the cursor in the preview.
+    fit_view_button, save_view_button : QtWidgets.QToolButton
+        Buttons that fit the whole mask in the preview and save the
+        current view.
     generate_mask_button : QtWidgets.QPushButton
         Button that generates the mask.
     legend : FigureCanvas
@@ -428,14 +578,12 @@ class MaskGeneratorTab(lib.Dialog):
         Size of the Gaussian blur (nm) in each dimension.
     mask_generator : spinna.MaskGenerator
         Mask generator.
-    mask_info_display1/2 : QtWidgets.QLabel
-        Display the mask info.
+    mask_area_label, mask_area_value, mask_dims_value : QtWidgets.QLabel
+        Display the mask area/volume and dimensions.
     mask_ndim : QtWidgets.QComboBox
         Dimensionality of the mask (2D/3D).
     mask_type : QtWidgets.QComboBox
         Type of the mask (binary or density map).
-    navigation_buttons : list
-        List of navigation buttons.
     preview : MaskPreview
         Displays the mask.
     save_mask_button : QtWidgets.QPushButton
@@ -451,12 +599,12 @@ class MaskGeneratorTab(lib.Dialog):
         probability cutoff.
     """
 
-    DOCS_URL = "https://picassosr.readthedocs.io/en/latest/spinna.html#mask-generation-tab"  # noqa: E501
+    DOCS_URL = docs_url("spinna.html#spinna-mask-generation-tab")
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
         self.setAutoFillBackground(True)
-        layout = QtWidgets.QGridLayout(self)
+        layout = QtWidgets.QHBoxLayout(self)
         self.setLayout(layout)
         self.preview = MaskPreview(self)
         self.window = window
@@ -469,36 +617,61 @@ class MaskGeneratorTab(lib.Dialog):
 
         # PREVIEW
         preview_box = QtWidgets.QGroupBox("Preview")
-        layout.addWidget(preview_box, 0, 0, 3, 1)
-        preview_grid = QtWidgets.QGridLayout(preview_box)
-        preview_grid.addWidget(lib.HelpButton(self.DOCS_URL), 0, 0)
-        preview_grid.addWidget(self.preview, 1, 0, 1, 3)
+        layout.addWidget(preview_box, 1)
+        preview_layout = QtWidgets.QVBoxLayout(preview_box)
+        preview_layout.addWidget(self.preview, 1)
 
-        # scalebar
-        self.scalebar_check = QtWidgets.QCheckBox("Show scale bar")
-        self.scalebar_check.setChecked(False)
-        self.scalebar_check.setEnabled(False)
-        self.scalebar_check.stateChanged.connect(self.preview.render_image)
-        preview_grid.addWidget(self.scalebar_check, 2, 0)
+        preview_bar = QtWidgets.QHBoxLayout()
+        preview_layout.addLayout(preview_bar)
+        self.cursor_info = QtWidgets.QLabel("")
+        self.cursor_info.setToolTip(
+            "Position and probability of the mask pixel under the cursor\n"
+            "(for a 3D mask without z-slicing: summed over z)."
+        )
+        preview_bar.addWidget(self.cursor_info, 1)
+        hint = QtWidgets.QLabel(
+            "Scroll to zoom · drag to pan · double-click to fit"
+        )
+        hint.setEnabled(False)  # dimmed
+        hint.setToolTip(
+            "With the preview focused (click it): arrow keys pan,\n"
+            "+/- zoom and 0 fits the whole mask."
+        )
+        preview_bar.addWidget(hint)
 
-        label = QtWidgets.QLabel("Scale bar length (nm):")
-        label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
-        preview_grid.addWidget(label, 2, 1)
-        self.scalebar_length = ignoreArrowsSpinBox()
-        self.scalebar_length.setEnabled(False)
-        self.scalebar_length.setRange(1, 20_000)
-        self.scalebar_length.setValue(1_000)
-        self.scalebar_length.valueChanged.connect(self.preview.render_image)
-        preview_grid.addWidget(self.scalebar_length, 2, 2)
+        self.fit_view_button = QtWidgets.QToolButton()
+        self.fit_view_button.setText("Fit")
+        _icon_only(
+            self.fit_view_button,
+            "fit-view",
+            "Show the whole mask (double-click the preview).",
+        )
+        self.fit_view_button.clicked.connect(self.preview.fit_view)
+        preview_bar.addWidget(self.fit_view_button)
+        self.save_view_button = QtWidgets.QToolButton()
+        self.save_view_button.setText("Save view")
+        _icon_only(
+            self.save_view_button,
+            "export-view",
+            "Save the current view as an image (.png or .tif).",
+        )
+        self.save_view_button.clicked.connect(self.preview.save_current_view)
+        preview_bar.addWidget(self.save_view_button)
+        for button in (self.fit_view_button, self.save_view_button):
+            button.setEnabled(False)
+        preview_bar.addWidget(lib.HelpButton(self.DOCS_URL))
+
+        controls = QtWidgets.QVBoxLayout()
+        layout.addLayout(controls, 0)
 
         # MASK PARAMETERS AND LOADING
         mask_box = QtWidgets.QGroupBox("Parameters")
-        mask_box.setFixedHeight(380)
-        layout.addWidget(mask_box, 0, 1)
+        controls.addWidget(mask_box)
         mask_layout = QtWidgets.QGridLayout(mask_box)
 
         # load molecules
         self.load_locs_button = QtWidgets.QPushButton("Load molecules")
+        self.load_locs_button.setIcon(theme.icon("open"))
         self.load_locs_button.setToolTip(
             "Load localizations/molecules for mask generation."
         )
@@ -525,20 +698,20 @@ class MaskGeneratorTab(lib.Dialog):
         mask_layout.addWidget(self.z_label, 1, 2)
 
         # mask pixel / voxel size
-        pixel_label = QtWidgets.QLabel("Mask pixel/voxel size (nm):")
+        pixel_label = QtWidgets.QLabel("Pixel/voxel size (nm):")
         pixel_label.setToolTip(
             "Size of the mask pixel/voxel in nm.\n"
             "Can be controlled in z axis separately for a 3D mask,\n"
             "see the anisotropic mask option above."
         )
         mask_layout.addWidget(pixel_label, 2, 0)
-        self.mask_binsize_xy = ignoreArrowsSpinBox()
+        self.mask_binsize_xy = QtWidgets.QSpinBox()
         self.mask_binsize_xy.setRange(1, 10_000)
         self.mask_binsize_xy.setSingleStep(1)
         self.mask_binsize_xy.setValue(50)
         self.mask_binsize_xy.valueChanged.connect(self.on_mask_binsize_changed)
         mask_layout.addWidget(self.mask_binsize_xy, 2, 1)
-        self.mask_binsize_z = ignoreArrowsSpinBox()
+        self.mask_binsize_z = QtWidgets.QSpinBox()
         self.mask_binsize_z.setRange(1, 10_000)
         self.mask_binsize_z.setSingleStep(1)
         self.mask_binsize_z.setValue(50)
@@ -553,13 +726,13 @@ class MaskGeneratorTab(lib.Dialog):
             "see the anisotropic mask option above."
         )
         mask_layout.addWidget(blur_label, 3, 0)
-        self.mask_blur_xy = ignoreArrowsSpinBox()
+        self.mask_blur_xy = QtWidgets.QSpinBox()
         self.mask_blur_xy.setRange(0, 10_000)
         self.mask_blur_xy.setSingleStep(1)
         self.mask_blur_xy.setValue(500)
         self.mask_blur_xy.valueChanged.connect(self.on_mask_blur_changed)
         mask_layout.addWidget(self.mask_blur_xy, 3, 1)
-        self.mask_blur_z = ignoreArrowsSpinBox()
+        self.mask_blur_z = QtWidgets.QSpinBox()
         self.mask_blur_z.setRange(0, 10_000)
         self.mask_blur_z.setSingleStep(1)
         self.mask_blur_z.setValue(500)
@@ -577,7 +750,7 @@ class MaskGeneratorTab(lib.Dialog):
             widget.setVisible(False)
 
         # ndimensions:
-        ndim_label = QtWidgets.QLabel("Mask dimensionality:")
+        ndim_label = QtWidgets.QLabel("Dimensionality:")
         ndim_label.setToolTip(
             "Choose between a 2D or 3D mask.\n"
             "Only available if 3D data is loaded."
@@ -601,6 +774,7 @@ class MaskGeneratorTab(lib.Dialog):
 
         # generate mask
         self.generate_mask_button = QtWidgets.QPushButton("Generate mask")
+        self.generate_mask_button.setIcon(theme.icon("mask"))
         self.generate_mask_button.setToolTip(
             "Generate mask based on loaded molecules and parameters."
         )
@@ -609,20 +783,30 @@ class MaskGeneratorTab(lib.Dialog):
         mask_layout.addWidget(self.generate_mask_button, 6, 0, 1, 3)
 
         # threshold
-        threshold_layout = QtWidgets.QHBoxLayout()
-        mask_layout.addLayout(threshold_layout, 7, 0, 1, 3)
         self.thresholding_check = QtWidgets.QCheckBox("Apply threshold")
         self.thresholding_check.setToolTip(
             "Set minimum probability cutoff in the mask?"
         )
         self.thresholding_check.setChecked(False)
         self.thresholding_check.stateChanged.connect(self.apply_threshold)
-        threshold_layout.addWidget(self.thresholding_check)
-        self.thresholding_value = ignoreArrowsDoubleSpinBox()
+        mask_layout.addWidget(self.thresholding_check, 7, 0)
+        self.thresholding_value = QtWidgets.QDoubleSpinBox()
         self.thresholding_value.setRange(0, 1)
         self.thresholding_value.setSingleStep(1e-8)
         self.thresholding_value.setDecimals(8)
-        threshold_layout.addWidget(self.thresholding_value)
+        mask_layout.addWidget(self.thresholding_value, 7, 1, 1, 2)
+
+        # save mask
+        self.save_mask_button = QtWidgets.QPushButton("Save mask")
+        self.save_mask_button.setIcon(theme.icon("save"))
+        self.save_mask_button.released.connect(self.save_mask)
+        self.save_mask_button.setEnabled(False)
+        mask_layout.addWidget(self.save_mask_button, 8, 0, 1, 3)
+
+        # DISPLAY
+        display_box = QtWidgets.QGroupBox("Display")
+        controls.addWidget(display_box)
+        display_layout = QtWidgets.QGridLayout(display_box)
 
         # z slicing of a 3D mask
         self.zslice_check = QtWidgets.QCheckBox("Show z-slice")
@@ -630,7 +814,7 @@ class MaskGeneratorTab(lib.Dialog):
         self.zslice_check.setChecked(False)
         self.zslice_check.stateChanged.connect(self.apply_zslice)
         self.zslice_check.setVisible(False)
-        mask_layout.addWidget(self.zslice_check, 8, 0)
+        display_layout.addWidget(self.zslice_check, 0, 0)
 
         self.zslice_slider = QtWidgets.QSlider(
             QtCore.Qt.Orientation.Horizontal
@@ -640,62 +824,31 @@ class MaskGeneratorTab(lib.Dialog):
         self.zslice_slider.setValue(0)
         self.zslice_slider.valueChanged.connect(self.apply_zslice)
         self.zslice_slider.setVisible(False)
-        mask_layout.addWidget(self.zslice_slider, 8, 1, 1, 2)
+        display_layout.addWidget(self.zslice_slider, 0, 1)
 
-        # save mask
-        self.save_mask_button = QtWidgets.QPushButton("Save mask")
-        self.save_mask_button.released.connect(self.save_mask)
-        self.save_mask_button.setEnabled(False)
-        mask_layout.addWidget(self.save_mask_button, 9, 0, 1, 3)
-
-        # PREVIEW NAVIGATION
-        navigation_box = QtWidgets.QGroupBox("Navigation")
-        layout.addWidget(navigation_box, 1, 1)
-        navigation_layout = QtWidgets.QGridLayout(navigation_box)
-
-        # Full FOV (reset)
-        full_fov_button = QtWidgets.QPushButton("Full FOV")
-        full_fov_button.setToolTip("Reset to full field of view.")
-        full_fov_button.released.connect(self.preview.on_mask_generated)
-        navigation_layout.addWidget(full_fov_button, 0, 0, 1, 2)
-
-        # Save current view
-        save_view_button = QtWidgets.QPushButton("Save current view")
-        save_view_button.setToolTip(
-            "Save the current view as an image (.png or .tif)."
+        # scalebar, its look shared with Localize
+        self.scalebar_options = ScaleBarOptions(
+            "SPINNA", "Print scale bar length (mask)", True, parent=self
         )
-        save_view_button.released.connect(self.preview.save_current_view)
-        navigation_layout.addWidget(save_view_button, 0, 2, 1, 2)
-
-        # Zoom in/out
-        zoom_in_button = QtWidgets.QPushButton("Zoom in")
-        zoom_in_button.released.connect(self.preview.zoom_in)
-        navigation_layout.addWidget(zoom_in_button, 1, 0, 1, 2)
-        zoom_out_button = QtWidgets.QPushButton("Zoom out")
-        zoom_out_button.released.connect(self.preview.zoom_out)
-        navigation_layout.addWidget(zoom_out_button, 1, 2, 1, 2)
-
-        # Padding (move viewport)
-        up_button = QtWidgets.QPushButton("Up")
-        up_button.setToolTip("Move current FOV up.")
-        up_button.setShortcut("Up")
-        up_button.released.connect(self.preview.up)
-        navigation_layout.addWidget(up_button, 2, 0)
-        down_button = QtWidgets.QPushButton("Down")
-        down_button.setToolTip("Move current FOV down.")
-        down_button.setShortcut("Down")
-        down_button.released.connect(self.preview.down)
-        navigation_layout.addWidget(down_button, 2, 1)
-        left_button = QtWidgets.QPushButton("Left")
-        left_button.setToolTip("Move current FOV left.")
-        left_button.setShortcut("Left")
-        left_button.released.connect(self.preview.left)
-        navigation_layout.addWidget(left_button, 2, 2)
-        right_button = QtWidgets.QPushButton("Right")
-        right_button.setToolTip("Move current FOV right.")
-        right_button.setShortcut("Right")
-        right_button.released.connect(self.preview.right)
-        navigation_layout.addWidget(right_button, 2, 3)
+        self.scalebar_options.changed.connect(self.preview.update)
+        self.scalebar_check = QtWidgets.QCheckBox("Scale bar (nm):")
+        self.scalebar_check.setChecked(False)
+        self.scalebar_check.setEnabled(False)
+        self.scalebar_check.stateChanged.connect(
+            lambda _: self.preview.update()
+        )
+        display_layout.addWidget(self.scalebar_check, 1, 0)
+        self.scalebar_length = QtWidgets.QSpinBox()
+        self.scalebar_length.setEnabled(False)
+        self.scalebar_length.setRange(1, 20_000)
+        self.scalebar_length.setValue(1_000)
+        self.scalebar_length.valueChanged.connect(
+            lambda _: self.preview.update()
+        )
+        scalebar_row = QtWidgets.QHBoxLayout()
+        scalebar_row.addWidget(self.scalebar_length, 1)
+        scalebar_row.addWidget(self.scalebar_options.settings_button(self))
+        display_layout.addLayout(scalebar_row, 1, 1)
 
         self.fig = plt.Figure(
             figsize=MASK_LEGEND_FIGSIZE,
@@ -705,10 +858,6 @@ class MaskGeneratorTab(lib.Dialog):
         self.fig.patch.set_alpha(0)  # set transparent background
         self.ax_mask_legend = self.fig.add_subplot(111)
         self.legend = FigureCanvas(self.fig)
-        self.legend.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Expanding,
-            QtWidgets.QSizePolicy.Policy.Expanding,
-        )
         self.legend.setMinimumSize(
             QtCore.QSize(
                 int(MASK_LEGEND_FIGSIZE[0] * MASK_LEGEND_DPI),
@@ -716,69 +865,79 @@ class MaskGeneratorTab(lib.Dialog):
             )
         )
         self.legend.setToolTip("Displays probabilities per mask pixel/voxel.")
-        navigation_layout.addWidget(self.legend, 4, 0, 1, 4)
-
-        self.navigation_buttons = [
-            full_fov_button,
-            zoom_in_button,
-            zoom_out_button,
-            up_button,
-            down_button,
-            left_button,
-            right_button,
-            save_view_button,
-        ]
-        for button in self.navigation_buttons:
-            button.setEnabled(False)
+        display_layout.addWidget(self.legend, 2, 0, 1, 2)
 
         # MASK INFORMATION
         mask_info_box = QtWidgets.QGroupBox("Mask information")
-        mask_info_box.setFixedHeight(80)
-        layout.addWidget(mask_info_box, 2, 1)
-        mask_info_layout = QtWidgets.QHBoxLayout(mask_info_box)
-        self.mask_info_display1 = QtWidgets.QLabel(
-            "Area (\u03bcm\u00b2):\n" "Dimensions:"
-        )
-        self.mask_info_display1.setToolTip(
+        mask_info_box.setToolTip(
             "Mask area/volume above Otsu threshold;\n"
             "Number of pixels/voxels per dimension"
         )
-        self.mask_info_display1.setAlignment(
-            QtCore.Qt.AlignmentFlag.AlignRight
-        )
-        # make sure that the dash symbols are aligned
-        self.mask_info_display1.setFixedWidth(
-            self.mask_info_display1.fontMetrics().horizontalAdvance(
-                f"{' '*MASK_INFO_OFFSET}Volume (\u03bcm\u00b3):"
-            )
-        )
-        self.mask_info_display2 = QtWidgets.QLabel("-\n-")
-        self.mask_info_display2.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
-        mask_info_layout.addWidget(self.mask_info_display1)
-        mask_info_layout.addWidget(self.mask_info_display2)
+        controls.addWidget(mask_info_box)
+        mask_info_layout = QtWidgets.QFormLayout(mask_info_box)
+        self.mask_area_label = QtWidgets.QLabel("Area (μm²):")
+        self.mask_area_value = QtWidgets.QLabel("-")
+        mask_info_layout.addRow(self.mask_area_label, self.mask_area_value)
+        self.mask_dims_value = QtWidgets.QLabel("-")
+        mask_info_layout.addRow("Dimensions:", self.mask_dims_value)
+
+        controls.addStretch(1)
 
     def load_locs(self) -> None:
         """Load localizations / molecules for mask generation."""
-        # get localizations file
-        self.locs_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Load molecules for mask generation",
             directory=self.window.pwd,
             filter="*.hdf5",
         )
-        if self.locs_path:
-            self.window.pwd = os.path.dirname(self.locs_path)
-            self.mask_generator = spinna.MaskGenerator(self.locs_path)
-            self.mask_ndim.clear()
-            if "z" in self.mask_generator.locs.columns:
-                self.mask_ndim.addItems(["2D", "3D"])
-            else:
-                self.mask_ndim.addItems(["2D"])
-            self.generate_mask_button.setEnabled(True)
-            self.save_mask_button.setEnabled(True)
-            self.load_locs_button.setText(
-                "Molecules loaded, ready for mask generation"
+        if not path:  # canceled: keep the loaded molecules
+            return
+
+        self.window.pwd = os.path.dirname(path)
+        self.locs_path = path
+        try:
+            # molecules localized before Picasso 1.0 are in camera pixels
+            # and may not record the pixel size that converts them to nm
+            mask_generator = lib_qt.load_or_ask_pixelsize(
+                self, spinna.MaskGenerator, path
             )
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
+            return
+        if mask_generator is None:  # the pixel size prompt was canceled
+            return
+        self.mask_generator = mask_generator
+        self.clear_mask()
+        self.mask_ndim.clear()
+        if "z" in self.mask_generator.locs.columns:
+            self.mask_ndim.addItems(["2D", "3D"])
+        else:
+            self.mask_ndim.addItems(["2D"])
+        self.generate_mask_button.setEnabled(True)
+        theme.set_button_state(self.load_locs_button, "ok")
+        self.load_locs_button.setToolTip(
+            f"Loaded: {path}\nClick to load other molecules."
+        )
+
+    def clear_mask(self) -> None:
+        """Discard the generated mask, e.g., when other molecules are
+        loaded."""
+        self.mask = None
+        self.thresholding_check.setChecked(False)
+        self.preview.clear()
+        self.ax_mask_legend.cla()
+        self.legend.draw()
+        self.mask_area_value.setText("-")
+        self.mask_dims_value.setText("-")
+        for widget in (
+            self.save_mask_button,
+            self.fit_view_button,
+            self.save_view_button,
+            self.scalebar_check,
+            self.scalebar_length,
+        ):
+            widget.setEnabled(False)
 
     def generate_mask(self) -> None:
         """Generate a mask with the currently loaded settings."""
@@ -797,9 +956,14 @@ class MaskGeneratorTab(lib.Dialog):
                 self.mask_generator.set_sigma((sigma_xy, sigma_z))
             self.mask_generator.ndim = ndim
             mode = ["loc_den", "binary"][self.mask_type.currentIndex()]
-            status = lib.StatusDialog("Generating mask...", self.preview)
-            self.mask_generator.generate_mask(apply_thresh=False, mode=mode)
-            status.close()
+            mask_generator = self.mask_generator
+            lib.run_with_status(
+                lambda: mask_generator.generate_mask(
+                    apply_thresh=False, mode=mode
+                ),
+                "Generating mask...",
+                self.preview,
+            )
             self.mask = deepcopy(self.mask_generator.mask)
             # if 3D mask, set z-slice slider range
             if self.mask.ndim == 3:
@@ -808,13 +972,24 @@ class MaskGeneratorTab(lib.Dialog):
             # show the mask
             self.preview.on_mask_generated()
             self.update_mask_info()
-            # set threshold to otsu threhold
+            # cap the threshold below the densest pixel/voxel, so that a
+            # thresholded mask is never empty; 8 decimals are shown
+            peak = float(self.mask_generator.image.max())
+            cap = np.floor(peak * 1e8) / 1e8
+            if cap >= peak:
+                cap -= 1e-8
+            self.thresholding_value.setMaximum(max(cap, 0.0))
+            # set threshold to otsu threshold
             self.thresholding_check.setChecked(False)
             self.thresholding_value.setValue(self.mask_generator.thresh)
-            self.scalebar_check.setEnabled(True)
-            self.scalebar_length.setEnabled(True)
-            for button in self.navigation_buttons:
-                button.setEnabled(True)
+            for widget in (
+                self.save_mask_button,
+                self.fit_view_button,
+                self.save_view_button,
+                self.scalebar_check,
+                self.scalebar_length,
+            ):
+                widget.setEnabled(True)
 
     def apply_threshold(self, state: int) -> None:
         """Apply the threshold to the density map."""
@@ -870,8 +1045,10 @@ class MaskGeneratorTab(lib.Dialog):
                     )
                     if reply == QtWidgets.QMessageBox.StandardButton.Yes:
                         for z in range(self.mask.shape[2]):
+                            # a copy: the slice is a view of the mask;
+                            # empty slices stay black
                             image = self.mask[:, :, z]
-                            image /= image.max()
+                            image = image / (image.max() or 1)
                             Image.fromarray(
                                 np.round(255 * image).astype("uint8")
                             ).save(os.path.splitext(path)[0] + f"_z{z}.png")
@@ -884,8 +1061,9 @@ class MaskGeneratorTab(lib.Dialog):
         area_str, area = self.get_mask_area()
         dimensions = self.get_mask_dimensions()
 
-        self.mask_info_display1.setText(f"{area_str}\n Dimensions:")
-        self.mask_info_display2.setText(f"{area}\n{dimensions}")
+        self.mask_area_label.setText(area_str)
+        self.mask_area_value.setText(str(area))
+        self.mask_dims_value.setText(dimensions)
 
     def get_mask_area(self) -> tuple[str, float]:
         """Find the string with mask area/volume."""
@@ -966,14 +1144,12 @@ class MaskGeneratorTab(lib.Dialog):
                 blur.setValue(value)
                 blur.blockSignals(False)
 
-    def on_preview_updated(
-        self, image: lib.FloatArray2D | lib.FloatArray3D
-    ) -> None:
-        """Update the legend according to the current field of view.
+    def on_preview_updated(self, image: lib.FloatArray2D) -> None:
+        """Update the legend according to the displayed mask.
 
         Parameters
         ----------
-        image : lib.FloatArray2D | lib.FloatArray3D
+        image : lib.FloatArray2D
             Currently shown image of the mask. Values give the
             probability mass function for finding a molecule in the
             pixel/voxel.
@@ -984,12 +1160,12 @@ class MaskGeneratorTab(lib.Dialog):
         self.ax_mask_legend.cla()
         self.ax_mask_legend.imshow(gradient, cmap="magma")
         self.ax_mask_legend.set_yticks([])
-        self.ax_mask_legend.set_xticks(np.linspace(0, 15, 5))
+        self.ax_mask_legend.set_xticks(np.linspace(0, 15, 3))
         self.ax_mask_legend.set_xticklabels(
-            ["0.00E+0"]
+            ["0"]
             + [
                 f"{Decimal(str(_)):.2E}"
-                for _ in np.linspace(0, max_value, 5)[1:]
+                for _ in np.linspace(0, max_value, 3)[1:]
             ]
         )
         self.legend.draw()
@@ -1092,6 +1268,10 @@ class StructurePreview(QtWidgets.QLabel):
         self.factor = factor
         return coords
 
+    def rotation(self) -> Rotation:
+        """Rotation of the displayed structure."""
+        return Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+
     def rotate(self, coords: list[lib.FloatArray2D]) -> list[lib.FloatArray2D]:
         """Rotate coordinates of each molecular target species.
 
@@ -1106,7 +1286,7 @@ class StructurePreview(QtWidgets.QLabel):
         coords_rot : list of lib.FloatArray2D
             Rotated coordinates.
         """
-        rot = Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+        rot = self.rotation()
         coords_rot = [rot.apply(_) for _ in coords]
         return coords_rot
 
@@ -1245,24 +1425,25 @@ class StructurePreview(QtWidgets.QLabel):
         ):
             return image
 
-        # draw scalebar
-        painter = QtGui.QPainter(image)
-        length = int(self.structure_tab.scalebar_length.value() * self.factor)
-        height = 10
-        painter.setBrush(QtGui.QBrush(QtGui.QColor("white")))
-        x = STRUCTURE_PREVIEW_SIZE - length - 35
-        y = STRUCTURE_PREVIEW_SIZE - height - 20
-        painter.drawRect(x, y, length, height)
-        painter.end()
-        return image
+        # the preview shows STRUCTURE_PREVIEW_SIZE / factor nm
+        size_nm = STRUCTURE_PREVIEW_SIZE / self.factor
+        return render.draw_scalebar(
+            image=image,
+            viewport=((0, 0), (size_nm, size_nm)),
+            scalebar_length_nm=self.structure_tab.scalebar_length.value(),
+            **self.structure_tab.scalebar_options.draw_kwargs(),
+        )
 
     def draw_rotation(self, image: QtGui.QImage) -> QtGui.QImage:
         """Draw a small 3 axes icon that rotates with the molecular,
         targets displayed in the bottom left corner."""
+        # the icon shows the rotation of the structure, which is drawn
+        # with the y axis pointing up
         return render.draw_rotation(
             image=image,
-            ang=(self.angx, self.angy, self.angz),
+            ang=self.rotation(),
             axis_center=(-60, 50),
+            y_up=True,
         )
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -1321,7 +1502,7 @@ class StructurePreview(QtWidgets.QLabel):
         x /= self.factor
         y /= -self.factor
 
-        rot = Rotation.from_euler("zyx", (self.angz, self.angy, self.angx))
+        rot = self.rotation()
         x, y, z = np.around(rot.apply([x, y, 0], inverse=True), 4)
 
         # add the widgets
@@ -1335,11 +1516,11 @@ class StructurePreview(QtWidgets.QLabel):
         ]
         for widget in widgets:
             name = widget.objectName()
-            if name == f"x{self.structure_tab.n_mol_tar-1}":
+            if name == f"x{self.structure_tab.n_mol_tar - 1}":
                 widget.setValue(x)
-            elif name == f"y{self.structure_tab.n_mol_tar-1}":
+            elif name == f"y{self.structure_tab.n_mol_tar - 1}":
                 widget.setValue(y)
-            elif name == f"z{self.structure_tab.n_mol_tar-1}":
+            elif name == f"z{self.structure_tab.n_mol_tar - 1}":
                 widget.setValue(z)
         self.update_scene()
 
@@ -1391,9 +1572,7 @@ class StructuresTab(lib.Dialog):
         Checkbox for showing/hiding scalebar.
     """
 
-    DOCS_URL = (
-        "https://picassosr.readthedocs.io/en/latest/spinna.html#structures-tab"
-    )
+    DOCS_URL = docs_url("spinna.html#spinna-structures-tab")
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
@@ -1411,53 +1590,75 @@ class StructuresTab(lib.Dialog):
         self._rebuilding_mol_tar = False
 
         # PREVIEW
+        # the preview box hugs the fixed-size canvas; the spare width
+        # goes to the structure/target boxes on the right
         preview_box = QtWidgets.QGroupBox("Preview")
+        preview_box.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Maximum,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         layout.addWidget(preview_box, 0, 0, 2, 1)
-        preview_layout = QtWidgets.QGridLayout(preview_box)
-        preview_layout.addWidget(lib.HelpButton(self.DOCS_URL), 0, 0)
+        preview_layout = QtWidgets.QVBoxLayout(preview_box)
         self.preview = StructurePreview(self)
-        preview_layout.addWidget(self.preview, 1, 0, 1, 4)
+        preview_layout.addWidget(self.preview)
 
         # show legend and scalebar
         self.show_legend_check = QtWidgets.QCheckBox("Show legend")
         self.show_legend_check.setToolTip("Show molecular targets' names?")
         self.show_legend_check.setChecked(True)
         self.show_legend_check.stateChanged.connect(self.update_preview)
-        preview_layout.addWidget(self.show_legend_check, 2, 0)
 
         self.show_scalebar_check = QtWidgets.QCheckBox("Show scale bar")
         self.show_scalebar_check.setChecked(True)
         self.show_scalebar_check.stateChanged.connect(self.update_preview)
-        preview_layout.addWidget(self.show_scalebar_check, 2, 1)
+        # the look of the scale bar is shared with Localize
+        self.scalebar_options = ScaleBarOptions(
+            "SPINNA", "Print scale bar length (structures)", False, parent=self
+        )
+        self.scalebar_options.changed.connect(self.update_preview)
 
         length_label = QtWidgets.QLabel("Length (nm):")
         length_label.setToolTip("Scale bar length.")
-        length_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
-        preview_layout.addWidget(length_label, 2, 2)
         self.scalebar_length = QtWidgets.QDoubleSpinBox()
         self.scalebar_length.setDecimals(1)
         self.scalebar_length.setValue(1.0)
         self.scalebar_length.setRange(0.1, 100)
         self.scalebar_length.setSingleStep(0.1)
         self.scalebar_length.valueChanged.connect(self.update_preview)
-        preview_layout.addWidget(self.scalebar_length, 2, 3)
+
+        display_row = QtWidgets.QHBoxLayout()
+        display_row.addWidget(self.show_legend_check)
+        display_row.addSpacing(12)
+        display_row.addWidget(self.show_scalebar_check)
+        display_row.addWidget(self.scalebar_options.settings_button(self))
+        display_row.addStretch()
+        display_row.addWidget(length_label)
+        display_row.addWidget(self.scalebar_length)
+        preview_layout.addLayout(display_row)
 
         reset_rot_button = QtWidgets.QPushButton("Reset rotation")
+        reset_rot_button.setIcon(theme.icon("reload"))
         reset_rot_button.setToolTip("Reset rotation angles to 0.")
         reset_rot_button.released.connect(partial(self.update_preview, True))
-        preview_layout.addWidget(reset_rot_button, 3, 0, 1, 2)
 
         save_view_button = QtWidgets.QPushButton("Save view")
+        save_view_button.setIcon(theme.icon("export-view"))
         save_view_button.setToolTip("Save current view as an image.")
         save_view_button.released.connect(self.save_preview)
-        preview_layout.addWidget(save_view_button, 3, 2, 1, 2)
+
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addWidget(lib.HelpButton(self.DOCS_URL))
+        button_row.addWidget(reset_rot_button, 1)
+        button_row.addWidget(save_view_button, 1)
+        preview_layout.addLayout(button_row)
+        preview_layout.addStretch()
 
         # STRUCTURES SUMMARY
         self.structures_box = lib.ScrollableGroupBox("Structures summary")
-        self.structures_box.setFixedHeight(250)
         layout.addWidget(self.structures_box, 0, 1)
 
         add_structure_button = QtWidgets.QPushButton("Add a new structure")
+        add_structure_button.setIcon(theme.icon("add"))
         add_structure_button.setToolTip("Create a new structure.")
         add_structure_button.released.connect(self.add_structure)
         self.structures_box.layout().addWidget(
@@ -1469,6 +1670,7 @@ class StructuresTab(lib.Dialog):
         )
 
         save_structures_button = QtWidgets.QPushButton("Save all structures")
+        save_structures_button.setIcon(theme.icon("save"))
         save_structures_button.setToolTip(
             "Save all designed structures in a .yaml format."
         )
@@ -1476,6 +1678,7 @@ class StructuresTab(lib.Dialog):
         self.structures_box.layout().addWidget(save_structures_button, 2, 0)
 
         load_structures_button = QtWidgets.QPushButton("Load structures")
+        load_structures_button.setIcon(theme.icon("open"))
         load_structures_button.setToolTip(
             "Load existing structures from a .yaml file."
         )
@@ -1484,8 +1687,10 @@ class StructuresTab(lib.Dialog):
 
         # MOLECULAR TARGETS IN THE CURRENT STRCTURE
         self.mol_tar_box = lib.ScrollableGroupBox("Molecular targets")
-        self.mol_tar_box.setFixedHeight(446)
         layout.addWidget(self.mol_tar_box, 1, 1)
+        layout.setColumnStretch(1, 1)
+        layout.setRowStretch(0, 1)
+        layout.setRowStretch(1, 2)
 
         label1 = QtWidgets.QLabel("Mol. target")
         label1.setToolTip("Name of each of the molecular target added.")
@@ -1504,6 +1709,7 @@ class StructuresTab(lib.Dialog):
         self.mol_tar_box.add_widget(label5, 0, 4)
 
         add_mol_tar_button = QtWidgets.QPushButton("Add a molecular target")
+        add_mol_tar_button.setIcon(theme.icon("add"))
         add_mol_tar_button.setToolTip(
             "Add a new molecular target to the current structure."
         )
@@ -1563,6 +1769,7 @@ class StructuresTab(lib.Dialog):
             self.structures_box.add_widget(structure_button, row_count, 0)
 
             delete_button = QtWidgets.QPushButton("Delete")
+            delete_button.setIcon(theme.icon("delete"))
             delete_button.released.connect(
                 partial(self.on_structure_deleted, title)
             )
@@ -1649,28 +1856,30 @@ class StructuresTab(lib.Dialog):
         )
         if path:
             self.window.pwd = os.path.dirname(path)
-            with open(path, "r") as file:
-                try:
-                    info = list(yaml.load_all(file, Loader=yaml.FullLoader))
-                except TypeError:
-                    raise TypeError(
-                        "Incorrect file. Please choose a file that was created"
-                        " by SPINNA."
-                    )
-            if "Structure title" not in info[0]:
-                raise TypeError(
-                    "Incorrect file. Please choose a file that was created"
-                    " by SPINNA."
+            try:
+                structures, _ = io.load_structures(path)
+            except SPINNA_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
+            titles = [structure.title for structure in self.structures]
+            self.structures.extend(structures)
+            # structures are selected and deleted by their titles, so
+            # only the first of several with one title can be edited
+            duplicates = []
+            for structure in structures:
+                if structure.title in titles:
+                    if structure.title not in duplicates:
+                        duplicates.append(structure.title)
+                titles.append(structure.title)
+            if duplicates:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Duplicate structure titles",
+                    "More than one structure is titled "
+                    f"{', '.join(duplicates)}. Only the first one of each "
+                    "title can be selected, edited or deleted; rename the "
+                    "others in the file to tell them apart.",
                 )
-            # continue if the correct file is loaded
-            for m_info in info:
-                structure = spinna.Structure(m_info["Structure title"])
-                for target in m_info["Molecular targets"]:
-                    x = m_info[f"{target}_x"]
-                    y = m_info[f"{target}_y"]
-                    z = m_info[f"{target}_z"]
-                    structure.define_coordinates(target, x, y, z)
-                self.structures.append(structure)
 
             self.current_structure = self.structures[0].title
             self.update_structure_box()
@@ -1722,6 +1931,7 @@ class StructuresTab(lib.Dialog):
         delete_button = QtWidgets.QPushButton(
             "x", objectName=f"del{self.n_mol_tar}"
         )
+        _icon_only(delete_button, "delete", "Delete")
         delete_button.released.connect(
             partial(self.delete_molecular_target, delete_button.objectName())
         )
@@ -1750,17 +1960,20 @@ class StructuresTab(lib.Dialog):
             if widget.objectName():  # skip labels
                 base, num = split_name(widget.objectName())
                 if num == row:  # delete the widget if the same row
+                    # removing it from the layout alone leaves it drawn
+                    # in the box
                     self.mol_tar_box.content_layout.removeWidget(widget)
-                    del widget
+                    widget.setParent(None)
+                    widget.deleteLater()
                 elif num > row:  # if the widget below, lower the object name
-                    widget.setObjectName(f"{base}{num-1}")
+                    widget.setObjectName(f"{base}{num - 1}")
                     # if this is delete button, connect it to a new function
                     if base == "del":
-                        widget.disconnect()
+                        widget.released.disconnect()
                         widget.released.connect(
                             partial(
                                 self.delete_molecular_target,
-                                f"del{num-1}",
+                                f"del{num - 1}",
                             )
                         )
         self.n_mol_tar -= 1
@@ -1815,6 +2028,7 @@ class StructuresTab(lib.Dialog):
                     delete_button = QtWidgets.QPushButton(
                         "x", objectName=f"del{self.n_mol_tar}"
                     )
+                    _icon_only(delete_button, "delete", "Delete")
                     delete_button.released.connect(
                         partial(
                             self.delete_molecular_target,
@@ -1842,7 +2056,11 @@ class StructuresTab(lib.Dialog):
         )
         if path:
             self.window.pwd = os.path.dirname(path)
-            self.preview.qimage.save(path)
+            # with the text sizes exports always had
+            with theme.unscaled_text():
+                self.preview.render()
+                self.preview.qimage.save(path)
+            self.preview.render()
 
 
 class GenerateSearchSpaceDialog(lib.Dialog):
@@ -2037,6 +2255,7 @@ class CompareModelsDialog(lib.Dialog):
         self.models_box.setMinimumHeight(250)
         layout.addWidget(self.models_box)
         add_model_button = QtWidgets.QPushButton("Add a model")
+        add_model_button.setIcon(theme.icon("add"))
         add_model_button.setToolTip("Add a new model (list of structures).")
         add_model_button.setStyleSheet("font-weight : bold")
         add_model_button.released.connect(self.on_add_model)
@@ -2104,7 +2323,11 @@ class CompareModelsDialog(lib.Dialog):
             return
         self.sim_tab.window.pwd = os.path.dirname(paths[0])
         for path in paths:
-            structures, targets = spinna.load_structures(path)
+            try:
+                structures, targets = io.load_structures(path)
+            except SPINNA_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
             # check that the loaded targets match the exp. data's targets
             if not set(targets) == set(self.sim_tab.targets):
                 QtWidgets.QMessageBox.warning(
@@ -2121,6 +2344,7 @@ class CompareModelsDialog(lib.Dialog):
             model_button = QtWidgets.QPushButton(
                 os.path.splitext(os.path.basename(path))[0]
             )
+            model_button.setToolTip(f"{path}\nClick to remove this model.")
             model_button.released.connect(partial(self.on_model_clicked, path))
             self.models_box.add_widget(
                 model_button, self.models_box.content_layout.rowCount(), 0
@@ -2367,7 +2591,149 @@ class FitLEDialog(lib.Dialog):
                 "Choose folder to save scores",
                 os.path.dirname(sim_tab.structures_path or ""),
             )
+            # no folder, no fit, as in Compare models
+            if not savedir:
+                accepted = False
         return distances, label_unc, savedir, accepted
+
+
+def _batch_column_reference() -> list[tuple[str, list[tuple[str, str]]]]:
+    """Columns of a batch analysis parameters file, parsed from the
+    docstring of ``picasso.spinna.batch_analysis`` so that the GUI shows
+    the same reference as ``picasso spinna --columns``.
+
+    Returns
+    -------
+    groups : list of (str, list of (str, str))
+        Title of each group of columns and its ``(column, description)``
+        pairs.
+    """
+    groups: list[tuple[str, list[tuple[str, str]]]] = [("Required", [])]
+    titles = {
+        "For a homogeneous": "Homogeneous distribution (no masks)",
+        "For a heterogeneous": "Heterogeneous distribution (masks)",
+        "Optional columns": "Optional",
+    }
+    doc = inspect.getdoc(spinna.batch_analysis)
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("The result files") or stripped == "Parameters":
+            break
+        title = next(
+            (t for k, t in titles.items() if line.startswith(k)), None
+        )
+        if title is not None:
+            groups.append((title, []))
+        elif line.startswith("- ") and " : " in line:
+            name, description = line[2:].split(" : ", 1)
+            name = name.replace('"', "").strip()
+            groups[-1][1].append((name, description.strip()))
+        elif line.startswith("    ") and groups[-1][1] and stripped:
+            name, description = groups[-1][1][-1]
+            groups[-1][1][-1] = (name, f"{description} {stripped}")
+        elif not stripped and groups[-1][1]:
+            # a blank line ends the description of the last column
+            groups[-1][1].append(("", ""))
+    return [(t, [c for c in cols if c[0]]) for t, cols in groups if cols]
+
+
+class BatchAnalysisDialog(lib.Dialog):
+    """Help with SPINNA batch analysis: the columns of the parameters
+    file, a template from the current settings and running the file.
+
+    ...
+
+    Attributes
+    ----------
+    reference : QtWidgets.QTextBrowser
+        Column reference of the parameters file.
+    run_requested : bool
+        True if the user clicked *Run...*.
+    """
+
+    def __init__(self, sim_tab: SimulationsTab) -> None:
+        super().__init__(sim_tab)
+        self.sim_tab = sim_tab
+        self.run_requested = False
+        self.setWindowTitle("Batch analysis")
+        self.resize(720, 560)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        intro = QtWidgets.QLabel(
+            "Each row of the parameters file (.csv) is one SPINNA run."
+            " Save a template from the current settings, then add or"
+            " edit rows, for example, in a spreadsheet editor. The"
+            " results are saved in a new folder next to the file. Bootstrap"
+            " and multiprocessing are taken from the Simulate tab."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.reference = QtWidgets.QTextBrowser()
+        self.reference.setOpenLinks(False)
+        self.reference.setHtml(self.reference_html(sim_tab.targets))
+        layout.addWidget(self.reference)
+
+        buttons = QtWidgets.QHBoxLayout()
+        layout.addLayout(buttons)
+        template_button = QtWidgets.QPushButton("Save template...")
+        template_button.setIcon(theme.icon("save"))
+        template_button.setToolTip(
+            "Save a parameters file with one row from the current"
+            " settings\nof the Simulate tab (structures, data, masks,"
+            " search space\nand plot settings)."
+        )
+        template_button.released.connect(sim_tab.save_batch_template)
+        buttons.addWidget(template_button)
+        help_button = QtWidgets.QPushButton("Documentation")
+        help_button.setIcon(theme.icon("help"))
+        help_button.released.connect(
+            lambda: QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl(docs_url("spinna.html#spinna-batch-columns"))
+            )
+        )
+        buttons.addWidget(help_button)
+        buttons.addStretch()
+        run_button = QtWidgets.QPushButton("Run...")
+        run_button.setIcon(theme.icon("fit"))
+        run_button.setToolTip("Choose a parameters file (.csv) and run it.")
+        run_button.released.connect(self.on_run)
+        buttons.addWidget(run_button)
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.released.connect(self.reject)
+        buttons.addWidget(close_button)
+
+    @staticmethod
+    def reference_html(targets: list[str]) -> str:
+        """Column reference as HTML; TARGET is explained with the names
+        of the loaded ``targets``."""
+        if targets:
+            examples = ", ".join(f"<code>exp_data_{t}</code>" for t in targets)
+            note = f"For the loaded structures: {examples}."
+        else:
+            note = "For example, <code>exp_data_EGFR</code>."
+        parts = [
+            "<p><code>TARGET</code> stands for the name of each molecular"
+            f" target. {note} Paths can be relative to the folder of the"
+            " .csv file.</p>"
+        ]
+        for title, columns in _batch_column_reference():
+            parts.append(f"<h4>{html.escape(title)}</h4>")
+            parts.append('<table cellspacing="0" cellpadding="3">')
+            for name, description in columns:
+                text = html.escape(description)
+                text = re.sub(r"``(.+?)``", r"<code>\1</code>", text)
+                parts.append(
+                    '<tr><td valign="top" style="white-space:nowrap">'
+                    f"<b>{html.escape(name)}</b></td><td>{text}</td></tr>"
+                )
+            parts.append("</table>")
+        return "".join(parts)
+
+    def on_run(self) -> None:
+        """Close the dialog and run a parameters file."""
+        self.run_requested = True
+        self.accept()
 
 
 class OptionalSettingsDialog(lib.Dialog):
@@ -2377,8 +2743,8 @@ class OptionalSettingsDialog(lib.Dialog):
 
     Attributes
     ----------
-    asynch_check : QtWidgets.QCheckBox
-        Checkbox for using multiprocessing.
+    parallel_check : QtWidgets.QCheckBox
+        Checkbox for fitting in a pool of worker processes.
     auto_nn_check : QtWidgets.QCheckBox
         Checkbox for auto setting the number of neighbors to consider
         at fitting.
@@ -2432,14 +2798,14 @@ class OptionalSettingsDialog(lib.Dialog):
         self.fitting_mode.setCurrentIndex(0)
         layout.addWidget(self.fitting_mode)
 
-        # use multiprocessing (parallel processing)
-        self.asynch_check = QtWidgets.QCheckBox("Use multiprocessing")
-        self.asynch_check.setToolTip(
+        # score the candidates in a pool of worker processes
+        self.parallel_check = QtWidgets.QCheckBox("Use multiprocessing")
+        self.parallel_check.setToolTip(
             "Run simulations in parallel using multiple CPU cores?\n"
             "Not used for Bayesian optimization (single-threaded only)."
         )
-        self.asynch_check.setChecked(True)
-        layout.addWidget(self.asynch_check)
+        self.parallel_check.setChecked(True)
+        layout.addWidget(self.parallel_check)
 
         # numbers of neighbors to consider at fitting
         self.auto_nn_check = QtWidgets.QCheckBox(
@@ -2561,6 +2927,7 @@ class NNDPlotSettingsDialog(lib.Dialog):
 
         # update (run a simulation)
         update_button = QtWidgets.QPushButton("Update plot(s)")
+        update_button.setIcon(theme.icon("reload"))
         update_button.setToolTip(
             "Update the nearest neighbors distance plot(s)."
         )
@@ -2755,7 +3122,7 @@ class NNDPlotSettingsDialog(lib.Dialog):
             color.editingFinished.connect(self.check_color_labels)
             n_label = QtWidgets.QLabel(f"{i}th NN:")
             n_label.setToolTip(
-                f"Color for the {i}th nearest neighbors distance " "histogram."
+                f"Color for the {i}th nearest neighbors distance histogram."
             )
             const_layout.addRow(n_label, color)
             self.colors.append(color)
@@ -2821,6 +3188,10 @@ class NNDPlotSettingsDialog(lib.Dialog):
     def update_plots(self) -> None:
         """Run a single simulation (if data loaded) or update the plots
         of the experimental NNDs only."""
+        # keep the requested rehistogramming for after the settings
+        # are corrected
+        if not self.extract_params():  # a warning was shown
+            return
         plot = not (self.rehist_exp or self.rehist_sim)
         if self.rehist_exp:
             self.sim_tab.hist_and_plot_exp_nnds()
@@ -2942,6 +3313,24 @@ class NNDPlotSettingsDialog(lib.Dialog):
         self.rehist_sim = True
 
 
+def _mark_loaded(
+    buttons: list[QtWidgets.QPushButton], name: str, target: str, path: str
+) -> None:
+    """Show on the button called ``name`` among ``buttons`` that the data
+    of ``target`` (molecules or a mask) are loaded from ``path``."""
+    for button in buttons:
+        if button.objectName() == name:
+            theme.set_button_state(button, "ok")
+            button.setText(f"{target} loaded")
+            _show_loaded_path(button, path)
+            break
+
+
+def _show_loaded_path(button: QtWidgets.QPushButton, path: str) -> None:
+    """Show the loaded file ``path`` in the tooltip of ``button``."""
+    button.setToolTip(f"Loaded: {path}\nClick to load another file.")
+
+
 class SimulationsTab(lib.Dialog):
     """Tab for running simulations and finding the proportions of
     structure in the experimental data.
@@ -2999,6 +3388,9 @@ class SimulationsTab(lib.Dialog):
         Buttons for loading experimental data for each target.
     load_mask_buttons : list of QtWidgets.QPushButton
         Buttons for loading masks for each target.
+    load_search_space_button : QtWidgets.QPushButton
+        Button for loading the search space; its tooltip shows the
+        loaded file.
     load_structures_button : QtWidgets.QPushButton
         Button for loading structures.
     mask_button : QtWidgets.QPushButton
@@ -3018,9 +3410,12 @@ class SimulationsTab(lib.Dialog):
     N_structures_fit : dict
         Number of structures to be simulated for each target when
         fitting.
-    nnd_ax, nnd_fig, nnd_canvas: matplotlib objects
-        Axes, Figure and FigureCanvas for displaying the nearest
-        neighbors distances histograms.
+    nnd_ax : matplotlib.axes.Axes
+        Axes displaying the nearest neighbors distances histograms.
+    nnd_fig : matplotlib.figure.Figure
+        Figure holding ``nnd_ax``.
+    nnd_canvas : FigureCanvas
+        Canvas displaying ``nnd_fig``.
     nnd_hist_data_exp, nnd_hist_data_sim : list of dicts
         Histogram data for the nearest neighbors distances plots, one
         element per target pair for experimental/simulated data. Each
@@ -3069,9 +3464,7 @@ class SimulationsTab(lib.Dialog):
         Main window.
     """
 
-    DOCS_URL = (
-        "https://picassosr.readthedocs.io/en/latest/spinna.html#simulate-tab"
-    )
+    DOCS_URL = docs_url("spinna.html#spinna-simulate-tab")
 
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
@@ -3094,6 +3487,8 @@ class SimulationsTab(lib.Dialog):
         self.n_total = {}
         self.nnd_hist_data_exp = []
         self.nnd_hist_data_sim = []
+        # camera pixel size for saving simulated molecules without masks
+        self._sim_pixelsize = None
 
         self.load_mask_buttons = []
         self.load_exp_data_buttons = []
@@ -3136,6 +3531,7 @@ class SimulationsTab(lib.Dialog):
         first_row.addWidget(lib.HelpButton(self.DOCS_URL))
         load_data_layout.addLayout(basic_buttons_layout, 0, 0)
         self.load_structures_button = QtWidgets.QPushButton("Load structures")
+        self.load_structures_button.setIcon(theme.icon("open"))
         self.load_structures_button.setToolTip(
             "Load structure files from a .yaml file (see Structures)."
         )
@@ -3150,6 +3546,7 @@ class SimulationsTab(lib.Dialog):
         basic_buttons_layout.addWidget(self.dim_widget)
 
         optional_settings_button = QtWidgets.QPushButton("Optional settings")
+        optional_settings_button.setIcon(theme.icon("parameters"))
         optional_settings_button.released.connect(self.settings_dialog.show)
         basic_buttons_layout.addWidget(optional_settings_button)
 
@@ -3179,20 +3576,26 @@ class SimulationsTab(lib.Dialog):
 
         mask_den_layout = QtWidgets.QVBoxLayout()
         load_data_layout.addLayout(mask_den_layout, 2, 0)
+        # one of the two is checked, i.e., selected
         self.mask_button = QtWidgets.QPushButton("Masks")
+        self.mask_button.setCheckable(True)
         self.mask_button.released.connect(
             partial(self.set_mask_den_stack, self.mask_button.text())
         )
-        self.mask_button.setStyleSheet("background-color : gray")
         mask_den_layout.addWidget(self.mask_button)
         self.rect_roi_button = QtWidgets.QPushButton(
             "Homogeneous\ndistribution"
         )
+        self.rect_roi_button.setCheckable(True)
+        self.rect_roi_button.setChecked(True)
         self.rect_roi_button.released.connect(
             partial(self.set_mask_den_stack, self.rect_roi_button.text())
         )
-        self.rect_roi_button.setStyleSheet("background-color : lightgreen")
         mask_den_layout.addWidget(self.rect_roi_button)
+        self.mask_den_group = QtWidgets.QButtonGroup(self)
+        self.mask_den_group.setExclusive(True)
+        self.mask_den_group.addButton(self.mask_button)
+        self.mask_den_group.addButton(self.rect_roi_button)
 
         self.mask_den_stack = QtWidgets.QStackedWidget()
         load_data_layout.addWidget(self.mask_den_stack, 2, 1)
@@ -3211,7 +3614,7 @@ class SimulationsTab(lib.Dialog):
         nnd_plot_layout = QtWidgets.QVBoxLayout(nnd_plot_box)
         nnd_plot_layout.setSpacing(8)
 
-        self.nnd_fig = plt.figure(
+        self.nnd_fig = Figure(
             figsize=NND_FIGSIZE, dpi=NND_DPI, constrained_layout=True
         )
         self.nnd_ax = self.nnd_fig.add_subplot(111)
@@ -3255,6 +3658,7 @@ class SimulationsTab(lib.Dialog):
         nnd_buttons_layout.addWidget(right_nnd_button, 0, 2, 1, 2)
 
         save_nnd_png_button = QtWidgets.QPushButton("Save plots")
+        save_nnd_png_button.setIcon(theme.icon("export-view"))
         save_nnd_png_button.setToolTip(
             "Save the currently displayed NND plot(s) as .png/.svg file(s)."
         )
@@ -3262,6 +3666,7 @@ class SimulationsTab(lib.Dialog):
         nnd_buttons_layout.addWidget(save_nnd_png_button, 1, 0, 1, 2)
 
         save_nnd_csv_button = QtWidgets.QPushButton("Save values")
+        save_nnd_csv_button.setIcon(theme.icon("export-csv"))
         save_nnd_csv_button.setToolTip(
             "Save the currently displayed NND values as .csv file(s)."
         )
@@ -3284,6 +3689,7 @@ class SimulationsTab(lib.Dialog):
         nnd_buttons_layout.addWidget(self.n_sim_plot_spin, 2, 1, 1, 1)
 
         plot_settings_button = QtWidgets.QPushButton("Plot settings")
+        plot_settings_button.setIcon(theme.icon("plot-settings"))
         plot_settings_button.setToolTip(
             "Adjust settings for plotting the nearest neighbors distances."
         )
@@ -3301,6 +3707,7 @@ class SimulationsTab(lib.Dialog):
         generate_search_space_button = QtWidgets.QPushButton(
             "Generate parameter\nsearch space"
         )
+        generate_search_space_button.setIcon(theme.icon("generate"))
         generate_search_space_button.setToolTip(
             "Generate the tested stoichiometries of the model structures."
         )
@@ -3310,17 +3717,17 @@ class SimulationsTab(lib.Dialog):
         )
         fitting_layout.addWidget(generate_search_space_button, 0, 0)
 
-        load_search_space_button = QtWidgets.QPushButton(
+        self.load_search_space_button = QtWidgets.QPushButton(
             "Load parameter\nsearch space"
         )
-        load_search_space_button.setToolTip(
-            "Load a previously generated search space from a .csv file."
-        )
-        load_search_space_button.setFixedHeight(60)
-        load_search_space_button.released.connect(self.load_search_space)
-        fitting_layout.addWidget(load_search_space_button, 0, 1)
+        self.load_search_space_button.setIcon(theme.icon("open"))
+        self._show_search_space_path(None)
+        self.load_search_space_button.setFixedHeight(60)
+        self.load_search_space_button.released.connect(self.load_search_space)
+        fitting_layout.addWidget(self.load_search_space_button, 0, 1)
 
         compare_models_button = QtWidgets.QPushButton("Compare models")
+        compare_models_button.setIcon(theme.icon("compare"))
         compare_models_button.setToolTip(
             "Choose from multiple models based on their best fitting scores."
         )
@@ -3340,12 +3747,15 @@ class SimulationsTab(lib.Dialog):
 
         self.bootstrap_check = QtWidgets.QCheckBox("Bootstrap")
         self.bootstrap_check.setToolTip(
-            "Perform bootstrap analysis during fitting?"
+            "Perform bootstrap analysis during fitting? With Fit labeling"
+            "\nefficiency, it gives the uncertainty of the labeling"
+            "\nefficiencies."
         )
         self.bootstrap_check.setChecked(False)
         fitting_layout.addWidget(self.bootstrap_check, 1, 1)
 
         self.fit_le_button = QtWidgets.QPushButton("Fit labeling efficiency")
+        self.fit_le_button.setIcon(theme.icon("fit"))
         self.fit_le_button.setToolTip(
             "Open the Fit LE dialog. Visible only when exactly two"
             " molecular targets are loaded.\n"
@@ -3359,9 +3769,20 @@ class SimulationsTab(lib.Dialog):
         self.fit_button = QtWidgets.QPushButton(
             "Find best fitting stoichiometry"
         )
+        self.fit_button.setIcon(theme.icon("fit"))
         self.fit_button.setToolTip("Run SPINNA")
         self.fit_button.released.connect(self.fit_n_str)
-        fitting_layout.addWidget(self.fit_button, 2, 0, 1, 3)
+        fitting_layout.addWidget(self.fit_button, 2, 0, 1, 2)
+
+        batch_button = QtWidgets.QPushButton("Batch analysis...")
+        batch_button.setIcon(theme.icon("open"))
+        batch_button.setToolTip(
+            "Run SPINNA on every row of a parameters file (.csv), as"
+            " `picasso spinna -p`.\nShows the columns of the file and"
+            " saves a template from the current settings."
+        )
+        batch_button.released.connect(self.batch_analysis)
+        fitting_layout.addWidget(batch_button, 2, 2)
 
         self.fit_results_display = QtWidgets.QLabel("  ")
         self.fit_results_display.setToolTip(
@@ -3399,6 +3820,7 @@ class SimulationsTab(lib.Dialog):
         self.run_single_sim_button = QtWidgets.QPushButton(
             "Run single simulation"
         )
+        self.run_single_sim_button.setIcon(theme.icon("simulate"))
         self.run_single_sim_button.setToolTip(
             "Run a single simulation with the specified parameters."
         )
@@ -3421,7 +3843,12 @@ class SimulationsTab(lib.Dialog):
         )
         if path:
             self.window.pwd = os.path.dirname(path)
-            self.structures, targets = spinna.load_structures(path)
+            try:
+                structures, targets = io.load_structures(path)
+            except SPINNA_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
+            self.structures = structures
             # reset exp data-related widgets if new/different targets
             # are present
             if set(targets) != set(self.targets):
@@ -3449,9 +3876,9 @@ class SimulationsTab(lib.Dialog):
 
             self.load_single_sim_n_str_widgets()
             self.settings_dialog.update_neighbors_widgets()
-            self.load_structures_button.setStyleSheet(
-                "background-color : lightgreen"
-            )
+            theme.set_button_state(self.load_structures_button, "ok")
+            _show_loaded_path(self.load_structures_button, path)
+            self._show_search_space_path(None)
             self.fit_results_display.setText("  ")
             self.fit_le_button.setVisible(len(self.targets) == 2)
 
@@ -3489,8 +3916,6 @@ class SimulationsTab(lib.Dialog):
     def load_exp_data(self, name: str) -> None:
         """Load experimental data for the specified molecular target
         species."""
-        self.nnd_hist_data_sim = []
-        self.nnd_hist_data_exp = []
         target = name[3:]
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
@@ -3500,35 +3925,28 @@ class SimulationsTab(lib.Dialog):
         )
         if path:
             self.window.pwd = os.path.dirname(path)
-            # load the data
-            locs, info = io.load_locs(path)
-            pixelsize = lib.get_from_metadata(
-                info, "Pixelsize", raise_error=True
-            )
-            pick_area = lib.get_from_metadata(info, "Area (um^2)")
-            if pick_area is not None:
-                idx = self.targets.index(target)
-                # if 3D, take z range into account for density calculation
-                if self.dim_widget.currentIndex() == 1:
-                    if self.depth is not None:
-                        # this is clearly pick volume, not area
-                        pick_area *= self.depth / 1000  # convert nm to um
-                self.densities_spins[idx].setValue(len(locs) / pick_area)
+            # load the data (nm)
+            try:
+                loaded = lib_qt.load_or_ask_pixelsize(self, io.load_locs, path)
+            except lib.FILE_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
+            if loaded is None:  # the pixel size prompt was canceled
+                return
+            locs, info = loaded
+            self._set_observed_density(target, len(locs), info)
 
             if "z" in locs.columns:
                 coords = locs[["x", "y", "z"]].to_numpy()
             else:
                 coords = locs[["x", "y"]].to_numpy()
-            coords[:, :2] *= pixelsize
 
             self.exp_data[target] = coords
             self.exp_data_paths[target] = path
-            # change the color of the button
-            for button in self.load_exp_data_buttons:
-                if button.objectName() == name:
-                    button.setStyleSheet("background-color : lightgreen")
-                    button.setText(f"{target} loaded")
-                    break
+            # the histograms of the previous data are outdated
+            self.nnd_hist_data_sim = []
+            self.nnd_hist_data_exp = []
+            _mark_loaded(self.load_exp_data_buttons, name, target, path)
 
             # check if all channels have been loaded, if yes, plot NNDs
             # for experimental data only
@@ -3538,6 +3956,23 @@ class SimulationsTab(lib.Dialog):
             # reset search space
             self.granularity = None
             self.n_sim_fit = None
+
+    def _set_observed_density(
+        self, target: str, n_molecules: int, info: list[dict]
+    ) -> None:
+        """Set the observed density of ``target`` from its
+        ``n_molecules`` and the pick area in their metadata ``info`` (in
+        3D with a depth, the pick volume), if recorded."""
+        pick_area = lib.get_from_metadata(info, "Area (um^2)")
+        if pick_area is None:
+            return
+        idx = self.targets.index(target)
+        # if 3D, take z range into account for density calculation
+        if self.dim_widget.currentIndex() == 1:
+            if self.depth is not None:
+                # this is clearly pick volume, not area
+                pick_area *= self.depth / 1000  # convert nm to um
+        self.densities_spins[idx].setValue(n_molecules / pick_area)
 
     def load_mask(self, name: str) -> None:
         """Load mask for the given molecular target species."""
@@ -3551,16 +3986,15 @@ class SimulationsTab(lib.Dialog):
         if path:
             self.window.pwd = os.path.dirname(path)
             # load the data
-            mask, info = io.load_mask(path)
+            try:
+                mask, info = io.load_mask(path)
+            except SPINNA_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
             self.masks[target] = mask
             self.mask_infos[target] = info
             self.mask_paths[target] = path
-            # change the color of the button
-            for button in self.load_mask_buttons:
-                if button.objectName() == name:
-                    button.setStyleSheet("background-color : lightgreen")
-                    button.setText(f"{target} loaded")
-                    break
+            _mark_loaded(self.load_mask_buttons, name, target, path)
 
             # reset search space
             self.granularity = None
@@ -3670,6 +4104,7 @@ class SimulationsTab(lib.Dialog):
             target_button = QtWidgets.QPushButton(
                 f"Load {target}", objectName=f"exp{target}"
             )
+            target_button.setIcon(theme.icon("open"))
             target_button.setToolTip(
                 f"Load experimental molecular map for {target} (.hdf5 file)."
             )
@@ -3695,6 +4130,7 @@ class SimulationsTab(lib.Dialog):
             target_button = QtWidgets.QPushButton(
                 f"Load {target}", objectName=f"mask{target}"
             )
+            target_button.setIcon(theme.icon("open"))
             target_button.setToolTip(f"Load mask for {target} (.npy file).")
             target_button.released.connect(
                 partial(self.load_mask, target_button.objectName())
@@ -3775,13 +4211,11 @@ class SimulationsTab(lib.Dialog):
         homogenous distribution stack (observed densities)."""
         if name == "Masks":
             self.mask_den_stack.setCurrentIndex(0)
-            self.mask_button.setStyleSheet("background-color : lightgreen")
-            self.rect_roi_button.setStyleSheet("background-color : gray")
+            self.mask_button.setChecked(True)
             self.depth_stack.setCurrentIndex(0)
         else:
             self.mask_den_stack.setCurrentIndex(1)
-            self.rect_roi_button.setStyleSheet("background-color : lightgreen")
-            self.mask_button.setStyleSheet("background-color : gray")
+            self.rect_roi_button.setChecked(True)
             t = f"Z range: {self.depth} nm" if self.depth else "Z range (nm):"
             self.depth_button.setText(t)
             if self.dim_widget.currentIndex() == 0:
@@ -3810,6 +4244,7 @@ class SimulationsTab(lib.Dialog):
             self.window.pwd = os.path.dirname(save)
         self.n_sim_fit = n_sim_fit
         self.granularity = granularity
+        self._show_search_space_path(None)
         self.n_sim_plot_spin.setValue(n_sim_fit)  # save in  NND plot settings
 
         # extract total number of molecules to simulate per target
@@ -3873,14 +4308,14 @@ class SimulationsTab(lib.Dialog):
 
         # number of evaluations and parallelism per fitting mode
         mode = self.settings_dialog.fitting_mode.currentText()
-        use_async = self.settings_dialog.asynch_check.isChecked()
+        use_parallel = self.settings_dialog.parallel_check.isChecked()
         if mode == "Coarse to fine":
             # coarse pass = 10% of the search space; the fine pass is
             # data-dependent — approximate it with the same count as
             # the coarse pass for a rough total
             n_coarse = max(2, int(n * 0.1))
             n_evals = 2 * n_coarse
-            parallel = use_async
+            parallel = use_parallel
         elif mode == "Bayesian":
             # 20 initial + up to 80 GP-guided iterations (capped by n),
             # see spinna.SPINNA.fit_bayesian; single-threaded only
@@ -3888,11 +4323,12 @@ class SimulationsTab(lib.Dialog):
             parallel = False
         else:  # "Brute force" (and fallback)
             n_evals = n
-            parallel = use_async
+            parallel = use_parallel
 
-        # 0.8 is a rough correction for multiprocessing overhead
+        # 0.8 is a rough correction for the overhead of the worker
+        # processes
         if parallel:
-            total_dt = dt_single * n_evals / (cpu_count() * 0.8 * 0.8)
+            total_dt = dt_single * n_evals / (lib.n_workers() * 0.8)
         else:
             total_dt = dt_single * n_evals
 
@@ -3913,6 +4349,17 @@ class SimulationsTab(lib.Dialog):
             return f"{m}m {s:02d}s"
         return f"{s}s"
 
+    def _show_search_space_path(self, path: str | None) -> None:
+        """Show the file the search space was loaded from (``path``) in
+        the tooltip of the load button, or the default tooltip if the
+        search space was not loaded from a file (``None``)."""
+        if path is None:
+            self.load_search_space_button.setToolTip(
+                "Load a previously generated search space from a .csv file."
+            )
+        else:
+            _show_loaded_path(self.load_search_space_button, path)
+
     @check_structures_loaded
     def load_search_space(self) -> None:
         """Load combinations of numbers of structures for fitting."""
@@ -3924,17 +4371,17 @@ class SimulationsTab(lib.Dialog):
         )
         if path:
             self.window.pwd = os.path.dirname(path)
-            df = pd.read_csv(path)
+            try:
+                df = pd.read_csv(path)
+            except lib.FILE_LOAD_ERRORS as error:
+                lib.show_load_error(self, path, error)
+                return
             # check if the structure titles are the same as the ones loaded
             loaded = df.columns
             titles = [_.title for _ in self.structures]
             if len(loaded) == len(titles) * 2 and all(
                 [f"N_{t}" in loaded for t in titles]
             ):  # check that all titles are present
-                self.N_structures_fit = {
-                    structure_name: np.int32(df[f"N_{structure_name}"])
-                    for structure_name in titles
-                }
                 n_sim_fit, ok = QtWidgets.QInputDialog.getInt(
                     self,
                     "",
@@ -3944,11 +4391,16 @@ class SimulationsTab(lib.Dialog):
                     max=100000,
                     step=1,
                 )
-                if not ok:
+                if not ok:  # canceled: keep the current search space
                     return
 
+                self.N_structures_fit = {
+                    structure_name: np.int32(df[f"N_{structure_name}"])
+                    for structure_name in titles
+                }
                 self.n_sim_fit = n_sim_fit
                 self.granularity = "loaded from file"
+                self._show_search_space_path(path)
                 # update the generate n structures button
                 n = len(self.N_structures_fit[self.structures[0].title])
                 estimated_time = self.estimate_fit_time(n)
@@ -3974,15 +4426,6 @@ class SimulationsTab(lib.Dialog):
         if self.mixer is None:
             return
 
-        # discard the z component if 3D data is loaded but 2D simulation
-        # is conducted
-        if self.mask_den_stack.currentIndex() == 1:  # rect. ROI
-            if self.dim_widget.currentIndex() == 0:  # 2D
-                self.exp_data = {
-                    target: coords[:, :2]
-                    for target, coords in self.exp_data.items()
-                }
-
         save = ""
         if self.save_fit_results_check.isChecked():
             out_path = (
@@ -3999,10 +4442,8 @@ class SimulationsTab(lib.Dialog):
             gt_coords=self.exp_data,
             N_sim=self.n_sim_fit,
         )
-        # number of stoichiometries tested
-        N = len(list(self.N_structures_fit.values())[0])
         progress = lib.ProgressDialog(
-            "Preparing fit, please wait...", 0, N, self
+            "Preparing fit, please wait...", 0, 0, self
         )
         progress.set_value(0)
         progress.show()
@@ -4011,15 +4452,17 @@ class SimulationsTab(lib.Dialog):
             "Bayesian": "bayesian",
             "Brute force": "brute-force",
         }[self.settings_dialog.fitting_mode.currentText()]
-        self.opt_props, self.current_score = spinner.fit(
-            self.N_structures_fit,
-            fitting_mode=fitting_mode,
-            save=save,
-            asynch=self.settings_dialog.asynch_check.isChecked(),
-            bootstrap=self.bootstrap_check.isChecked(),
-            callback=progress,
-        )
-        progress.close()
+        try:
+            self.opt_props, self.current_score = spinner.fit(
+                self.N_structures_fit,
+                fitting_mode=fitting_mode,
+                save=save,
+                parallel=self.settings_dialog.parallel_check.isChecked(),
+                bootstrap=self.bootstrap_check.isChecked(),
+                progress=progress,
+            )
+        finally:
+            progress.close()
         self.best_score = self.current_score
 
         # update widgets and plot the best fitting stoichiometry
@@ -4028,6 +4471,166 @@ class SimulationsTab(lib.Dialog):
         self.save_fit_results()
         self.mixer = self.setup_mixer(mode="single_sim")
         self.sim_and_plot_NND()
+
+    def batch_analysis(self) -> None:
+        """Open the batch analysis dialog (column reference, template)
+        and run a parameters file if requested."""
+        dialog = BatchAnalysisDialog(self)
+        dialog.exec()
+        if dialog.run_requested:
+            self.run_batch_analysis()
+
+    def batch_template_row(self) -> dict:
+        """One row of a batch analysis parameters file from the current
+        settings; cells that cannot be filled are empty strings."""
+        targets = self.targets or ["TARGET"]
+        row: dict = {"structures_filename": self.structures_path}
+        for target in targets:
+            row[f"exp_data_{target}"] = self.exp_data_paths.get(target, "")
+        masks = self.mask_den_stack.currentIndex() == 0
+        if masks:
+            for target in targets:
+                row[f"mask_filename_{target}"] = self.mask_paths.get(
+                    target, ""
+                )
+        for i, target in enumerate(targets):
+            if i < len(self.le_spins):
+                row[f"le_{target}"] = self.le_spins[i].value()
+                row[f"label_unc_{target}"] = self.label_unc_spins[i].value()
+            else:
+                row[f"le_{target}"] = ""
+                row[f"label_unc_{target}"] = ""
+        if not masks:
+            row.update(self._batch_template_roi())
+        plot = self.nn_plot_settings_dialog
+        nn_plotted = [spin.value() for spin in plot.nn_counts.values()]
+        row.update(
+            {
+                "granularity": (
+                    self.granularity
+                    if isinstance(self.granularity, int)
+                    else 21
+                ),
+                "sim_repeats": self.n_sim_fit or 10,
+                "save_filename": "run_1",
+                "NND_bin": plot.binsize_exp.value(),
+                "NND_maxdist": plot.max_dist.value(),
+                "nn_plotted": max(nn_plotted) if nn_plotted else 4,
+                "rotation_mode": ["2D", "3D", "None"][
+                    self.settings_dialog.rot_dim_widget.currentIndex()
+                ],
+                "fitting_mode": {
+                    "Coarse to fine": "coarse-to-fine",
+                    "Bayesian": "bayesian",
+                    "Brute force": "brute-force",
+                }[self.settings_dialog.fitting_mode.currentText()],
+                "le_fitting": 0,
+            }
+        )
+        return row
+
+    def _batch_template_roi(self) -> dict:
+        """``area`` (2D) or ``volume`` and ``z_range`` (3D) of the
+        homogeneous distribution, empty if they are not known yet. In
+        2D, an empty area is read from the data by the batch analysis
+        if Render saved it."""
+        is_3d = self.dim_widget.currentIndex() == 1
+        empty = {"volume": "", "z_range": ""} if is_3d else {"area": ""}
+        if not self.targets or not self.densities_spins:
+            return empty
+        target = self.targets[0]
+        density = self.densities_spins[0].value()
+        if density == 0 or target not in self.exp_data:
+            return empty
+        # observed density (um^-2 in 2D, um^-3 in 3D) of the loaded
+        # molecules
+        size = len(self.exp_data[target]) / density
+        if is_3d:
+            if self.depth is None:
+                return empty
+            return {"volume": round(size, 4), "z_range": self.depth}
+        return {"area": round(size, 4)}
+
+    def save_batch_template(self) -> None:
+        """Save a batch analysis parameters file with one row from the
+        current settings."""
+        path, ext = lib.get_save_filename_ext_dialog(
+            self,
+            "Save batch analysis template",
+            os.path.join(self.window.pwd, "spinna_batch.csv"),
+            filter="*.csv",
+        )
+        if not path:
+            return
+        self.window.pwd = os.path.dirname(path)
+        row = self.batch_template_row()
+        # "None" must stay a string, see spinna._spinna_validate_parameters
+        pd.DataFrame([row]).to_csv(path, index=False)
+        empty = [k for k, v in row.items() if v == "" and k != "area"]
+        message = (
+            f"Saved the template to:\n{path}\n\nEach row is one run;"
+            " copy the row to add runs and give each one its own"
+            " save_filename."
+        )
+        if empty:
+            message += "\n\nFill in the empty cells: " + ", ".join(empty) + "."
+        if not self.targets:
+            message += (
+                "\n\nNo structures are loaded: replace TARGET in the"
+                " column names with the names of the molecular targets."
+            )
+        QtWidgets.QMessageBox.information(self, "Batch analysis", message)
+
+    def run_batch_analysis(self) -> None:
+        """Run SPINNA batch analysis on a parameters file (.csv), see
+        ``picasso.spinna.batch_analysis``."""
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Load batch analysis parameters",
+            directory=self.window.pwd,
+            filter="*.csv",
+        )
+        if not path:
+            return
+        self.window.pwd = os.path.dirname(path)
+        parallel = self.settings_dialog.parallel_check.isChecked()
+        bootstrap = self.bootstrap_check.isChecked()
+
+        def compute(progress):
+            return spinna.batch_analysis(
+                path,
+                parallel=parallel,
+                bootstrap=bootstrap,
+                progress=progress,
+            )
+
+        def finished(result):
+            result_dir, summary = result
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("Batch analysis")
+            box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            box.setText(
+                f"Batch analysis of {len(summary)} row(s) finished. The"
+                f" results are saved in:\n{result_dir}"
+            )
+            open_button = box.addButton(
+                "Open folder", QtWidgets.QMessageBox.ButtonRole.ActionRole
+            )
+            box.addButton(QtWidgets.QMessageBox.StandardButton.Ok)
+            lib_qt.fit_button_labels(box)
+            box.exec()
+            if box.clickedButton() is open_button:
+                QtGui.QDesktopServices.openUrl(
+                    QtCore.QUrl.fromLocalFile(result_dir)
+                )
+
+        lib_qt.run_task(
+            compute,
+            "SPINNA batch analysis",
+            self,
+            finished,
+            title="Batch analysis",
+        )
 
     def update_prop_str_input_spins(
         self, prop_str: lib.FloatArray1D | lib.FloatArray2D
@@ -4250,32 +4853,33 @@ class SimulationsTab(lib.Dialog):
         progress = lib.ProgressDialog(
             "Comparing models, please wait...", 0, 1, self
         )
-        # keep a single dialog visible across all fitting phases
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
         fitting_mode = {
             "Coarse to fine": "coarse-to-fine",
             "Bayesian": "bayesian",
             "Brute force": "brute-force",
         }[self.settings_dialog.fitting_mode.currentText()]
-        _, idx, best_label_unc, best_mixer, opt_props = spinna.compare_models(
-            models=models,
-            exp_data=self.exp_data,
-            granularity=self.granularity,
-            label_unc=label_unc,
-            le=base_mixer.le,
-            N_sim=self.n_sim_fit,
-            mask_dict=base_mixer.mask_dict,
-            width=base_mixer.roi[0],
-            height=base_mixer.roi[1],
-            depth=base_mixer.roi[2],
-            random_rot_mode=base_mixer.random_rot_mode,
-            asynch=self.settings_dialog.asynch_check.isChecked(),
-            savedir=savedir,
-            callback=progress,
-            fitting_mode=fitting_mode,
-        )
-        progress.close()
+        try:
+            _, idx, best_label_unc, best_mixer, opt_props = (
+                spinna.compare_models(
+                    models=models,
+                    exp_data=self.exp_data,
+                    granularity=self.granularity,
+                    label_unc=label_unc,
+                    le=base_mixer.le,
+                    N_sim=self.n_sim_fit,
+                    mask_dict=base_mixer.mask_dict,
+                    width=base_mixer.roi[0],
+                    height=base_mixer.roi[1],
+                    depth=base_mixer.roi[2],
+                    random_rot_mode=base_mixer.random_rot_mode,
+                    parallel=self.settings_dialog.parallel_check.isChecked(),
+                    savedir=savedir,
+                    progress=progress,
+                    fitting_mode=fitting_mode,
+                )
+            )
+        finally:
+            progress.close()
 
         # load the structures and label_unc and display in the NN plot
         # without overwriting other attributes
@@ -4336,33 +4940,37 @@ class SimulationsTab(lib.Dialog):
             return
 
         progress = lib.ProgressDialog("Fitting LE, please wait...", 0, 1, self)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
         fitting_mode = {
             "Coarse to fine": "coarse-to-fine",
             "Bayesian": "bayesian",
             "Brute force": "brute-force",
         }[self.settings_dialog.fitting_mode.currentText()]
 
-        le_values, best_lunc, best_d, score, props, best_mixer = spinna.fit_le(
-            target_a=self.targets[0],
-            target_b=self.targets[1],
-            exp_data=self.exp_data,
-            granularity=self.granularity,
-            label_unc=label_unc,
-            distances=distances,
-            N_sim=self.n_sim_fit,
-            mask_dict=base_mixer.mask_dict,
-            width=base_mixer.roi[0],
-            height=base_mixer.roi[1],
-            depth=base_mixer.roi[2],
-            random_rot_mode=base_mixer.random_rot_mode,
-            asynch=self.settings_dialog.asynch_check.isChecked(),
-            savedir=savedir,
-            callback=progress,
-            fitting_mode=fitting_mode,
-        )
-        progress.close()
+        bootstrap = self.bootstrap_check.isChecked()
+        try:
+            fitted = spinna.fit_le(
+                target_a=self.targets[0],
+                target_b=self.targets[1],
+                exp_data=self.exp_data,
+                granularity=self.granularity,
+                label_unc=label_unc,
+                distances=distances,
+                N_sim=self.n_sim_fit,
+                mask_dict=base_mixer.mask_dict,
+                width=base_mixer.roi[0],
+                height=base_mixer.roi[1],
+                depth=base_mixer.roi[2],
+                random_rot_mode=base_mixer.random_rot_mode,
+                parallel=self.settings_dialog.parallel_check.isChecked(),
+                savedir=savedir,
+                progress=progress,
+                fitting_mode=fitting_mode,
+                bootstrap=bootstrap,
+            )
+        finally:
+            progress.close()
+        le_values, best_lunc, best_d, score, props, best_mixer = fitted[:6]
+        le_std = fitted[6] if bootstrap else None
 
         # push fitted label_unc back into the simulations-tab spin boxes
         for spin, l in zip(self.label_unc_spins, best_lunc.values()):
@@ -4390,17 +4998,18 @@ class SimulationsTab(lib.Dialog):
         lunc_text = ", ".join(
             f"{t}={float(v):.2f} nm" for t, v in best_lunc.items()
         )
-        text = (
-            f"LE {self.targets[0]}: {le_values[self.targets[0]]:.1f}%, "
-            f"LE {self.targets[1]}: {le_values[self.targets[1]]:.1f}%, "
-            f"distance: {best_d:.2f} nm, "
-            f"label_unc: {lunc_text}"
+        le_text = ", ".join(
+            f"LE {t}: {le_values[t]:.1f}%"
+            + (f" +/- {le_std[t]:.1f}%" if le_std is not None else "")
+            for t in self.targets
         )
+        text = f"{le_text}, distance: {best_d:.2f} nm, label_unc: {lunc_text}"
         self.fit_results_display.setText(text)
 
         # save a .txt summary of the fit
         self._save_le_fit_summary(
             le_values=le_values,
+            le_std=le_std,
             best_lunc=best_lunc,
             best_d=best_d,
             score=score,
@@ -4449,6 +5058,7 @@ class SimulationsTab(lib.Dialog):
         self,
         *,
         le_values: dict,
+        le_std: dict | None,
         best_lunc: dict,
         best_d: float,
         score: float,
@@ -4458,7 +5068,8 @@ class SimulationsTab(lib.Dialog):
     ) -> None:
         """Write a .txt summary of the Fit LE results, mirroring the
         format produced by ``save_fit_results`` for the stoichiometry
-        fit."""
+        fit; with bootstrapping (``le_std``), each LE is given as
+        "mean +/- s.d."."""
         metadata = {
             "Date": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
             "Molecular targets": ", ".join(self.targets),
@@ -4486,9 +5097,10 @@ class SimulationsTab(lib.Dialog):
         )
         metadata["Fitted heterodimer distance (nm)"] = f"{best_d:.4f}"
         for target in self.targets:
-            metadata[f"Fitted labeling efficiency (%) ({target})"] = (
-                f"{float(le_values[target]):.2f}"
-            )
+            le_text = f"{float(le_values[target]):.2f}"
+            if le_std is not None:
+                le_text += f" +/- {float(le_std[target]):.2f}"
+            metadata[f"Fitted labeling efficiency (%) ({target})"] = le_text
         metadata["Best fitting structure proportions (%)"] = ", ".join(
             f"{structure.title}: {float(p):.2f}"
             for structure, p in zip(self.structures, props)
@@ -4563,21 +5175,6 @@ class SimulationsTab(lib.Dialog):
             QtWidgets.QMessageBox.warning(self, "Warning", message)
             return
 
-        # check if the molecules are to be saved
-        if self.save_sim_result_check.isChecked():
-            out_path = os.path.splitext(self.structures_path)[0] + "_sim.hdf5"
-            path, _ = lib.get_save_filename_ext_dialog(
-                self,
-                "Save positions of simulated molecules",
-                out_path,
-                filter=".hdf5",
-            )
-            if not path:
-                return
-            self.window.pwd = os.path.dirname(path)
-        else:
-            path = ""
-
         # without experimental data, the numbers of molecules come from
         # the observed densities, which are not used with masks
         if (
@@ -4592,10 +5189,26 @@ class SimulationsTab(lib.Dialog):
             QtWidgets.QMessageBox.information(self, "Warning", message)
             return
 
-        # create the mixer instance
-        self.mixer = self.setup_mixer(mode="single_sim")
-        if self.mixer is None:
+        # create the mixer instance (refuses e.g. missing masks)
+        mixer = self.setup_mixer(mode="single_sim")
+        if mixer is None:
             return
+
+        # check if the molecules are to be saved; asked only once the
+        # simulation can run
+        path = ""
+        if self.save_sim_result_check.isChecked():
+            out_path = os.path.splitext(self.structures_path)[0] + "_sim.hdf5"
+            path, _ = lib.get_save_filename_ext_dialog(
+                self,
+                "Save positions of simulated molecules",
+                out_path,
+                filter=".hdf5",
+            )
+            if not path:
+                return
+            self.window.pwd = os.path.dirname(path)
+        self.mixer = mixer
 
         # run the simulation
         self.sim_and_plot_NND()
@@ -4603,10 +5216,38 @@ class SimulationsTab(lib.Dialog):
             props = np.array([_.value() for _ in self.prop_str_input_spins])
             n_total = self.single_sim_n_total()
             n_str = self.mixer.convert_props_to_counts(props, n_total)
-            self.mixer.run_simulation(
-                N_structures=n_str,
-                path=path,
+            pixelsize = self._save_pixelsize()
+            if pixelsize is None:  # the pixel size prompt was canceled
+                return
+            all_locs = self.mixer.run_simulation(N_structures=n_str)
+            self.mixer.save(path, all_locs, pixelsize=pixelsize)
+
+    def _save_pixelsize(self) -> float | None:
+        """The camera pixel size (nm) written to the metadata of saved
+        simulated molecules: the one of the masks when the simulation
+        uses them, else the one asked for once per session. None if the
+        question was canceled."""
+        if self.mask_den_stack.currentIndex() == 0 and self.mask_infos:
+            info = next(iter(self.mask_infos.values()))
+            pixelsize = info.get("Camera pixelsize (nm)")
+            if pixelsize is not None:
+                return float(pixelsize)
+        if self._sim_pixelsize is None:
+            value, ok = QtWidgets.QInputDialog.getDouble(
+                self,
+                "Camera pixel size",
+                "Camera pixel size (nm) recorded in the metadata of the "
+                "saved molecules\n(Picasso: Render needs it to display "
+                "them):",
+                130.0,
+                0.01,
+                1e6,
+                2,
             )
+            if not ok:
+                return None
+            self._sim_pixelsize = float(value)
+        return self._sim_pixelsize
 
     @check_structures_loaded
     def sim_and_plot_NND(self) -> None:
@@ -4621,6 +5262,8 @@ class SimulationsTab(lib.Dialog):
         n_total = self.single_sim_n_total()
         n_str = self.mixer.convert_props_to_counts(prop_str, n_total)
         plot_params = self.nn_plot_settings_dialog.extract_params()
+        if not plot_params:  # invalid plot settings, a warning was shown
+            return
         show_exp = self.check_exp_loaded()
 
         # extract NNDs from simulated data
@@ -4631,8 +5274,13 @@ class SimulationsTab(lib.Dialog):
             duplicate=True,
         )
         if show_exp:  # get the simulation's fitting score:
+            exp_data = self.exp_data
+            # a 2D homogeneous simulation of 3D data is compared in xy,
+            # as in spinna.SPINNA
+            if self.mixer.roi[0] is not None and self.mixer.roi[2] is None:
+                exp_data = {t: c[:, :2] for t, c in exp_data.items()}
             dist_exp = spinna.get_NN_dist_experimental(
-                self.exp_data, mixer=self.mixer, duplicate=True
+                exp_data, mixer=self.mixer, duplicate=True
             )
             self.current_score = spinna.NND_score(dist_exp, dist_sim)
             if self.nn_plot_settings_dialog.rehist_exp:
@@ -4663,8 +5311,10 @@ class SimulationsTab(lib.Dialog):
     def hist_and_plot_exp_nnds(self) -> None:
         """Histogram NNDs of experimental data only, according to the
         chosen plot settings and display the current NND plot."""
-        self.nnd_hist_data_exp = []
         plot_params = self.nn_plot_settings_dialog.extract_params()
+        if not plot_params:  # invalid plot settings, a warning was shown
+            return
+        self.nnd_hist_data_exp = []
         for i, t1 in enumerate(self.targets):
             for t2 in self.targets[i:]:
                 hist_data_t1t2 = self.hist_exp_nnds(t1, t2, plot_params)
@@ -4684,7 +5334,9 @@ class SimulationsTab(lib.Dialog):
         if self.dim_widget.currentIndex() == 0 and exp2.shape[1] == 3:
             exp2 = exp2[:, :2]
         n_neighbors = plot_params["nn_counts"][f"{t1}-{t2}"].value()
-        dist = spinna.get_NN_dist(exp1, exp2, n_neighbors)
+        dist = spinna.get_NN_dist(
+            exp1, exp2, n_neighbors, exclude_self=t1 == t2
+        )
         for n in range(n_neighbors):
             data = dist[:, n]
             counts, bins = np.histogram(
@@ -4749,7 +5401,7 @@ class SimulationsTab(lib.Dialog):
                 message = (
                     "Please enter depth for the homogeneously distributed"
                     " simulation. To do this, please click the"
-                    ' "Depth (nm)" button above.'
+                    ' "Z range (nm)" button above.'
                 )
                 QtWidgets.QMessageBox.information(self, "Warning", message)
                 return fail_return
@@ -5001,13 +5653,15 @@ class SimulationsTab(lib.Dialog):
         if not (len(self.nnd_hist_data_exp) or len(self.nnd_hist_data_sim)):
             return
 
+        plot_params = self.nn_plot_settings_dialog.extract_params()
+        if not plot_params:  # invalid plot settings, a warning was shown
+            return
         self.nnd_ax.cla()
         if self.nn_plot_settings_dialog.nnd_legend_check.isChecked():
             show_legend = True
         else:
             show_legend = False
 
-        plot_params = self.nn_plot_settings_dialog.extract_params()
         mixer = (
             self.setup_mixer(mode="dummy")
             if self.mixer is None
@@ -5117,6 +5771,8 @@ class SimulationsTab(lib.Dialog):
         self.window.pwd = os.path.dirname(path)
 
         plot_params = self.nn_plot_settings_dialog.extract_params()
+        if not plot_params:  # invalid plot settings, a warning was shown
+            return
         mixer = (
             self.setup_mixer(mode="dummy")
             if self.mixer is None
@@ -5204,38 +5860,42 @@ class SimulationsTab(lib.Dialog):
             else self.mixer
         )
 
-        for i, (t1, t2, n) in enumerate(
+        for i, (t1, t2, _) in enumerate(
             mixer.get_neighbor_idx(duplicate=True)
         ):
-            if not n:
-                continue
-            # extract simulated data (if available)
-            if len(self.nnd_hist_data_sim):
+            # extract simulated data (if available); the number of
+            # neighbors histogrammed is set in the plot settings, not
+            # by the mixer, and may be zero
+            if len(self.nnd_hist_data_sim) and len(
+                self.nnd_hist_data_sim[i]["counts"]
+            ):
                 data_sim = {}
                 bins = self.nnd_hist_data_sim[i]["bins"][0]
                 bin_centers = (bins[1:] + bins[:-1]) / 2.0
                 data_sim["bins_sim"] = bin_centers
                 n_neighbros = len(self.nnd_hist_data_sim[i]["counts"])
                 for nn in range(n_neighbros):
-                    data_sim[f"NN{nn+1}_values_sim"] = self.nnd_hist_data_sim[
-                        i
-                    ]["counts"][nn]
+                    data_sim[f"NN{nn + 1}_values_sim"] = (
+                        self.nnd_hist_data_sim[i]["counts"][nn]
+                    )
                 # save simulation data
                 outpath_sim = os.path.splitext(path)[0] + f"_{t1}_{t2}_sim.csv"
                 df = pd.DataFrame(data_sim)
                 df.to_csv(outpath_sim, index=False)
 
             # extract experimental data (if available)
-            if len(self.nnd_hist_data_exp):
+            if len(self.nnd_hist_data_exp) and len(
+                self.nnd_hist_data_exp[i]["counts"]
+            ):
                 data_exp = {}
                 bins = self.nnd_hist_data_exp[i]["bins"][0]
                 bin_centers = (bins[1:] + bins[:-1]) / 2.0
                 data_exp["bins_exp"] = bin_centers
                 n_neighbros = len(self.nnd_hist_data_exp[i]["counts"])
                 for nn in range(n_neighbros):
-                    data_exp[f"NN{nn+1}_values_exp"] = self.nnd_hist_data_exp[
-                        i
-                    ]["counts"][nn]
+                    data_exp[f"NN{nn + 1}_values_exp"] = (
+                        self.nnd_hist_data_exp[i]["counts"][nn]
+                    )
                 # save experimental data
                 outpath_exp = os.path.splitext(path)[0] + f"_{t1}_{t2}_exp.csv"
                 df = pd.DataFrame(data_exp)
@@ -5268,47 +5928,44 @@ class Window(QtWidgets.QMainWindow):
 
         self.structures_tab = StructuresTab(self)
         self.structures_tab.keyPressEvent = ignore_escape_key
-        self.tabs.addTab(self.structures_tab, "Structures")
+        self.tabs.addTab(
+            self.structures_tab, theme.icon("structures"), "Structures"
+        )
 
         self.simulations_tab = SimulationsTab(self)
         self.simulations_tab.keyPressEvent = ignore_escape_key
-        self.tabs.addTab(self.simulations_tab, "Simulate")
+        self.tabs.addTab(
+            self.simulations_tab, theme.icon("simulate"), "Simulate"
+        )
 
         self.mask_generator_tab = MaskGeneratorTab(self)
         self.mask_generator_tab.keyPressEvent = ignore_escape_key
-        self.tabs.addTab(self.mask_generator_tab, "Mask generation")
+        self.tabs.addTab(
+            self.mask_generator_tab, theme.icon("mask"), "Mask generation"
+        )
 
         self.tabs.setCurrentIndex(0)
 
         # menu bar
         file_menu = self.menuBar().addMenu("File")
-        sounds_menu = file_menu.addMenu("Sound notifications")
-        sounds_actiongroup = QtGui.QActionGroup(self.menuBar())
-        default_sound_path = lib.get_sound_notification_path()  # last used
-        default_sound_name = os.path.basename(str(default_sound_path))
-        for sound in lib.get_available_sound_notifications():
-            sound_name = os.path.splitext(str(sound))[0].replace("_", " ")
-            action = sounds_actiongroup.addAction(
-                QtGui.QAction(sound_name, sounds_menu, checkable=True)
-            )
-            action.setObjectName(sound)  # store full name
-            if default_sound_name == sound:
-                action.setChecked(True)
-            sounds_menu.addAction(action)
-        sounds_actiongroup.triggered.connect(lib.set_sound_notification)
-        sounds_menu.addSeparator()
-        open_sounds_action = sounds_menu.addAction(
-            "Open notification sounds folder..."
-        )
-        open_sounds_action.triggered.connect(
-            lib.open_sound_notifications_folder
-        )
+        lib.add_sound_notifications_menu(file_menu)
         picasso_settings_action = file_menu.addAction("Picasso settings...")
+        picasso_settings_action.setIcon(theme.icon("picasso-settings"))
         picasso_settings_action.triggered.connect(
             self.user_settings_dialog.show
         )
+        theme.add_menu_action(file_menu)
+        shortcuts.add_menu_action(file_menu)
+        help_action = file_menu.addAction("Help")
+        help_action.setIcon(theme.icon("help"))
+        help_action.triggered.connect(
+            lambda: QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl(docs_url("spinna.html"))
+            )
+        )
 
         self.plugin_menu = self.menuBar().addMenu("Plugins")  # do not delete
+        shortcuts.install(self, "SPINNA")
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Save the most recent directory in the user settings on

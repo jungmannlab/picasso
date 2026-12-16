@@ -196,7 +196,7 @@ class TestApiPlugins:
         ],
     )
     def test_malformed_exports_are_skipped(
-        self, _isolated_plugins_dir, body, capsys
+        self, _isolated_plugins_dir, body, caplog
     ):
         _write(_isolated_plugins_dir, "bad.py", body)
         _write(_isolated_plugins_dir, "good.py", API_PLUGIN)
@@ -206,10 +206,10 @@ class TestApiPlugins:
         exports = plugins.load_api_plugins()
 
         assert sorted(exports) == ["double"]
-        assert "bad.py" in capsys.readouterr().out
+        assert "bad.py" in caplog.text
 
     def test_broken_plugin_does_not_stop_the_others(
-        self, _isolated_plugins_dir, capsys
+        self, _isolated_plugins_dir, caplog
     ):
         _write(_isolated_plugins_dir, "boom.py", "raise RuntimeError('boom')")
         _write(_isolated_plugins_dir, "good.py", API_PLUGIN)
@@ -217,7 +217,7 @@ class TestApiPlugins:
         _enable("good.py")
 
         assert sorted(plugins.load_api_plugins()) == ["double"]
-        assert "boom.py" in capsys.readouterr().err
+        assert "boom.py" in caplog.text
 
     def test_api_namespace_resolves_and_refreshes(self, _isolated_plugins_dir):
         _write(_isolated_plugins_dir, "api.py", API_PLUGIN)
@@ -261,7 +261,7 @@ class TestCliPlugins:
         assert callable(args.func)
 
     def test_builtin_commands_cannot_be_shadowed(
-        self, _isolated_plugins_dir, capsys
+        self, _isolated_plugins_dir, caplog
     ):
         _write(
             _isolated_plugins_dir,
@@ -278,11 +278,11 @@ class TestCliPlugins:
 
         # The built-in survives, the well-behaved plugin still registers.
         assert plugins.register_cli_plugins(subparsers) == {"demo-cmd"}
-        assert "already exists" in capsys.readouterr().err
+        assert "already exists" in caplog.text
         assert parser.parse_args(["localize"]).command == "localize"
 
     def test_a_failing_plugin_leaves_no_half_command(
-        self, _isolated_plugins_dir, capsys
+        self, _isolated_plugins_dir, caplog
     ):
         _write(
             _isolated_plugins_dir,
@@ -300,13 +300,13 @@ class TestCliPlugins:
 
         assert plugins.register_cli_plugins(subparsers) == {"demo-cmd"}
         assert "half-done" not in subparsers.choices
-        assert "boom" in capsys.readouterr().err
+        assert "boom" in caplog.text
 
     @pytest.mark.parametrize(
         "name", ["Bad-Name", "--flag", "has space", "", "/etc/passwd"]
     )
     def test_implausible_command_names_are_rejected(
-        self, _isolated_plugins_dir, name, capsys
+        self, _isolated_plugins_dir, name, caplog
     ):
         _write(
             _isolated_plugins_dir,
@@ -320,7 +320,7 @@ class TestCliPlugins:
         _, subparsers = _parser()
 
         assert plugins.register_cli_plugins(subparsers) == set()
-        assert "odd.py" in capsys.readouterr().out
+        assert "odd.py" in caplog.text
 
     def test_plugin_without_register_cli_is_fine(self, _isolated_plugins_dir):
         _write(_isolated_plugins_dir, "api.py", API_PLUGIN)
@@ -349,8 +349,8 @@ class TestCliPlugins:
 class TestFailureReporting:
     """A broken plugin must not bury every command's output in a traceback."""
 
-    def test_default_is_one_line_on_stderr(
-        self, _isolated_plugins_dir, capsys
+    def test_default_is_one_warning(
+        self, _isolated_plugins_dir, capsys, caplog
     ):
         _write(_isolated_plugins_dir, "boom.py", "raise RuntimeError('boom')")
         _enable("boom.py")
@@ -359,22 +359,24 @@ class TestFailureReporting:
 
         captured = capsys.readouterr()
         assert captured.out == ""  # stdout stays clean for piping
-        assert len(captured.err.strip().splitlines()) == 1
-        assert "boom.py" in captured.err
-        assert "RuntimeError: boom" in captured.err
-        assert "picasso plugins list" in captured.err
-        assert "Traceback" not in captured.err
+        (record,) = caplog.records
+        assert record.levelname == "WARNING"
+        message = record.getMessage()
+        assert "boom.py" in message
+        assert "RuntimeError: boom" in message
+        assert "picasso plugins list" in message
+        assert record.exc_info is None  # no traceback
 
-    def test_reported_once_per_process(self, _isolated_plugins_dir, capsys):
+    def test_reported_once_per_process(self, _isolated_plugins_dir, caplog):
         """A failed import is not cached, so the report must dedup itself."""
         _write(_isolated_plugins_dir, "boom.py", "raise RuntimeError('boom')")
         _enable("boom.py")
 
         plugins.load_enabled_modules()
-        capsys.readouterr()
+        caplog.clear()
         plugins.load_enabled_modules()
 
-        assert capsys.readouterr().err == ""
+        assert caplog.records == []
 
     def test_verbose_prints_the_traceback(self, _isolated_plugins_dir, capsys):
         _write(_isolated_plugins_dir, "boom.py", "raise RuntimeError('boom')")
@@ -386,16 +388,16 @@ class TestFailureReporting:
         assert "Failed to load plugin" in captured.out
         assert "Traceback" in captured.err
 
-    def test_a_reload_reports_again(self, _isolated_plugins_dir, capsys):
+    def test_a_reload_reports_again(self, _isolated_plugins_dir, caplog):
         _write(_isolated_plugins_dir, "boom.py", "raise RuntimeError('boom')")
         _enable("boom.py")
         plugins.load_enabled_modules()
-        capsys.readouterr()
+        caplog.clear()
 
         plugins.clear_module_cache()
         plugins.load_enabled_modules()
 
-        assert "boom.py" in capsys.readouterr().err
+        assert "boom.py" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -563,12 +565,90 @@ class TestModuleCache:
 
 def test_importing_plugins_does_not_import_qt():
     """The CLI and scripts must be able to use plugins without a GUI stack."""
-    code = (
-        "import sys; import picasso.plugins; " "print('PyQt6' in sys.modules)"
-    )
+    code = "import sys; import picasso.plugins; print('PyQt6' in sys.modules)"
     out = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True
     )
 
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "False"
+
+
+# ---------------------------------------------------------------------------
+# Update notifications
+# ---------------------------------------------------------------------------
+
+
+def _install_record(plugin_id, version):
+    state = plugins.load_state()
+    state["plugins"][plugin_id] = {
+        "file": f"{plugin_id}.py",
+        "version": version,
+    }
+    plugins.save_state(state)
+
+
+def _entry(plugin_id, version, **extra):
+    return {
+        "id": plugin_id,
+        "display_name": plugin_id.title(),
+        "version": version,
+        "file": f"plugins/{plugin_id}.py",
+        "sha256": "0" * 64,
+        **extra,
+    }
+
+
+class TestAvailableUpdates:
+    def test_only_installed_plugins_with_a_newer_version(self):
+        _install_record("drift", "1.0")
+        _install_record("tracker", "2.0")
+        manifest = [
+            _entry("drift", "1.1"),
+            _entry("tracker", "2.0"),
+            _entry("brand_new", "1.0"),  # not installed: never told
+        ]
+        (update,) = plugins.available_updates(manifest, plugins.load_state())
+        assert update == {
+            "id": "drift",
+            "name": "Drift",
+            "installed": "1.0",
+            "version": "1.1",
+            "compatible": True,
+            "min_picasso_version": None,
+        }
+
+    def test_update_for_a_newer_picasso_is_marked(self):
+        _install_record("drift", "1.0")
+        manifest = [_entry("drift", "2.0", min_picasso_version="99.0")]
+        state = plugins.load_state()
+        (update,) = plugins.available_updates(manifest, state)
+        assert not update["compatible"]
+        assert update["min_picasso_version"] == "99.0"
+
+    def test_switched_off_plugins_are_not_told(self):
+        _install_record("drift", "1.0")
+        plugins.set_notified(plugins.load_state(), "drift", False)
+        state = plugins.load_state()
+        assert not plugins.is_notified(state, "drift")
+        assert plugins.available_updates([_entry("drift", "1.1")], state) == []
+
+    def test_skipped_versions_until_the_next_one(self):
+        _install_record("drift", "1.0")
+        updates = plugins.available_updates(
+            [_entry("drift", "1.1")], plugins.load_state()
+        )
+        plugins.skip_updates(plugins.load_state(), updates)
+        state = plugins.load_state()
+        assert plugins.available_updates([_entry("drift", "1.1")], state) == []
+        (update,) = plugins.available_updates([_entry("drift", "1.2")], state)
+        assert update["version"] == "1.2"
+
+    def test_uninstalling_forgets_the_notification_choices(self):
+        _install_record("drift", "1.0")
+        state = plugins.load_state()
+        plugins.set_notified(state, "drift", False)
+        plugins.skip_updates(state, [{"id": "drift", "version": "1.1"}])
+        plugins.uninstall("drift", state)
+        state = plugins.load_state()
+        assert state["notify"] == {} and state["skipped_updates"] == {}

@@ -1,27 +1,34 @@
 [build-system]
-requires = ["setuptools>=45,<81", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "picassosr"
 dynamic = ["version"]
 authors = [
+    {name = "Rafal Kowalewski", email = "rafalkowalewski998@gmail.com"},
     {name = "Joerg Schnitzbauer", email = "joschnitzbauer@gmail.com"},
     {name = "Maximilian T. Strauss", email = "straussmaximilian@gmail.com"},
-    {name = "Rafal Kowalewski", email = "rafalkowalewski998@gmail.com"},
 ]
 maintainers = [{name = "Rafal Kowalewski", email = "rafalkowalewski998@gmail.com"}]
-keywords = ["super-resolution", "DNA-PAINT", "microscopy"]
-description = "Collection of tools for painting super-resolution images"
+keywords = [
+    "super-resolution",
+    "DNA-PAINT",
+    "microscopy",
+    "SMLM",
+    "single-molecule localization microscopy",
+]
+description = "Single-molecule localization microscopy (SMLM) analysis, from raw movies to localization, rendering and quantification"
 readme = "readme.rst"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 license-files = ["LICENSE.txt", "LICENSES/*.txt"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -29,32 +36,45 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "PyQt6>=6.10.2,<7",  # prevent backward incompatible changes
+    # <7: prevent backward incompatible changes. PyQt6 6.12.0 and 6.12.1
+    # crash when a dialog that is deleted holds the last reference to its
+    # parent window. (The minimum is not written first: the job
+    # test-minimum-versions in main.yml, which runs on Linux, would pin it
+    # besides the one for Linux below.)
+    "PyQt6!=6.12.0,!=6.12.1,>=6.10.2,<7",
+    # on Linux, Qt 6.10 saves .tif images only if the system has
+    # libtiff.so.5, which current distributions lack (Qt 6.11.2 bundles it)
+    "PyQt6>=6.11.0; sys_platform == 'linux'",
+    # Qt 6.11.0 and 6.11.1 crash on macOS when they show a cursor drawn
+    # from an image, e.g., the busy cursor (QTBUG-147602)
+    "PyQt6-Qt6!=6.11.0,!=6.11.1",
     "numpy>=2.2.6,<3",
     "matplotlib>=3.10.7,<4",
     "h5py>=3.15.1,<4",
     "numba>=0.62.1,<1",
     "scipy>=1.15.3,<2",
-    "pandas>=2.3.3,<3",
+    "pandas>=2.3.3,<4",
     "tables>=3.10.1,<4",
     "pyyaml>=6.0.3,<7",
-    "scikit-learn>=1.5.0,<1.8",  # HDBSCAN with cluster_selection_epsilon > 0
+    "scikit-learn>=1.5.0,<2",
     "tqdm>=4.67.1,<5",
-    "streamlit>=1.50.0,<2",
     "nd2>=0.10.4,<1",
-    "sqlalchemy>=2.0.44,<3",
-    "plotly-express>=0.4.1,<1",
-    "watchdog>=6.0.0,<7",
+    "dask>=2024.8.0",  # calendar versions, no major release to stop at
+    "statsmodels>=0.14.3,<1",  # NumPy 2 (0.14.2 fails on Apple Silicon)
+    "requests>=2.31.0,<3",
     "psutil>=7.1.1,<8",
     "playsound3>=3.2.8,<4",
     "imageio>=2.37.0,<3",
     "imageio-ffmpeg>=0.6.0,<1",
-    "tifffile>=2024.7.24,<2027",
+    "tifffile>=2024.7.24",
+    "wgpu>=0.32,<0.33",
     "PyImarisWriter==0.7.0; sys_platform=='win32'",
-    "hdf5plugin; sys_platform=='win32'"
+    "hdf5plugin"
 ]
 
 [project.optional-dependencies]
+# CUDA fitting and tools (numba-cuda) for the given CUDA toolkit. GPU
+# rendering (wgpu) is part of the core dependencies.
 cuda11 = [
     "numba-cuda[cu11]"
 ]
@@ -64,19 +84,26 @@ cuda12 = [
 cuda13 = [
     "numba-cuda[cu13]"
 ]
-# Convenience alias for the most common CUDA toolkit (12.x). For other
-# toolkits install picassosr[cuda11] or picassosr[cuda13] instead.
+# Alias for the most common CUDA toolkit (12.x).
 gpu = [
     "picassosr[cuda12]"
 ]
+# Picasso Server (picasso server), the browser app that watches folders
+# and keeps a history of the localized files
+server = [
+    "streamlit>=1.50.0,<2",
+    "plotly>=5.12.0,<7",  # 5.12: NumPy 2 (no np.bool8)
+]
 dev = [
     "build",
-    "black",
     "pre-commit",
+    "pytest",
+    "ruff",
     "twine",
 ]
-# Optional movie-format readers (czifile and liffile require Python >=
-# 3.12). Used by picasso.io to open Zeiss .czi / Leica .lif files;
+# Optional movie-format readers (czifile, liffile and ptufile require
+# Python >= 3.12). Used by picasso.io to open Zeiss .czi / Leica .lif
+# files and PicoQuant .ptu confocal scans (photon counts per pixel);
 # absent installs simply do not advertise those formats.
 czi = [
     "czifile>=2026.6.12; python_version>='3.12'",
@@ -86,16 +113,35 @@ lif = [
     "liffile>=2026.4.11; python_version>='3.12'",
     "imagecodecs>=2026.6.6; python_version>='3.12'",
 ]
-formats = [
-    "picassosr[czi,lif]",
+ptu = [
+    "ptufile>=2026.11.5; python_version>='3.12'",
 ]
-# Not for general use: the installer / installer_gpu extras exist only to
-# build the one-click installers, where every version is pinned exactly so
-# the frozen bundles stay reproducible and stable. Regular users should
-# install picassosr (optionally with [gpu] / [formats]) instead.
-installer = [
+formats = [
+    "picassosr[czi,lif,ptu]",
+]
+# Vectorial PSF fitting ('vectorfit' fit method) with the VectorFit
+# library, CPU build.
+vectorfit = [
+    "vectorfit-py>=0.6.0",
+]
+# The same on the GPU ('vectorfit-gpu' fit method), with VectorFit's CUDA
+# build. Both builds install the same module, so install one or the other.
+# Built with CUDA 12: needs an NVIDIA driver 525+ and a GPU of compute
+# capability >= 6.0.
+vectorfit-gpu = [
+    "vectorfit-py-cu12>=0.6.0",
+]
+# Not for general use: the installer* extras exist only to build the
+# one-click installers, where every version is pinned exactly so the frozen
+# bundles stay reproducible and stable. Regular users should install
+# picassosr (optionally with [gpu] / [formats] / [server]) instead.
+# They use python 3.14, see, e.g., create_installer_windows.bat.
+# installer_base: everything but VectorFit, whose CPU and GPU builds clash
+# (both install vectorfit_py), so each edition below adds one of them.
+installer_base = [
     "PyQt6==6.11.0",
-    "numpy==2.4.4",
+    "PyQt6-Qt6==6.11.2",
+    "numpy==2.3.5",  # 2.4 breaks HDBSCAN, see picasso/clusterer.py
     "matplotlib==3.10.8",
     "h5py==3.16.0",
     "numba==0.65.0",
@@ -107,9 +153,10 @@ installer = [
     "tqdm==4.67.3",
     "streamlit==1.56.0",
     "nd2==0.11.3",
-    "sqlalchemy==2.0.49",
-    "plotly-express==0.4.1",
-    "watchdog==6.0.0",
+    "dask==2026.3.0",
+    "statsmodels==0.14.6",
+    "requests==2.33.1",
+    "plotly==6.7.0",
     "psutil==7.2.2",
     "playsound3==3.3.1",
     "imageio==2.37.3",
@@ -117,27 +164,41 @@ installer = [
     "tifffile==2026.4.11",
     "czifile==2026.6.12",
     "liffile==2026.4.11",
+    "ptufile==2026.11.5",
     "imagecodecs==2026.6.6",
+    "wgpu==0.32.0",
     "pyinstaller==6.19.0",
     "PyImarisWriter==0.7.0; sys_platform=='win32'",
-    "hdf5plugin==6.0.0; sys_platform=='win32'"
+    "hdf5plugin==6.0.0",
 ]
-# GPU build: identical to the CPU installer plus the CUDA runtime.
-# Reuse picassosr[installer] so the pinned versions never drift apart.
-installer_gpu = [
-    "picassosr[installer]",
+# CPU build (also used for the macOS installer)
+installer = [
+    "picassosr[installer_base]",
+    # VectorFit's CPU build. No macOS wheels.
+    "vectorfit-py==0.6.0; sys_platform=='win32' or sys_platform=='linux'",
+]
+# CUDA 12 build (create_installer_windows_cuda12.bat): the CPU installer
+# plus the CUDA 12 runtime (GPU rendering via wgpu is in all builds; this
+# one adds CUDA fitting), with VectorFit's GPU build (vectorfit-py-cu12,
+# built with CUDA 12 and bundling its own CUDA 12 runtime) in place of its
+# CPU build. Windows only.
+installer_cuda12 = [
+    "picassosr[installer_base]",
     "numba-cuda[cu12]==0.30.2",
     # numba-cuda's NVIDIA dependencies are pinned too: their wheel layout
     # (vendored DLLs, compiled subpackages) is what release/pyinstaller/hooks
     # bundles, so an unpinned rebuild can silently break the frozen app.
     "cuda-bindings==12.9.9",
     "cuda-core==1.2.1",
-    "cuda-pathfinder==1.8.2"
+    "cuda-pathfinder==1.8.2",
+    "vectorfit-py-cu12==0.6.0; sys_platform=='win32'",
 ]
 
 [project.urls]
-Homepage = "https://github.com/jungmannlab/picasso"
-Documentation = "https://picassosr.readthedocs.io/en/latest/index.html"
+Homepage = "https://picassosr.readthedocs.io/en/latest/"
+Documentation = "https://picassosr.readthedocs.io/en/latest/"
+Source = "https://github.com/jungmannlab/picasso"
+Issues = "https://github.com/jungmannlab/picasso/issues"
 Changelog = "https://github.com/jungmannlab/picasso/blob/master/changelog.md"
 Publications = "https://doi.org/10.1038/nprot.2017.024"
 
@@ -154,28 +215,46 @@ include = ["picasso*"]
 picasso = [
     "gui/icons/*.ico",
     "gui/icons/*.png",
+    "gui/icons/*.svg",
     "config_template.yaml",
+    "column_tables/*.csv",
 ]
 
 [tool.pytest.ini_options]
 markers = [
     "slow: long-running tests (multiprocessing, Bayesian fits, compare_models)",
     "gui: tests that build Qt widgets (applied automatically to anything using the qapp / qt_offscreen fixtures); deselect with -m \"not gui\"",
+    "gpu_backend: tests that exercise the real GPU render backend selection (every other test renders on the CPU reference, whatever the machine has)",
+]
+# a test still running after 10 minutes is stuck: print where every thread
+# is (the test keeps running; the slowest take about 2.5 minutes)
+faulthandler_timeout = 600
+
+# pytest --cov (pytest-cov) measures which code of Picasso the tests run
+[tool.coverage.run]
+source = ["picasso"]
+
+[tool.coverage.report]
+# least covered first
+sort = "Cover"
+skip_empty = true
+# the CUDA fitting modules run only on an NVIDIA GPU, which CI does not have
+omit = ["picasso/fitting/*_cuda.py"]
+# Numba compiles these functions to machine code, which coverage cannot
+# trace, so they would count as missed even when the tests run them; a
+# decorator excluded excludes the whole function
+exclude_also = [
+    "@(numba\\.)?n?jit\\b",
+    "@cuda\\.jit\\b",
 ]
 
-[tool.black]
+[tool.ruff]
 line-length = 79
-include = "\\.pyi?$"
-exclude = '''
-(
-    \.git
-  | \.hg
-  | \.mypy_cache
-  | \.tox
-  | \.venv
-  | _build
-  | buck-out
-  | build
-  | dist
-)
-'''
+# the sample notebooks are not formatted
+extend-exclude = ["*.ipynb"]
+
+[tool.ruff.lint]
+# syntax errors, undefined names and comparisons that are always true or
+# false; the CI fails on these
+select = ["E9", "F63", "F7", "F82"]
+exclude = ["tests", "picasso/ext", "dist", "release"]

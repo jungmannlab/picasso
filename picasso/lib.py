@@ -12,52 +12,179 @@ from __future__ import annotations
 
 import glob
 import collections
+import csv
 import colorsys
+import contextlib
 import importlib
 import multiprocessing
 import os
+import re
 import sys
 import warnings
 from copy import deepcopy
-from typing import Any, TypeAlias, Literal, TYPE_CHECKING
-from collections.abc import Callable
+from typing import Any, TypeAlias, Literal, Protocol, runtime_checkable
+from collections.abc import Callable, Iterator, Sequence
 from asyncio import Future
 
 import numba
 import numpy as np
 import pandas as pd
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
-from numpy.lib.recfunctions import append_fields, drop_fields
 from scipy import stats, optimize
-from playsound3 import playsound
 from tqdm import tqdm
 
-from picasso import io
+from picasso import io, __version__
 
-if TYPE_CHECKING:
-    from PyQt6 import QtGui
+__all__ = [
+    "field_of_view",
+    # metadata
+    "get_from_metadata",
+    "step_info",
+    "append_metadata",
+    "overwrite_metadata",
+    "extract_filter_recipe",
+    "extract_filter_steps",
+    "apply_filter_steps",
+    # localization tables
+    "ensure_sanity",
+    "standardize_dtypes",
+    "concat_locs",
+    "merge_locs",
+    "locs_glob_map",
+    "fit_canvas",
+    "sync_groups",
+    "unfold_localizations_square",
+    # regions
+    "PICK_SHAPES",
+    "pick_shapes_and_sizes",
+    "pick_areas",
+    "locs_at",
+    "locs_in_rectangle",
+    "locs_in_polygon",
+    # kinetics
+    "cumulative_exponential",
+    "fit_cum_exp",
+    "estimate_kinetic_rate",
+    "plot_cumulative_exponential_fit",
+    # plots
+    "calculate_optimal_bins",
+    "plot_trace",
+    "plot_subclustering_check",
+    "plot_rel_sigma_check",
+    # lateral corrections
+    "lateral_transforms",
+    "describe_lateral_transforms",
+    "apply_lateral_transforms",
+    "DuplicateLateralTransformWarning",
+    # progress
+    "Progress",
+    "MockProgress",
+    "OperationCanceled",
+    # other
+    "append_group",
+]
 
 # A global variable where we store all open progress and status dialogs.
 # In case of an exception, we close them all,
 # so that the GUI remains responsive.
 _dialogs = []
 
-# Min. time to use sound notification when ProcessDialog or
-# StatusDialog is finished
-SOUND_NOTIFICATION_DURATION = 60  # seconds
-
 # Columns that are required for Picasso
 REQUIRED_COLUMNS = ["frame", "x", "y", "z", "lpx", "lpy", "lpz"]
 
+#: Tables describing the columns of localizations and of molecular maps
+#: (cluster centers), shared with docs/files.rst.
+_COLUMN_TABLES_DIR = os.path.join(os.path.dirname(__file__), "column_tables")
+#: Columns that only molecular maps (cluster centers) have; their other
+#: columns, e.g., x or photons, mean something else than for
+#: localizations.
+_MOLECULAR_MAP_MARKERS = ("std_x", "std_frame", "n_locs")
+
+
+def _read_column_table(filename: str) -> list[tuple[re.Pattern, str]]:
+    """Read one of the column tables in ``_COLUMN_TABLES_DIR``.
+
+    A name such as ``x/y/z`` or ``fitted_sigma_x/y/z`` stands for
+    several columns, and a placeholder such as ``photons_ch<c>`` for any
+    text.
+
+    Parameters
+    ----------
+    filename : str
+        Name of the CSV file.
+
+    Returns
+    -------
+    patterns : list of (re.Pattern, str)
+        Pattern matching the names of each row's columns and the
+        description of the row, without reStructuredText markup.
+    """
+    path = os.path.join(_COLUMN_TABLES_DIR, filename)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))[1:]  # without the header
+    patterns = []
+    for row in rows:
+        name = row[0].replace("*", "").strip()
+        parts = name.split("/")
+        names = [parts[0]]
+        for part in parts[1:]:
+            # fitted_sigma_x/y/z: the later parts replace the suffix
+            prefix, sep, _ = parts[0].rpartition("_")
+            names.append(prefix + sep + part if len(part) == 1 else part)
+        # re.escape leaves the "<" and ">" of placeholders as they are
+        regex = "|".join(re.sub(r"<[^>]+>", ".+", re.escape(n)) for n in names)
+        description = row[1].replace("``", "").replace("*", "").strip()
+        patterns.append((re.compile(f"(?:{regex})"), description))
+    return patterns
+
+
+def column_descriptions(columns: Sequence[str]) -> dict[str, str | None]:
+    """Describe what the columns of localizations or of a molecular
+    map (cluster centers) hold, see docs/files.rst.
+
+    The columns are taken for a molecular map if they include a column
+    that only molecular maps have (e.g., ``std_x``).
+
+    Parameters
+    ----------
+    columns : sequence of str
+        Column names, e.g., ``locs.columns``.
+
+    Returns
+    -------
+    descriptions : dict
+        Description of each column, in the order of ``columns``; None
+        for a column that Picasso does not define, e.g., one added by
+        another program.
+    """
+    tables = [_read_column_table("localizations.csv")]
+    if any(_ in columns for _ in _MOLECULAR_MAP_MARKERS):
+        tables.insert(0, _read_column_table("molecular_maps.csv"))
+    descriptions = {}
+    for column in columns:
+        descriptions[column] = next(
+            (
+                description
+                for table in tables
+                for pattern, description in table
+                if pattern.fullmatch(column)
+            ),
+            None,
+        )
+    return descriptions
+
+
 #: Shapes that a pick region can take. "Circle" and "Square" are placed
-#: by a single click and share one global size; "Rectangle" is an
-#: oriented band of a global width drawn along its center axis;
-#: "Polygon", "Box" and "Brush" carry their own extent and have no
-#: global size.
+#: by a single click and have a size (diameter, side length);
+#: "Rectangle" is an oriented band of a given width drawn along its
+#: center axis; "Polygon", "Box" and "Brush" carry their own extent and
+#: have no size. Picks of different shapes and sizes can be mixed, see
+#: ``pick_shapes_and_sizes``.
 PICK_SHAPES = ("Circle", "Rectangle", "Polygon", "Square", "Box", "Brush")
 
-#: Pick shapes whose extent is defined per pick rather than by a single
-#: global size, i.e., those for which ``pick_size`` is None.
+#: Pick shapes whose extent is defined by the pick's coordinates rather
+#: than by a size, i.e., those for which ``pick_size`` is None.
 PICK_SHAPES_WITHOUT_SIZE = ("Polygon", "Box", "Brush")
 
 # Type alias
@@ -104,23 +231,45 @@ class _LazyQtModule:
 # imports PyQt6) but stay accessible as lib.<name>; they are resolved
 # lazily below so that importing picasso.lib does not require PyQt6.
 _QT_NAMES = (
+    "ask_pixelsize",
+    "load_or_ask_pixelsize",
     "Dialog",
     "UserSettingsDialog",
     "MetadataDialog",
     "ProgressDialog",
     "StatusDialog",
-    "ProgressType",
+    "ElidedStatusBar",
+    "use_elided_status_bar",
+    "TaskProgressDialog",
+    "TaskProgress",
+    "Task",
+    "run_task",
+    "run_with_status",
+    "CollapsibleHeader",
+    "CollapsibleGroupBox",
+    "remember_expanded_sections",
+    "resize_with_sections",
+    "resize_with_contents",
     "ScrollableGroupBox",
     "LogDoubleSpinBox",
+    "WrappingLabel",
     "RangeSlider",
+    "SpinBoxRangeSlider",
     "DensityContrastSlider",
+    "ContrastBar",
     "GenericPlotWindow",
     "RemoveColumnsDialog",
     "HelpButton",
+    "confirm_restore_defaults",
+    "contrast_slider_setting",
     "cancel_dialogs",
     "install_excepthook",
     "adjust_widget_size",
     "get_save_filename_ext_dialog",
+    "show_load_error",
+    "notify_config_load_error",
+    "FILE_LOAD_ERRORS",
+    "add_sound_notifications_menu",
 )
 
 
@@ -139,14 +288,83 @@ def __getattr__(name: str) -> Any:
 WINDOWS_MAX_WORKERS = 61
 
 
-def n_workers(cpu_utilization: float = 0.75) -> int:
+#: Default fraction of CPU cores available to rendering. Deliberately
+#: lower than Localize's 0.8: localization is a one-off batch job,
+#: whereas rendering runs continuously while a user interacts with the
+#: GUI, often on shared analysis workstations.
+RENDER_CPU_UTILIZATION_DEFAULT = 0.5
+#: localizations whose precision (lpx or lpy, nm) exceeds this are not
+#: rendered by the per-localization blur methods; settable per user in
+#: ``settings["Render"]["max_blur_width"]`` (see docs/render.rst)
+RENDER_MAX_BLUR_WIDTH_DEFAULT = 100.0
+#: default of ``settings["Render"]["interaction_subsample"]``: live
+#: previews of max(500,000, a tenth of the visible localizations) while
+#: panning and zooming (see ``picasso.gui.render``)
+RENDER_INTERACTION_SUBSAMPLE_DEFAULT = "auto"
+#: GPU memory (MB) the render backend may keep resident for uploaded
+#: localizations; ``settings["Render"]["gpu"]["vram_budget_mb"]``, 0 =
+#: unlimited (see docs/render.rst)
+RENDER_VRAM_BUDGET_MB_DEFAULT = 8192
+#: ``settings["Render"]["gpu"]["enabled"]``: "auto" renders on the GPU
+#: whenever one initializes, "on" additionally warns when it does not,
+#: "off" never touches the GPU
+RENDER_GPU_ENABLED_DEFAULT = "auto"
+#: ``settings["Render"]["gpu"]["adapter"]``: "high-performance",
+#: "low-power", or a substring of the adapter's name
+RENDER_GPU_ADAPTER_DEFAULT = "high-performance"
+#: requests with fewer localizations render on the CPU even when the
+#: GPU is enabled: the GPU's fixed cost per render (~6 ms) exceeds the
+#: CPU's time for them
+RENDER_GPU_MIN_LOCS = 20_000
+#: Leaf capacity of the quad-tree adaptive histogram (blur method
+#: "quadtree"): bins split while they hold more localizations, so every
+#: bin has a signal-to-noise ratio of about sqrt(capacity / 2) (10 -> 2.2;
+#: Baddeley et al. 2010 used 5)
+RENDER_QUADTREE_CAPACITY_DEFAULT = 10
+#: Jittered triangulation (blur method "triangulation", Baddeley et al.
+#: 2010): passes averaged, jitter width in units of the mean neighbor
+#: distance, and the most localizations in view the GUI renders it for
+#: (above, the histogram is shown: Qhull costs ~0.3 s per pass per
+#: 200k rows)
+RENDER_TRIANGULATION_PASSES_DEFAULT = 25
+RENDER_TRIANGULATION_JITTER_DEFAULT = 1.0
+RENDER_TRIANGULATION_MAX_LOCS_DEFAULT = 100_000
+#: how many times a rotated 3D localization counts towards
+#: ``RENDER_GPU_MIN_LOCS``: the projected z precision widens every
+#: footprint, so the CPU kernels cost 15-20x more per localization
+#: than in 2D, and the GPU wins from a few thousand localizations on
+RENDER_ROTATED_COST_FACTOR = 20
+
+
+def n_workers(
+    cpu_utilization: float = 0.75,
+    settings_section: str | None = None,
+) -> int:
     """Number of workers (processes or threads) to use for parallel
     computation.
 
     Parameters
     ----------
     cpu_utilization : float, optional
-        Fraction of the available CPUs to use. Default 0.75.
+        Fraction of the available CPUs to use. Default 0.75. When
+        ``settings_section`` is given, this acts as the fallback for an
+        invalid or missing setting.
+    settings_section : str, optional
+        Name of a section in the user settings file
+        (``~/.picasso/settings.yaml``, also editable via
+        ``File > Picasso settings`` in the GUIs) that overrides
+        ``cpu_utilization``. The file is read on every call, so changes
+        apply without restarting Picasso:
+
+        .. code-block:: yaml
+
+            Render:
+              cpu_utilization: 0.5  # fraction of CPU cores, in (0, 1)
+              max_workers: 4        # optional absolute cap
+
+        ``max_workers``, when set to a positive integer, additionally
+        caps the result. Rendering uses ``settings_section="Render"``
+        with ``RENDER_CPU_UTILIZATION_DEFAULT`` as the fallback.
 
     Returns
     -------
@@ -154,10 +372,65 @@ def n_workers(cpu_utilization: float = 0.75) -> int:
         ``cpu_utilization`` times the CPU count, at least 1 and, on
         Windows only, at most ``WINDOWS_MAX_WORKERS``.
     """
+    max_workers = None
+    if settings_section is not None:
+        settings = io.load_user_settings()
+        try:
+            value = settings[settings_section]["cpu_utilization"]
+        except Exception:
+            value = None
+        if isinstance(value, float) and 0.0 < value < 1.0:
+            cpu_utilization = value
+        try:
+            max_workers = settings[settings_section]["max_workers"]
+        except Exception:
+            max_workers = None
     n = max(1, int(cpu_utilization * multiprocessing.cpu_count()))
     if sys.platform == "win32":
         n = min(WINDOWS_MAX_WORKERS, n)
+    if (
+        isinstance(max_workers, int)
+        and not isinstance(max_workers, bool)
+        and max_workers >= 1
+    ):
+        n = min(n, max_workers)
     return n
+
+
+def release_free_memory() -> None:
+    """Collect garbage and hand the memory the process has freed back
+    to the operating system.
+
+    Freeing an array does not always shrink the process: the C
+    allocator keeps freed blocks for reuse, so the memory stays
+    reserved for Picasso while other programs could use it. This asks
+    the allocator to return it - ``malloc_trim`` on Linux,
+    ``malloc_zone_pressure_relief`` on macOS and ``HeapCompact`` of the
+    process heap on Windows. Only memory nothing references is
+    affected, so this is always safe, if not free: the garbage
+    collection and the trim take up to about a second for a large
+    process. Picasso's GUIs call it after a period of inactivity (see
+    ``picasso.gui.idle``).
+    """
+    import ctypes
+    import gc
+
+    # cycles, e.g., closed windows referenced by their own callbacks,
+    # are only freed by the cyclic garbage collector
+    gc.collect()
+    try:
+        if sys.platform.startswith("linux"):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        elif sys.platform == "darwin":
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libc.malloc_zone_pressure_relief(None, ctypes.c_size_t(0))
+        elif sys.platform == "win32":
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetProcessHeap.restype = ctypes.c_void_p
+            kernel32.HeapCompact.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            kernel32.HeapCompact(kernel32.GetProcessHeap(), 0)
+    except Exception:  # noqa: BLE001 - e.g., another C library (musl)
+        pass
 
 
 def normalize_frame_bounds(frame_bounds, n_frames):
@@ -241,8 +514,8 @@ def bin_z_steps(
         position of each step, the mean spot width per step, or a stack of
         bead volumes.
     z_binning : int
-        Number of consecutive steps per bin. 1 returns ``values``
-        unchanged.
+        Number of consecutive steps per bin. 1 returns a copy of
+        ``values``.
     axis : int, optional
         Axis of ``values`` that runs over the steps. Default 0.
 
@@ -264,7 +537,8 @@ def bin_z_steps(
     if z_binning < 1:
         raise ValueError(f"z binning must be at least 1, got {z_binning}.")
     if z_binning == 1:
-        return values
+        # a copy, so that callers may change either array in place
+        return values.copy()
     n_steps = values.shape[axis]
     n_bins = n_steps // z_binning
     if n_bins < 1:
@@ -285,13 +559,100 @@ def bin_z_steps(
     return np.moveaxis(binned, 0, axis)
 
 
+class OperationCanceled(Exception):
+    """Raised inside a long computation when the user canceled it.
+
+    The progress tracker of a GUI task (``lib_qt.TaskProgress``) raises it
+    from ``set_value`` once Cancel was pressed, so every progress update
+    of a computation doubles as a cancellation point, without the
+    computation knowing about Qt. Code that must clean up (e.g. shut down
+    a process pool) can catch it, clean up and re-raise.
+    """
+
+
+@runtime_checkable
+class Progress(Protocol):
+    """The progress tracker interface taken by Picasso's long-running
+    functions.
+
+    Every public function that reports progress takes one ``progress``
+    argument, which is one of:
+
+    * an object implementing this interface, e.g.,
+      ``picasso.lib.ProgressDialog`` or the ``TaskProgress`` of a GUI
+      task (``picasso.lib.run_task``);
+    * ``"console"``, which shows a tqdm progress bar per phase;
+    * None, which reports nothing.
+
+    The function sets the maximum of each phase itself and reports the
+    number of items finished so far, ending each phase at its maximum, so
+    a tracker never needs to know what the function computes. A custom
+    tracker can subclass :class:`MockProgress` and override the methods
+    it needs, e.g., only :meth:`set_value`.
+
+    The methods are called from the thread that called the function.
+    ``set_value`` and ``zero_progress`` may raise
+    :class:`OperationCanceled` to cancel the computation.
+    """
+
+    def set_value(self, value: int) -> None:
+        """Report the number of items finished in the current phase.
+
+        Parameters
+        ----------
+        value : int
+            Items finished so far, from 0 up to :meth:`maximum`.
+        """
+
+    def setMaximum(self, maximum: int) -> None:
+        """Set the number of items of the current phase.
+
+        Parameters
+        ----------
+        maximum : int
+            Number of items; 0 means unknown (a busy indicator).
+        """
+
+    def maximum(self) -> int:
+        """The maximum last set.
+
+        Returns
+        -------
+        maximum : int
+        """
+
+    def zero_progress(
+        self, description: str | None = None, unit: str | None = None
+    ) -> None:
+        """Start a new phase at zero progress.
+
+        Parameters
+        ----------
+        description : str, optional
+            Label of the new phase. None keeps the current one.
+        unit : str, optional
+            Name of one item of the new phase, e.g. "loc" (shown by the
+            console bar). None keeps the current one.
+        """
+
+    def close(self) -> None:
+        """Finish reporting."""
+
+
 class MockProgress:
-    """Class to mock a progress bar or dialog, allowing for calling
-    the same methods but not displaying anything.
+    """Progress tracker that reports nothing.
+
+    Implements the :class:`Progress` interface with methods that do
+    nothing (except remembering the maximum), so that a function can drive
+    progress unconditionally; ``normalize_progress(None)`` returns one.
+    Also a convenient base class for custom trackers, e.g.::
+
+        class PrintProgress(lib.MockProgress):
+            def set_value(self, value, *args, **kwargs):
+                print(f"{value} / {self.maximum()}")
 
     Every method accepts (and ignores) whatever the ``ProgressDialog``
-    interface passes, so a caller can drive progress unconditionally. See
-    :func:`normalize_progress`.
+    interface passes.
     """
 
     def __init__(self, *args, **kwargs):
@@ -314,6 +675,8 @@ class MockProgress:
         ----------
         maximum : int
             The value progress runs up to.
+        *args, **kwargs
+            Accepted and ignored, for ``ProgressDialog`` compatibility.
         """
         self._maximum = maximum
 
@@ -335,14 +698,17 @@ class MockProgress:
         pass
 
     def zero_progress(self, description=None, *args, **kwargs):
-        """Do nothing.
+        """Record the label of the new phase.
 
         Parameters
         ----------
         description : str, optional
-            Ignored; a real dialog would show it as the new phase's label.
+            Label of the new phase. None keeps the current one.
+        *args, **kwargs
+            Accepted and ignored, for ``ProgressDialog`` compatibility.
         """
-        pass
+        if description:
+            self.description_base = description
 
     def close(self, *args, **kwargs):
         """Do nothing."""
@@ -356,27 +722,13 @@ class MockProgress:
         """Do nothing."""
         pass
 
-    def get_iterator(self, start=0, end=100):
-        """A plain iterator, with no progress attached.
-
-        Parameters
-        ----------
-        start, end : int, optional
-            First and one-past-last value. Defaults 0 and 100.
-
-        Returns
-        -------
-        iterator : range
-        """
-        return range(start, end)
-
 
 class TqdmProgress:
-    """Class to absorb calls to ProgressDialog but is used to display
-    tqdm progress bar instead.
+    """Progress tracker showing a tqdm progress bar in the console, one
+    bar per phase.
 
-    Implements the same interface as ``ProgressDialog`` (see
-    ``normalize_progress``): the bar is armed lazily on the first
+    Implements the :class:`Progress` interface; ``normalize_progress``
+    returns one for ``"console"``. The bar is armed lazily on the first
     ``set_value`` call, using the description and maximum declared so
     far; ``zero_progress`` closes the current bar so that the next
     ``set_value`` starts a fresh one (a new phase)."""
@@ -387,21 +739,18 @@ class TqdmProgress:
         Parameters
         ----------
         unit : str, optional
-            Name of one iteration, shown by tqdm. Default "it".
-        **kwargs
-            ``description`` is used as the bar's label; anything else a real
-            progress dialog takes is accepted and ignored.
+            Name of one item, shown by tqdm. Default "it".
+        *args, **kwargs
+            ``description`` (keyword) is used as the bar's label; anything
+            else a real progress dialog takes is accepted and ignored.
         """
-        self.description_base = (
-            "" if "description" not in kwargs else kwargs["description"]
-        )
+        self.description_base = kwargs.get("description", "")
         self.iterator = None
         self.unit = unit
         self._maximum = 0
 
     def init(self, *args, **kwargs):
-        """Do nothing; the bar is armed lazily on the first
-        :meth:`set_value`."""
+        """Do nothing; the bar is armed on the first :meth:`set_value`."""
         pass
 
     def set_value(self, value, *args, **kwargs):
@@ -410,7 +759,9 @@ class TqdmProgress:
         Parameters
         ----------
         value : int
-            Cumulative progress so far.
+            Items finished so far in the current phase.
+        *args, **kwargs
+            Accepted and ignored, for ``ProgressDialog`` compatibility.
         """
         if self.iterator is None:
             self.iterator = tqdm(
@@ -426,11 +777,13 @@ class TqdmProgress:
         Parameters
         ----------
         maximum : int
-            The total the bar counts towards.
+            The total the bar counts towards; 0 means unknown.
+        *args, **kwargs
+            Accepted and ignored, for ``ProgressDialog`` compatibility.
         """
         self._maximum = maximum
         if self.iterator is not None:
-            self.iterator.total = maximum
+            self.iterator.total = maximum or None
             self.iterator.refresh()
 
     def maximum(self):
@@ -450,7 +803,7 @@ class TqdmProgress:
         """Do nothing; accepted for interface compatibility with Qt."""
         pass
 
-    def zero_progress(self, description=None, *args, **kwargs):
+    def zero_progress(self, description=None, *args, unit=None, **kwargs):
         """Close the current bar so the next :meth:`set_value` starts a fresh
         one, i.e. a new phase.
 
@@ -458,9 +811,16 @@ class TqdmProgress:
         ----------
         description : str, optional
             Label of the new phase. None keeps the current one.
+        unit : str, optional
+            Name of one item of the new phase. None keeps the current
+            one.
+        *args, **kwargs
+            Accepted and ignored, for ``ProgressDialog`` compatibility.
         """
         if description:
             self.description_base = description
+        if unit:
+            self.unit = unit
         self.close()
 
     def close(self, *args, **kwargs):
@@ -477,51 +837,28 @@ class TqdmProgress:
         """Do nothing; there is no console equivalent."""
         pass
 
-    def get_iterator(self, start=0, end=100, unit="segment"):
-        """Get an iterator that drives the progress bar.
-
-        Parameters
-        ----------
-        start, end : int, optional
-            First and one-past-last value of the iteration. Defaults 0 and
-            100.
-        unit : str, optional
-            Name of one iteration, shown by tqdm. Default "segment".
-
-        Returns
-        -------
-        iterator : tqdm.tqdm
-            Iterator over ``range(start, end)``, also stored on the instance.
-        """
-        self.close()
-        iterator = tqdm(
-            range(start, end),
-            desc=self.description_base,
-            unit=unit,
-        )
-        self.iterator = iterator
-        return iterator
-
 
 def normalize_progress(
-    progress: Any,
+    progress: Progress | Literal["console"] | None,
     description: str = "",
     unit: str = "it",
-) -> Any:
-    """Normalize a public ``progress``/``callback`` argument to an
-    object with the ``ProgressDialog`` interface (``set_value``,
-    ``setMaximum``, ``zero_progress``, ...), so that callers can drive
-    progress with plain method calls instead of checking which kind of
-    tracker they hold (which would also pull in Qt in headless runs):
+) -> Progress:
+    """Normalize a public ``progress`` argument to a :class:`Progress`
+    tracker, so that callers can drive progress with plain method calls
+    instead of checking which kind of tracker they hold (which would also
+    pull in Qt in headless runs):
 
     * ``None`` -> ``MockProgress`` (reports nothing),
     * ``"console"`` -> ``TqdmProgress`` (tqdm bar in the console),
     * anything else (e.g. a ``lib.ProgressDialog``) is returned
       unchanged, as long as it exposes the interface.
 
+    Public functions that create the tracker should also close it, see
+    :func:`tracked_progress`.
+
     Parameters
     ----------
-    progress : None, "console", or ProgressType
+    progress : Progress, "console" or None
         The public progress argument.
     description : str, optional
         Initial description for a newly created ``TqdmProgress``.
@@ -532,8 +869,8 @@ def normalize_progress(
 
     Returns
     -------
-    progress : ProgressType
-        Object implementing the ``ProgressDialog`` interface.
+    progress : Progress
+        Object implementing the :class:`Progress` interface.
     """
     if progress is None:
         return MockProgress()
@@ -542,15 +879,85 @@ def normalize_progress(
             return TqdmProgress(description=description, unit=unit)
         raise ValueError(
             f"Invalid progress argument: {progress!r}. Must be None, "
-            "'console', or an object with the ProgressDialog interface."
+            "'console', or an object with the Progress interface."
         )
     if not callable(getattr(progress, "set_value", None)):
         raise TypeError(
             f"Invalid progress argument: {progress!r}. Must be None, "
-            "'console', or an object with the ProgressDialog interface "
-            "(set_value, setMaximum, zero_progress, ...)."
+            "'console', or an object with the Progress interface "
+            "(set_value, setMaximum, maximum, zero_progress, close), see "
+            "picasso.lib.Progress."
         )
     return progress
+
+
+@contextlib.contextmanager
+def tracked_progress(
+    progress: Progress | Literal["console"] | None,
+    description: str = "",
+    unit: str = "it",
+) -> Iterator[Progress]:
+    """Normalize a public ``progress`` argument for the duration of a
+    ``with`` block, closing the tracker afterwards if it was created here.
+
+    A tracker passed in by the caller (e.g. a GUI dialog, or the tracker of
+    an enclosing Picasso function) is left open, since the caller may
+    report further phases with it; one created from ``"console"`` is
+    closed, so that its last bar ends.
+
+    Parameters
+    ----------
+    progress : Progress, "console" or None
+        The public progress argument.
+    description, unit : str, optional
+        Passed to :func:`normalize_progress`.
+
+    Yields
+    ------
+    progress : Progress
+        Object implementing the :class:`Progress` interface.
+    """
+    tracker = normalize_progress(progress, description, unit)
+    try:
+        yield tracker
+    finally:
+        if tracker is not progress:
+            tracker.close()
+
+
+def start_phase(
+    progress: Progress,
+    description: str,
+    maximum: int,
+    unit: str | None = None,
+) -> None:
+    """Start a new progress phase: set its maximum and label and reset the
+    progress to zero.
+
+    Parameters
+    ----------
+    progress : Progress
+        A normalized tracker, see :func:`normalize_progress`.
+    description : str
+        Label of the phase.
+    maximum : int
+        Number of items of the phase; 0 means unknown (a busy indicator).
+    unit : str, optional
+        Name of one item, shown in the console bar. None keeps the
+        current one.
+
+    Raises
+    ------
+    OperationCanceled
+        If the tracker reports that the user canceled the computation.
+    """
+    # new phase first, so a console bar of the previous phase keeps its
+    # own maximum when it closes
+    if unit is not None:
+        progress.zero_progress(description, unit=unit)
+    else:
+        progress.zero_progress(description)
+    progress.setMaximum(maximum)
 
 
 class AutoDict(collections.defaultdict):
@@ -567,96 +974,19 @@ class AutoDict(collections.defaultdict):
 def deprecation_warning(message: str) -> None:
     """Display a deprecation warning message.
 
+    Issued as a ``FutureWarning``, which Python shows by default, at the
+    line that called the deprecated function. New deprecations are
+    declared with ``picasso.deprecation.deprecated`` or
+    ``picasso.deprecation.register`` instead, which also record when
+    the name may be removed.
+
     Parameters
     ----------
     message : str
         The deprecation warning message to be displayed.
     """
-    warnings.warn(message, DeprecationWarning, stacklevel=2)
-
-
-def get_sound_notification_path() -> str | None:
-    """Return the path to the sound notification file from the user
-    settings file. If the file is not found or not specified, return
-    None.
-
-    Returns
-    -------
-    path : str or None
-        Path to the sound notification file or None if not found or not
-        specified.
-    """
-    settings = io.load_user_settings()
-    if "Sound_notification" not in settings:  # add default settings (no sound)
-        settings["Sound_notification"]["filename"] = None
-        io.save_user_settings(settings)
-    filename = settings["Sound_notification"]["filename"]
-    sounds_dir = _sound_notification_dir()
-    if filename is not None and os.path.isfile(
-        os.path.join(sounds_dir, filename)
-    ):
-        ext = os.path.splitext(filename)[1].lower()
-        if ext not in [".mp3", ".wav"]:
-            path = None
-        else:
-            path = os.path.join(sounds_dir, filename)
-    else:
-        path = None
-    return path
-
-
-def get_available_sound_notifications() -> list[str | None]:
-    """Get a list of file names of the available sound notifications in
-    the folder ``~/.picasso/notification_sounds``.
-
-    Returns
-    -------
-    filenames : list of strs
-        List of file names of the available sound notifications.
-    """
-    sounds_dir = _sound_notification_dir()
-    filenames = [
-        _
-        for _ in os.listdir(sounds_dir)
-        if os.path.isfile(os.path.join(sounds_dir, _))
-        and os.path.splitext(_)[1].lower() in [".mp3", ".wav"]
-    ]
-    filenames = ["None"] + filenames
-    return filenames
-
-
-def set_sound_notification(action: QtGui.QAction) -> None:
-    """Save the selected sound notification in the user settings
-    file.
-
-    Parameters
-    ----------
-    action : QtGui.QAction
-        The action representing the selected sound notification.
-    """
-    settings = io.load_user_settings()
-    selected_sound = action.objectName()  # file name with extension
-    settings["Sound_notification"]["filename"] = selected_sound
-    io.save_user_settings(settings)
-    # play selected sound as a preview
-    play_path = get_sound_notification_path()
-    playsound(play_path, block=False) if play_path is not None else None
-
-
-def _sound_notification_dir() -> str:
-    """Return the path to the user sound notification folder
-    (``~/.picasso/notification_sounds``)."""
-    return io.notification_sounds_directory()
-
-
-def open_sound_notifications_folder() -> None:
-    """Open the user sound notification folder
-    (``~/.picasso/notification_sounds``) in the system file browser."""
-    from PyQt6 import QtCore, QtGui
-
-    QtGui.QDesktopServices.openUrl(
-        QtCore.QUrl.fromLocalFile(_sound_notification_dir())
-    )
+    # 3: this function, the deprecated function, its caller
+    warnings.warn(message, FutureWarning, stacklevel=3)
 
 
 def get_from_metadata(
@@ -704,17 +1034,230 @@ def get_from_metadata(
         raise ValueError("info must be a dict or a list of dicts.")
 
 
+def step_info(step: str, **entries: Any) -> dict:
+    """Metadata dict recording one processing step, to be appended to the
+    metadata of the localizations (or other files) the step produced.
+
+    Starts with ``"Generated by"`` (``"Picasso v<version> <step>"``,
+    which the metadata viewers show), ``"Picasso version"`` and
+    ``"Step"``, the parts that code reads, e.g., to find the filter
+    steps of a file; ``entries`` follow.
+
+    Parameters
+    ----------
+    step : str
+        Name of the step, e.g. ``"Filter"`` or ``"Render : Pick"``.
+    **entries
+        Further metadata of the step, e.g., its parameters. Keys that
+        are not Python identifiers are passed by unpacking a dict.
+
+    Returns
+    -------
+    info : dict
+        The metadata of the step.
+
+    See Also
+    --------
+    append_metadata : Add the step to the metadata of localizations.
+
+    Examples
+    --------
+    >>> from picasso import lib
+    >>> entry = lib.step_info("My analysis", **{"Radius (nm)": 50.0})
+    >>> info = lib.append_metadata(info, entry)
+    """
+    return {
+        "Generated by": f"Picasso v{__version__} {step}",
+        "Picasso version": __version__,
+        "Step": step,
+        **entries,
+    }
+
+
+def append_metadata(
+    info: list[dict] | dict | None, entry: dict | list[dict]
+) -> list[dict]:
+    """Localization metadata with one or more entries appended, e.g.,
+    the record of a processing step (see :func:`step_info`).
+
+    Picasso's processing functions return the complete metadata of
+    their output in this way, so it can be saved as it is (see
+    ``io.save_locs``). Use this function to record steps of your own.
+
+    Parameters
+    ----------
+    info : list of dicts, dict or None
+        Metadata of the localizations, e.g., from ``io.load_locs``. A
+        single dict is treated as a list of one; None as an empty list.
+    entry : dict or list of dicts
+        The entry to append, or several entries, appended in order.
+
+    Returns
+    -------
+    new_info : list of dicts
+        A new list: copies of the entries of ``info`` followed by
+        copies of ``entry``. Neither argument is modified, and setting
+        a key of the result (e.g., with :func:`overwrite_metadata`) does
+        not change them either. Nested values, e.g., lists, are not
+        copied but shared.
+
+    Raises
+    ------
+    TypeError
+        If ``info`` or ``entry`` is not a dict or a list of dicts.
+
+    Examples
+    --------
+    >>> from picasso import io, lib
+    >>> locs, info = io.load_locs("locs.hdf5")
+    >>> locs = locs[locs["photons"] > 1000]
+    >>> info = lib.append_metadata(
+    ...     info, lib.step_info("Photon cut", **{"Min. photons": 1000})
+    ... )
+    >>> io.save_locs("locs_bright.hdf5", locs, info)
+    """
+    entries = []
+    for name, value in (("info", info), ("entry", entry)):
+        if value is None and name == "info":
+            continue
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, list) or not all(
+            isinstance(item, dict) for item in value
+        ):
+            raise TypeError(
+                f"{name} must be a dict or a list of dicts, got "
+                f"{type(value).__name__}."
+            )
+        entries.extend(dict(item) for item in value)
+    return entries
+
+
+def field_of_view(info: list[dict] | dict) -> tuple[float, float]:
+    """Size of the field of view in nm.
+
+    The metadata records the movie size in camera pixels (``Width``,
+    ``Height``) and the camera pixel size in nm (``Pixelsize``); the
+    field of view spans ``[0, Width * Pixelsize)`` in x and
+    ``[0, Height * Pixelsize)`` in y, the range ``ensure_sanity`` keeps.
+
+    Parameters
+    ----------
+    info : list of dicts or dict
+        Localization metadata.
+
+    Returns
+    -------
+    width, height : float
+        Extent of the field of view in x and y, in nm.
+
+    Raises
+    ------
+    KeyError
+        If ``Width``, ``Height`` or ``Pixelsize`` is missing.
+
+    Examples
+    --------
+    >>> from picasso import lib
+    >>> lib.field_of_view([{"Width": 512, "Height": 256, "Pixelsize": 130}])
+    (66560.0, 33280.0)
+    """
+    pixelsize = float(get_from_metadata(info, "Pixelsize", raise_error=True))
+    width = get_from_metadata(info, "Width", raise_error=True)
+    height = get_from_metadata(info, "Height", raise_error=True)
+    return float(width) * pixelsize, float(height) * pixelsize
+
+
+def _is_filter_dict(entry: Any) -> bool:
+    """Whether a metadata entry records a Filter step: its ``Step`` is
+    ``"Filter"`` or, for entries saved before Picasso 1.0 that have no
+    ``Step``, its ``Generated by`` value contains ``"Filter"``."""
+    if not isinstance(entry, dict):
+        return False
+    if "Step" in entry:
+        return entry["Step"] == "Filter"
+    return "Filter" in str(entry.get("Generated by", ""))
+
+
+def _merge_filter_range(
+    ranges: dict, missing: list, current: set, key, xmin: float, xmax: float
+) -> None:
+    """Intersect one column's [min, max] filter range into ``ranges``.
+
+    Appends ``key`` to ``missing`` instead when it is absent from
+    ``current``.
+    """
+    if key not in current:
+        missing.append(key)
+        return
+    if key in ranges:
+        ranges[key][0] = max(ranges[key][0], xmin)
+        ranges[key][1] = min(ranges[key][1], xmax)
+    else:
+        ranges[key] = [xmin, xmax]
+
+
+#: Metadata key of a Filter step dict holding its filter conditions, in
+#: the order they were applied (see :mod:`picasso.expression`).
+FILTER_STEPS_KEY = "Filter steps"
+
+
+def _is_range_entry(key: Any, value: Any) -> bool:
+    """Whether a Filter metadata item is a ``column: [min, max]`` range."""
+    return (
+        key not in ("Generated by", "Removed columns", FILTER_STEPS_KEY)
+        and isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(isinstance(v, (int, float)) for v in value)
+    )
+
+
+def _extract_filter_dict(
+    d: dict, current: set, ranges: dict, missing: list, to_remove_all: list
+) -> None:
+    """Fold one filter-step metadata dict into the running totals."""
+    for key, value in d.items():
+        if key == "Removed columns" and isinstance(value, (list, tuple)):
+            to_remove_all.extend(value)
+        elif _is_range_entry(key, value):
+            _merge_filter_range(
+                ranges, missing, current, key, float(value[0]), float(value[1])
+            )
+
+
+def _filter_dicts(info: list[dict]) -> list[dict]:
+    """Metadata dicts written by Filter, oldest first."""
+    return [d for d in info if _is_filter_dict(d)]
+
+
+def _dedupe_preserve_order(items: list) -> list:
+    """``items`` with duplicates removed, keeping first-seen order."""
+    seen: set = set()
+    result = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
 def extract_filter_steps(
     info: list[dict],
     current_columns,
-) -> tuple[dict[str, list[float]], list[str], list[str]]:  # noqa: C901
-    """Parse filter steps out of a Picasso Filter metadata list.
+) -> tuple[dict[str, list[float]], list[str], list[str]]:
+    """Parse the per-column filter ranges out of a Picasso Filter
+    metadata list.
 
-    Iterates ``info`` oldest -> newest. A dict is treated as a filter
-    dict when its ``Generated by`` value contains ``"Filter"``. Numeric
-    [min, max] ranges for columns present in ``current_columns`` are
-    intersected; columns absent from the current data are reported as
-    missing instead of being applied.
+    Iterates ``info`` oldest -> newest over the dicts that record a
+    Filter step (``"Step": "Filter"``, see :func:`step_info`, or, saved
+    before Picasso 1.0, a ``Generated by`` value with ``"Filter"``).
+    Numeric [min, max] ranges for columns present in
+    ``current_columns`` are intersected; columns absent from the current
+    data are reported as missing instead of being applied.
+
+    The ranges summarize the column limits only; conditions such as
+    ``photons > median(photons)`` are left out. The complete, ordered
+    filter steps are given by :func:`extract_filter_recipe`.
 
     Parameters
     ----------
@@ -737,85 +1280,144 @@ def extract_filter_steps(
     to_remove_all = []
     missing = []
 
-    for d in info:
-        if not isinstance(d, dict):
-            continue
-        gen_by = get_from_metadata(d, "Generated by", default="")
-        if "Filter" not in str(gen_by):
-            continue
-        for key, value in d.items():
-            if key == "Generated by":
-                continue
-            if key == "Removed columns" and isinstance(value, (list, tuple)):
-                to_remove_all.extend(value)
-                continue
-            if (
-                isinstance(value, (list, tuple))
-                and len(value) == 2
-                and all(isinstance(v, (int, float)) for v in value)
-            ):
-                xmin, xmax = float(value[0]), float(value[1])
-                if key not in current:
-                    missing.append(key)
-                    continue
-                if key in ranges:
-                    ranges[key][0] = max(ranges[key][0], xmin)
-                    ranges[key][1] = min(ranges[key][1], xmax)
-                else:
-                    ranges[key] = [xmin, xmax]
+    for d in _filter_dicts(info):
+        _extract_filter_dict(d, current, ranges, missing, to_remove_all)
 
     to_remove = [c for c in to_remove_all if c in current]
-    for c in to_remove_all:
-        if c not in current:
-            missing.append(c)
+    missing.extend(c for c in to_remove_all if c not in current)
 
-    seen: set = set()
-    missing_unique: list[str] = []
-    for c in missing:
-        if c not in seen:
-            seen.add(c)
-            missing_unique.append(c)
+    return ranges, to_remove, _dedupe_preserve_order(missing)
 
-    return ranges, to_remove, missing_unique
+
+def extract_filter_recipe(
+    info: list[dict],
+    current_columns,
+) -> tuple[list[str], list[str], list[str]]:
+    """Parse the ordered filter steps out of a Picasso Filter metadata
+    list.
+
+    Iterates ``info`` oldest -> newest over the dicts that record a
+    Filter step (``"Step": "Filter"``, see :func:`step_info`, or, saved
+    before Picasso 1.0, a ``Generated by`` value with ``"Filter"``).
+    Each dict contributes its ``"Filter steps"`` conditions in the order
+    they were applied; a dict without them (saved before Picasso 1.0)
+    contributes its ``column: [min, max]`` ranges as conditions
+    ``min < column < max``.
+    The order matters for conditions with statistics such as
+    ``photons > median(photons)``, which are computed over the
+    localizations left by the previous steps.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Localization metadata loaded via ``io.load_info``.
+    current_columns : iterable of str
+        Columns available in the target localizations DataFrame.
+
+    Returns
+    -------
+    steps : list of str
+        Conditions to apply in this order (see
+        :func:`picasso.expression.condition`). Steps that need a column
+        absent from the current data are skipped.
+    to_remove : list[str]
+        Columns to drop after filtering (present in current data).
+    missing : list[str]
+        Columns referenced in metadata but absent from current data.
+
+    Raises
+    ------
+    picasso.expression.ExpressionError
+        If a recorded step cannot be parsed.
+    """
+    from picasso import expression
+
+    current = set(current_columns)
+    variables = set(expression.METADATA_VARIABLES)
+    steps = []
+    to_remove_all = []
+    missing = []
+
+    for d in _filter_dicts(info):
+        recorded = d.get(FILTER_STEPS_KEY)
+        if isinstance(recorded, (list, tuple)):
+            candidates = [str(step) for step in recorded]
+        else:
+            candidates = [
+                expression.range_expression(key, value[0], value[1])
+                for key, value in d.items()
+                if _is_range_entry(key, value)
+            ]
+        for step in candidates:
+            absent = sorted(expression.names(step) - current - variables)
+            if absent:
+                missing.extend(absent)
+            else:
+                steps.append(step)
+        removed = d.get("Removed columns")
+        if isinstance(removed, (list, tuple)):
+            to_remove_all.extend(removed)
+
+    to_remove = [c for c in to_remove_all if c in current]
+    missing.extend(c for c in to_remove_all if c not in current)
+
+    return steps, to_remove, _dedupe_preserve_order(missing)
 
 
 def apply_filter_steps(
     locs: pd.DataFrame,
-    info: list[dict],
-) -> tuple[pd.DataFrame, dict[str, list[float]], list[str], list[str]]:
-    """Apply Picasso Filter steps recorded in ``info`` to ``locs``.
+    info: list[dict] | None = None,
+    *,
+    recipe: list[dict],
+) -> tuple[pd.DataFrame, list[dict], list[str]]:
+    """Apply the Picasso Filter steps recorded in the metadata of
+    another file (``recipe``) to ``locs``.
 
-    Thin wrapper around :func:`extract_filter_steps`: it parses the
-    filter recipe out of the metadata, intersects each per-column
-    [min, max] range against ``locs``, drops any "Removed columns",
-    and reports columns that were referenced by the metadata but absent
-    from ``locs``.
+    The steps from :func:`extract_filter_recipe` are applied in order,
+    then the "Removed columns" are dropped. Columns referenced by the
+    recipe but absent from ``locs`` are reported.
 
     Parameters
     ----------
     locs : pd.DataFrame
         Localizations to filter.
-    info : list of dicts
-        Localization metadata loaded via ``io.load_info``.
+    info : list of dicts or None, optional
+        Metadata of ``locs``. It gives ``pixelsize`` to steps that use
+        it (if None, the pixel size in ``recipe`` is used) and is
+        carried over into the returned metadata. Default is None.
+    recipe : list of dicts
+        Metadata of the filtered file whose steps are replayed, e.g.,
+        loaded via ``io.load_info``.
 
     Returns
     -------
     filtered_locs : pd.DataFrame
-        ``locs`` with the range filters and column removals applied.
-    ranges : dict[str, list[float]]
-        Column -> [min, max] that were applied.
-    to_remove : list[str]
-        Columns that were dropped.
+        ``locs`` with the filter steps and column removals applied.
+    info : list of dicts
+        Metadata of ``filtered_locs``: ``info`` with a Filter entry
+        listing the applied steps and removed columns appended, see
+        ``lib.append_metadata`` and ``expression.filter_entry``.
     missing : list[str]
-        Columns referenced in ``info`` but not present in ``locs``
+        Columns referenced in ``recipe`` but not present in ``locs``
         (skipped, not applied).
+
+    Raises
+    ------
+    picasso.expression.ExpressionError
+        If a recorded step cannot be evaluated on ``locs``.
     """
-    ranges, to_remove, missing = extract_filter_steps(info, locs.columns)
-    for field, (xmin, xmax) in ranges.items():
-        locs = locs[(locs[field] > xmin) & (locs[field] < xmax)]
+    from picasso import expression
+
+    steps, to_remove, missing = extract_filter_recipe(recipe, locs.columns)
+    variables = expression.variables_from_info(
+        recipe if info is None else info
+    )
+    for step in steps:
+        locs = locs[expression.condition(step, locs, variables)]
     if to_remove:
         locs = locs.drop(columns=to_remove)
-    return locs, ranges, to_remove, missing
+    entry = expression.filter_entry(steps, removed_columns=to_remove)
+    return locs, append_metadata(info, entry), missing
 
 
 def overwrite_metadata(
@@ -863,6 +1465,218 @@ def overwrite_metadata(
     return info
 
 
+#: Metadata keys holding the translation of the localizations from the
+#: camera frame applied by ``fit_canvas`` (nm, a whole number of camera
+#: pixels); subtract it to return to the camera coordinates.
+CANVAS_OFFSET_KEYS = ("Canvas offset x (nm)", "Canvas offset y (nm)")
+#: Metadata keys holding the size of the camera image (camera pixels),
+#: stored by ``fit_canvas`` once ``Width`` or ``Height`` differ from it
+CAMERA_SIZE_KEYS = ("Camera Width", "Camera Height")
+
+
+def fit_canvas(
+    locs: list[pd.DataFrame], infos: list[list[dict]]
+) -> tuple[list[pd.DataFrame], list[list[dict]], list[tuple[int, int]]]:
+    """Fit the canvas (``Width`` and ``Height`` in the metadata) of one
+    or more channels to their localizations, so that none is removed by
+    ``ensure_sanity``, e.g., when saving.
+
+    The canvas is recomputed from the camera frame, i.e., from the
+    coordinates minus the current offset (``CANVAS_OFFSET_KEYS``, 0 if
+    missing):
+
+    - The offset becomes the smallest whole number of camera pixels
+      (stored in nm) that makes every coordinate of every channel
+      non-negative (0 if none is negative). It is the same for all
+      channels, so their relative position is preserved.
+    - ``Width`` and ``Height`` become the camera size
+      (``CAMERA_SIZE_KEYS``, or the current ``Width`` and ``Height`` if
+      missing) or the extent of the localizations, whichever is
+      larger, plus the offset.
+
+    The canvas thus grows and shrinks with the localizations, but it
+    never becomes smaller than the camera image, which stays at the
+    offset. For example, moving a channel beyond the left edge and
+    back restores the original canvas.
+
+    Unlike the processing functions, which return new localizations
+    and metadata, this function modifies its input in place, as it
+    maintains the canvas of data that is being edited, e.g., in Render
+    (translated columns are replaced with new arrays rather than
+    modified in memory, so caches keyed on the array memory, e.g., the
+    GPU uploads, see the change). No metadata entry is added: the
+    offset and the camera size are stored in the last metadata
+    dictionary of each channel once they differ from the defaults.
+
+    Parameters
+    ----------
+    locs : list of pd.DataFrames
+        Localizations of each channel.
+    infos : list of lists of dicts
+        Metadata of each channel.
+
+    Returns
+    -------
+    locs : list of pd.DataFrames
+        The input localizations, translated if needed.
+    infos : list of lists of dicts
+        The input metadata with the updated canvas.
+    shifts : list of tuples of floats
+        Translation ``(dx, dy)`` applied to each channel in this call
+        (nm), e.g., to move picks along with the localizations.
+        Channels that shared an offset share the shift.
+
+    Raises
+    ------
+    KeyError
+        If ``Width``, ``Height`` or ``Pixelsize`` is missing from the
+        metadata.
+    """
+
+    def finite(locs, column):
+        # NaN and inf are removed by ensure_sanity, not translated
+        values = locs[column].to_numpy()
+        return values[np.isfinite(values)]
+
+    extents = [(finite(locs_, "x"), finite(locs_, "y")) for locs_ in locs]
+    pixelsizes = [
+        float(get_from_metadata(info, "Pixelsize", raise_error=True))
+        for info in infos
+    ]
+    offsets = [
+        [get_from_metadata(info, key, 0) for key in CANVAS_OFFSET_KEYS]
+        for info in infos
+    ]
+
+    # the new offset, from the minimum in the camera frame, in whole
+    # camera pixels (of the first channel's pixel size)
+    pixelsize = pixelsizes[0] if pixelsizes else 1.0
+    new_offset = []
+    for axis in range(2):
+        camera_min = [
+            ext[axis].min() - offset[axis]
+            for ext, offset in zip(extents, offsets)
+            if len(ext[axis])
+        ]
+        lowest = min(camera_min, default=0)
+        pixels = int(np.ceil(-lowest / pixelsize)) if lowest < 0 else 0
+        new_offset.append(pixels * pixelsize)
+
+    shifts = []
+    for locs_, ext, info, offset, ps in zip(
+        locs, extents, infos, offsets, pixelsizes
+    ):
+        shift = tuple(float(new - old) for new, old in zip(new_offset, offset))
+        for column, delta in zip(("x", "y"), shift):
+            if delta:
+                locs_[column] = locs_[column].to_numpy() + np.float32(delta)
+        shifts.append(shift)
+
+        for axis in range(2):
+            _fit_canvas_axis(
+                info, axis, ext[axis], shift[axis], new_offset[axis], ps
+            )
+    return locs, infos, shifts
+
+
+def _fit_canvas_axis(
+    info: list[dict],
+    axis: int,
+    values: np.ndarray,
+    shift: float,
+    offset: float,
+    pixelsize: float,
+) -> None:
+    """Update the canvas size, camera size and offset of one channel
+    along one axis in place, see ``fit_canvas``.
+
+    Parameters
+    ----------
+    info : list of dicts
+        Metadata of the channel.
+    axis : {0, 1}
+        0 for x (``Width``), 1 for y (``Height``).
+    values : np.ndarray
+        Finite coordinates of the channel along ``axis`` before the
+        shift (nm).
+    shift : float
+        Translation applied to the channel along ``axis`` (nm).
+    offset : float
+        The new canvas offset along ``axis`` (nm).
+    pixelsize : float
+        Camera pixel size of the channel (nm); the canvas size is a
+        number of camera pixels.
+    """
+    size_key = ("Width", "Height")[axis]
+    camera_key = CAMERA_SIZE_KEYS[axis]
+    offset_key = CANVAS_OFFSET_KEYS[axis]
+    stored = get_from_metadata(info, camera_key)
+    camera = stored
+    if camera is None:
+        camera = get_from_metadata(info, size_key, raise_error=True)
+    value = camera + int(round(offset / pixelsize))
+    if len(values):
+        # strictly x < Width * Pixelsize is kept by ensure_sanity, hence + 1
+        top = (values.max() + np.float32(shift)) / pixelsize
+        value = max(value, int(np.floor(top)) + 1)
+    # the canvas size is read from the first and from the last
+    # dictionary in different places, so every occurrence is set
+    for inf in info:
+        if size_key in inf:
+            inf[size_key] = int(value)
+    if value != camera or stored is not None:
+        info[-1][camera_key] = int(camera)
+    if offset or get_from_metadata(info, offset_key):
+        info[-1][offset_key] = float(offset)
+
+
+def translate_picks(
+    picks: list, shape: str | list[str] | None, dx: float, dy: float
+) -> list:
+    """Translate picks by ``(dx, dy)`` nm, e.g., to follow
+    localizations moved by ``fit_canvas``.
+
+    Parameters
+    ----------
+    picks : list
+        Picks in the format of the Render window (see
+        ``gui.render.View._picks``).
+    shape : {"Circle", "Rectangle", "Polygon", "Square", "Box", \
+            "Brush"}, list of str or None
+        Shape of the picks, or one shape per pick (see
+        ``pick_shapes_and_sizes``). None is allowed only with no picks.
+    dx, dy : float
+        Translation in nm.
+
+    Returns
+    -------
+    translated : list
+        New list of translated picks; sizes (e.g., brush widths) are
+        kept.
+    """
+
+    def point(p):
+        return (p[0] + dx, p[1] + dy)
+
+    def translate(pick, shape):
+        if shape in ("Circle", "Square"):
+            return point(pick)
+        if shape in ("Rectangle", "Box"):
+            return (point(pick[0]), point(pick[1]))
+        if shape == "Polygon":
+            return [point(v) for v in pick]
+        if shape == "Brush":
+            return [(width, [point(p) for p in path]) for width, path in pick]
+        raise ValueError(f"Unrecognized pick shape: {shape}")
+
+    if not len(picks):
+        return []
+    shapes = [shape] * len(picks) if isinstance(shape, str) else shape
+    if shapes is None or len(shapes) != len(picks):
+        raise ValueError("Give one pick shape, or one shape per pick.")
+    return [translate(pick, s) for pick, s in zip(picks, shapes)]
+
+
 def get_colors(n_channels):
     """Create a list with rgb channels for each channel.
 
@@ -906,8 +1720,8 @@ def is_hexadecimal(text):
 
 
 def is_path_available(
-    path: str, *, check_ext: str | list[str] = "", parent=None
-) -> bool:
+    path: str, *, check_ext: str | list[str] = ""
+) -> list[bool]:
     """Check if a file or folder exists at the given path. Returns True
     if there is not such path. Returns False if the path already exists.
     Allows to easily change the extension of the path.
@@ -919,11 +1733,6 @@ def is_path_available(
     check_ext : str or list of str, optional
         Other extension(s) to be checked if they're available. Default
         is "".
-    parent : QWidget, optional
-        Parent widget for the error message box if raise_error is True.
-        A message box will be displayed showing asking if the user wants
-        to continue without the file or folder if the path does not
-        exist.
 
     Returns
     -------
@@ -942,33 +1751,7 @@ def is_path_available(
         paths = [os.path.splitext(path)[0] + ext for ext in check_ext]
     else:
         paths = [path]
-    paths_available = []
-    for path in paths:
-        if os.path.exists(path):
-            if parent is not None:
-                from PyQt6 import QtWidgets
-
-                box = QtWidgets.QMessageBox(parent)
-                box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
-                box.setWindowTitle("File or folder already exists")
-                box.setText(
-                    f"The path '{path}' already exists."
-                    "\nDo you wish to overwrite it?"
-                )
-                box.setStandardButtons(
-                    QtWidgets.QMessageBox.StandardButton.Yes
-                    | QtWidgets.QMessageBox.StandardButton.No
-                )
-                result = box.exec()
-                if result != QtWidgets.QMessageBox.StandardButton.Yes:
-                    paths_available.append(False)
-                else:
-                    paths_available.append(True)
-            else:
-                paths_available.append(False)
-        else:
-            paths_available.append(True)
-    return paths_available
+    return [not os.path.exists(path) for path in paths]
 
 
 @numba.njit
@@ -1035,7 +1818,9 @@ def fit_cum_exp(data: FloatArray1D) -> dict:
     result : dict
         Contains the best fit parameters and the fitted data.
     """
-    data.sort()
+    # a sorted copy: sorting in place reordered the caller's array, e.g.,
+    # a column of the localizations (read-only from pandas 3 on)
+    data = np.sort(data)
     n = len(data)
     y = np.arange(1, n + 1)
     data_min = data.min()
@@ -1076,6 +1861,61 @@ def estimate_kinetic_rate(data: FloatArray1D) -> float:
     else:
         rate = np.nanmean(data)
     return rate
+
+
+#: Opacity of histogram bars that are filled and outlined, so that the
+#: outline in the full color stands out.
+OUTLINED_FILL_ALPHA = 0.55
+
+
+def histogram_style(
+    color: str | tuple,
+    fill: bool = True,
+    outline: bool = False,
+    fill_alpha: float | None = None,
+    line_width: float | None = None,
+) -> dict:
+    """Matplotlib properties of histogram bars: filled, filled with an
+    outline or outlined only.
+
+    The properties apply to the patches of ``Axes.hist`` (with
+    ``histtype="stepfilled"``), ``Axes.stairs`` and ``Axes.bar``.
+
+    Parameters
+    ----------
+    color : str or tuple
+        Color of the bars.
+    fill : bool, optional
+        Whether the bars are filled. Default True.
+    outline : bool, optional
+        Whether the bars are outlined in ``color``; always True if
+        ``fill`` is False. Default False.
+    fill_alpha : float, optional
+        Opacity of the fill. If None, 1 without and
+        ``OUTLINED_FILL_ALPHA`` with an outline. Default None.
+    line_width : float, optional
+        Width of the outline of bars that are not filled, in points. If
+        None, matplotlib's default line width. Default None.
+
+    Returns
+    -------
+    style : dict
+        ``fill``, ``facecolor``, ``edgecolor`` and ``linewidth``.
+    """
+    if not fill:
+        if line_width is None:
+            line_width = plt.rcParams["lines.linewidth"]
+        return dict(
+            fill=False, facecolor="none", edgecolor=color, linewidth=line_width
+        )
+    if fill_alpha is None:
+        fill_alpha = OUTLINED_FILL_ALPHA if outline else 1.0
+    return dict(
+        fill=True,
+        facecolor=mcolors.to_rgba(color, fill_alpha),
+        edgecolor=mcolors.to_rgba(color) if outline else "none",
+        linewidth=1.0 if outline else 0.0,
+    )
 
 
 def plot_cumulative_exponential_fit(
@@ -1119,7 +1959,7 @@ def plot_cumulative_exponential_fit(
         r"$Fit: {:.2f}\cdot(1-exp(-t/{:.2f}))+{:.2f}$".format(a, t, c)
     )
     data = data.copy()
-    data.sort_values(inplace=True)
+    data = data.sort_values()
     y = np.arange(1, len(data) + 1)
     ax.semilogx(data, y, label="data")
     ax.semilogx(
@@ -1207,12 +2047,12 @@ def plot_trace(
     ax1.scatter(locs["frame"], locs["x"], s=2)
     ax1.set_title("X-pos vs frame")
     ax1.set_xlim(0, n_frames)
-    ax1.set_ylabel("X-pos [Px]")
+    ax1.set_ylabel("X-pos [nm]")
 
     # frame vs y
     ax2.scatter(locs["frame"], locs["y"], s=2)
     ax2.set_title("Y-pos vs frame")
-    ax2.set_ylabel("Y-pos [Px]")
+    ax2.set_ylabel("Y-pos [nm]")
 
     # locs in time
     ax3.plot(xvec, yvec, linewidth=1)
@@ -1234,6 +2074,27 @@ def plot_trace(
         return fig, trace_data
     else:
         return fig
+
+
+def _data_min_max(data: FloatArray1D | IntArray1D) -> tuple:
+    """Min/max of ``data``, ignoring NaNs for float dtypes."""
+    if data.dtype.kind == "f":
+        return np.nanmin(data), np.nanmax(data)
+    return data.min(), data.max()
+
+
+def _iqr_sample(
+    data: FloatArray1D | IntArray1D, n: int, sample_size: int
+) -> FloatArray1D:
+    """Subsample of ``data`` to estimate the IQR from, finite values only."""
+    if n > sample_size:
+        rng = np.random.default_rng(0)
+        sample = data[rng.choice(n, sample_size, replace=False)]
+    else:
+        sample = data
+    if sample.dtype.kind == "f":
+        sample = sample[np.isfinite(sample)]
+    return sample
 
 
 def calculate_optimal_bins(
@@ -1265,19 +2126,8 @@ def calculate_optimal_bins(
     n = len(data)
     if n == 0:
         return np.array([0.0, 1.0])
-    if data.dtype.kind == "f":
-        data_min = np.nanmin(data)
-        data_max = np.nanmax(data)
-    else:
-        data_min = data.min()
-        data_max = data.max()
-    if n > sample_size:
-        rng = np.random.default_rng(0)
-        sample = data[rng.choice(n, sample_size, replace=False)]
-    else:
-        sample = data
-    if sample.dtype.kind == "f":
-        sample = sample[np.isfinite(sample)]
+    data_min, data_max = _data_min_max(data)
+    sample = _iqr_sample(data, n, sample_size)
     if len(sample) == 0:
         return np.array([data_min - 1.0, data_max + 1.0])
     iqr = np.subtract(*np.percentile(sample, [75, 25]))
@@ -1299,7 +2149,7 @@ def calculate_optimal_bins(
 
 
 @numba.njit(parallel=True, nogil=True)
-def hist2d_numba(
+def hist2d(
     x: FloatArray1D,
     y: FloatArray1D,
     x_min: float,
@@ -1356,50 +2206,103 @@ def hist2d_numba(
     return local.sum(axis=0)
 
 
-def append_to_rec(
-    rec_array: np.recarray,
-    data: FloatArray1D | IntArray1D,
-    name: str,
-) -> np.recarray:
-    """Append a new column to the existing np.recarray.
+def select_frc_rois(
+    locs: pd.DataFrame,
+    info: list[dict],
+    viewport: tuple[tuple[float, float], tuple[float, float]],
+    *,
+    n_rois: int = 30,
+    roi_size: float = 5000.0,
+    min_locs: int = 1000,
+    random_seed: int = 42,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Randomly place non-overlapping square ROIs, e.g., for FRC in
+    several ROIs (``postprocess.frc_rois``).
+
+    ROIs are placed on a grid with a step of a tenth of the ROI side
+    length inside ``viewport``, in random order; a candidate is kept if
+    it holds at least ``min_locs`` localizations and does not overlap
+    an already kept ROI. Placement stops once ``n_rois`` ROIs are kept
+    or no candidates are left, so fewer ROIs may be returned.
 
     Parameters
     ----------
-    rec_array : np.recarray
-        Recarray to which the new column is appended.
-    data : FloatArray1D | IntArray1D
-        1D data to be appended.
-    name : str
-        Name of the new column.
+    locs : pd.DataFrame
+        Localization list.
+    info : list of dicts
+        Metadata of the localizations list.
+    viewport : tuple of floats
+        Region ((y_min, x_min), (y_max, x_max)) in nm in which the ROIs
+        are placed.
+    n_rois : int, optional
+        Maximum number of ROIs. Default is 30.
+    roi_size : float, optional
+        Side length of the square ROIs in nm. Default is 5000.
+    min_locs : int, optional
+        Minimum number of localizations per ROI. Default is 1000.
+    random_seed : int, optional
+        Random seed for the ROI placement. Default is 42.
 
     Returns
     -------
-    rec_array : np.recarray
-        Recarray with the new column.
+    rois : list of tuples
+        Viewports ((y_min, x_min), (y_max, x_max)) of the selected ROIs
+        in nm.
+
+    Raises
+    ------
+    ValueError
+        If ``viewport`` is smaller than one ROI.
     """
-    deprecation_warning(
-        "Appending to recarrays is deprecated and will be removed in Picasso"
-        " 1.0. Since 0.9.0, Picasso uses pandas DataFrames instead of"
-        " recarrays. Simply use locs['new_column'] = data to add a new column"
-        " to the DataFrame."
+    (y_min, x_min), (y_max, x_max) = viewport
+    n_sub = 10  # grid steps per ROI side
+    step = roi_size / n_sub
+    ny = int((y_max - y_min) / step)
+    nx = int((x_max - x_min) / step)
+    if ny < n_sub or nx < n_sub:
+        raise ValueError(
+            f"The viewport is smaller than one ROI of {roi_size:.0f} nm."
+        )
+    # localization counts per grid cell and their integral image, so
+    # that the count of any grid-aligned ROI is exact and O(1)
+    counts, _, _ = np.histogram2d(
+        locs["y"].to_numpy(),
+        locs["x"].to_numpy(),
+        bins=(ny, nx),
+        range=((y_min, y_min + ny * step), (x_min, x_min + nx * step)),
     )
-    if hasattr(rec_array, name):
-        rec_array = remove_from_rec(rec_array, name)
-    rec_array = append_fields(
-        rec_array,
-        name,
-        data,
-        dtypes=data.dtype,
-        usemask=False,
-        asrecarray=True,
+    integral = np.zeros((ny + 1, nx + 1))
+    integral[1:, 1:] = counts.cumsum(0).cumsum(1)
+    roi_counts = (
+        integral[n_sub:, n_sub:]
+        - integral[:-n_sub, n_sub:]
+        - integral[n_sub:, :-n_sub]
+        + integral[:-n_sub, :-n_sub]
     )
-    return rec_array
+    candidates = np.argwhere(roi_counts >= min_locs)
+    rng = np.random.default_rng(random_seed)
+    candidates = candidates[rng.permutation(len(candidates))]
+
+    occupied = np.zeros((ny, nx), dtype=bool)
+    rois = []
+    for i, j in candidates:
+        if len(rois) == n_rois:
+            break
+        if occupied[i : i + n_sub, j : j + n_sub].any():
+            continue
+        occupied[i : i + n_sub, j : j + n_sub] = True
+        y0 = y_min + i * step
+        x0 = x_min + j * step
+        rois.append(((y0, x0), (y0 + n_sub * step, x0 + n_sub * step)))
+    return rois
 
 
 def merge_locs(
     locs_list: list[pd.DataFrame],
     increment_frames: bool | list[int] = True,
     increment_groups: bool | list[int] = True,
+    *,
+    source_column: str | None = None,
 ) -> pd.DataFrame:
     """Merge localization lists into one file. Can increment frames
     to avoid overlapping frames.
@@ -1418,26 +2321,29 @@ def merge_locs(
         the maximum group number of the previous localization list. If a
         list is given, each element is an integer increment of the group
         indices for each localization list. Default is True.
+    source_column : str, optional
+        Name of a column to add that holds, for each localization, the
+        index of the localization list it comes from, see
+        ``concat_locs``. Default is None, i.e., no column is added.
 
     Returns
     -------
     locs : pd.DataFrame
         Merged localizations.
     """
-    assert isinstance(
-        increment_frames, (bool, list)
-    ), "increment_frames must be a boolean or a list of integers."
-    assert isinstance(
-        increment_groups, (bool, list)
-    ), "increment_groups must be a boolean or a list of integers."
+    assert isinstance(increment_frames, (bool, list)), (
+        "increment_frames must be a boolean or a list of integers."
+    )
+    assert isinstance(increment_groups, (bool, list)), (
+        "increment_groups must be a boolean or a list of integers."
+    )
     if isinstance(increment_frames, list):
         assert len(increment_frames) == len(locs_list), (
             "If increment_frames is a list, its length must be the same"
             " as locs_list."
         )
         assert all(isinstance(i, int) for i in increment_frames), (
-            "If increment_frames is a list, all its elements must be "
-            "integers."
+            "If increment_frames is a list, all its elements must be integers."
         )
     if isinstance(increment_groups, list):
         assert len(increment_groups) == len(locs_list), (
@@ -1445,8 +2351,7 @@ def merge_locs(
             " as locs_list."
         )
         assert all(isinstance(i, int) for i in increment_groups), (
-            "If increment_groups is a list, all its elements must be "
-            "integers."
+            "If increment_groups is a list, all its elements must be integers."
         )
     # convert boolean increments to lists of integers
     if increment_frames is True:
@@ -1461,13 +2366,132 @@ def merge_locs(
         ).tolist()
     else:
         increment_groups = [0] * len(locs_list)
-    return _merge_locs(locs_list, increment_frames, increment_groups)
+    return _merge_locs(
+        locs_list, increment_frames, increment_groups, source_column
+    )
+
+
+def net_gradient_column(identifications: pd.DataFrame) -> dict:
+    """The ``net_gradient`` column of identifications, to be copied into
+    the localizations fitted from them, or nothing: spots identified by
+    wavelet segmentation (see ``picasso.wavelet``) have no net gradient.
+
+    Parameters
+    ----------
+    identifications : pd.DataFrame
+        Identifications the localizations are fitted from.
+
+    Returns
+    -------
+    dict
+        ``{"net_gradient": values}`` (float32) if the column exists,
+        otherwise empty.
+    """
+    if "net_gradient" not in identifications.columns:
+        return {}
+    return {
+        "net_gradient": np.asarray(
+            identifications["net_gradient"], dtype=np.float32
+        )
+    }
+
+
+def concat_locs(
+    locs_list: list[pd.DataFrame],
+    *,
+    source_column: str | None = None,
+) -> pd.DataFrame:
+    """Concatenate localization tables into one with a new index.
+
+    The tables need not have the same columns: which ones a table has
+    depends on how it was made, e.g. spots identified by wavelet
+    segmentation (see ``picasso.wavelet``) have no ``net_gradient``,
+    spherical Gaussian fits no ``ellipticity``, least-squares fits a
+    ``chi_square`` instead of the ``log_likelihood`` of maximum likelihood
+    ones, and 2D data no ``z``. A column that not every table has is
+    dropped, with a warning: ``pd.concat`` would fill it with NaN for the
+    tables without it, and ``ensure_sanity`` would then delete all of
+    their localizations when the result is saved.
+
+    Tables without localizations are left out, so their columns neither
+    remove nor add any.
+
+    Parameters
+    ----------
+    locs_list : list of pd.DataFrame
+        Localization tables.
+    source_column : str, optional
+        Name of a column to add that holds, for each localization, the
+        position in ``locs_list`` of the table it comes from (0, 1,
+        ...), e.g., ``"channel"`` when combining channels. If any table
+        already has a column of that name, e.g., when combining files
+        that were combined before, its values are moved to
+        ``<source_column>_input`` (replacing an earlier one), which is -1
+        for the localizations of the tables without it. Default is None,
+        i.e., no column is added.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        All localizations, with the columns of the first table that every
+        (non-empty) table has, and ``source_column`` (and its
+        ``_input``) if given.
+    """
+    locs_list = list(locs_list)
+    if source_column is not None:
+        locs_list = _add_source_column(locs_list, source_column)
+    filled = [locs for locs in locs_list if len(locs)]
+    if not filled:
+        return pd.concat(locs_list, ignore_index=True)
+    common = set(filled[0].columns).intersection(
+        *(locs.columns for locs in filled[1:])
+    )
+    partial = list(
+        dict.fromkeys(
+            column
+            for locs in filled
+            for column in locs.columns
+            if column not in common
+        )
+    )
+    if partial:
+        warnings.warn(
+            f"Column(s) {', '.join(map(str, partial))} are missing from some "
+            "of the localizations being combined and were dropped, so that "
+            "no localizations are lost."
+        )
+        filled = [
+            locs.drop(columns=partial, errors="ignore") for locs in filled
+        ]
+    return pd.concat(filled, ignore_index=True)
+
+
+def _add_source_column(
+    locs_list: list[pd.DataFrame], source_column: str
+) -> list[pd.DataFrame]:
+    """Copies of the tables with ``source_column`` set to their
+    position in the list; see ``concat_locs``."""
+    input_column = f"{source_column}_input"
+    had_one = any(source_column in locs.columns for locs in locs_list)
+    tables = []
+    for i, locs in enumerate(locs_list):
+        locs = locs.copy()
+        if had_one:
+            locs[input_column] = (
+                locs[source_column].to_numpy(np.int32)
+                if source_column in locs.columns
+                else np.int32(-1)
+            )
+        locs[source_column] = np.int32(i)
+        tables.append(locs)
+    return tables
 
 
 def _merge_locs(
     locs_list: list[pd.DataFrame],
     increment_frames: list[int],
     increment_groups: list[int],
+    source_column: str | None = None,
 ) -> pd.DataFrame:
     """Helper function for merge_locs. Assumes correct input types and
     values."""
@@ -1477,8 +2501,8 @@ def _merge_locs(
         if "group" in locs.columns:
             locs["group"] += increment_groups[i]
         locs_list[i] = locs
-    locs = pd.concat(locs_list, ignore_index=True)
-    locs.sort_values(by="frame", inplace=True)
+    locs = concat_locs(locs_list, source_column=source_column)
+    locs = locs.sort_values(by="frame")
     return locs
 
 
@@ -1515,12 +2539,13 @@ def append_group(
 
 
 def ensure_sanity(locs: pd.DataFrame, info: list[dict]) -> pd.DataFrame:
-    """Ensure that localizations are within the image dimensions
-    and have positive localization precisions and other parameters.
+    """Ensure that localizations are within the field of view (see
+    ``field_of_view``) and have positive localization precisions and
+    other parameters.
 
-    v0.9.6: check that the info metadata contains the necessary
-    information for processing: Width, Height, Pixelsize and Frames.
-    Raises a KeyError if any of the required keys is missing.
+    Checks that the metadata contains the keys every localization file
+    needs (``io.MINIMUM_METADATA_KEYS``: Width, Height, Frames and
+    Pixelsize). Raises a KeyError if any of them is missing.
 
     Parameters
     ----------
@@ -1536,17 +2561,17 @@ def ensure_sanity(locs: pd.DataFrame, info: list[dict]) -> pd.DataFrame:
     """
     locs = locs.copy()  # pandas SettingWithCopyWarning
     # no inf and nan:
-    locs.replace([np.inf, -np.inf], np.nan, inplace=True)
-    locs.dropna(axis=0, how="any", inplace=True)
+    locs = locs.replace([np.inf, -np.inf], np.nan)
+    locs = locs.dropna(axis=0, how="any")
     # other sanity checks:
-    required_keys = ["Width", "Height", "Frames"]
-    for key in required_keys:
+    for key in io.MINIMUM_METADATA_KEYS:
         value = get_from_metadata(info, key)
         if value is None:
             raise KeyError(f"Metadata is missing required key: '{key}'")
 
-    locs = locs[locs["x"] < get_from_metadata(info, "Width")]
-    locs = locs[locs["y"] < get_from_metadata(info, "Height")]
+    width, height = field_of_view(info)
+    locs = locs[locs["x"] < width]
+    locs = locs[locs["y"] < height]
     for attr in [
         "x",
         "y",
@@ -1560,7 +2585,44 @@ def ensure_sanity(locs: pd.DataFrame, info: list[dict]) -> pd.DataFrame:
     ]:
         if attr in locs.columns:
             locs = locs[locs[attr] >= 0]
-    return locs
+    return standardize_dtypes(locs)
+
+
+def standardize_dtypes(locs: pd.DataFrame) -> pd.DataFrame:
+    """Return ``locs`` with float64 columns cast to float32 and an
+    integer ``frame`` column cast to uint32 (the dtypes Localize
+    writes), leaving every other column as it is.
+
+    float32 resolves 0.03 nm at 500 um, two orders below any
+    localization precision, while
+    halving memory and file size for columns that pandas arithmetic or
+    imports from other software promoted to float64, and sparing the
+    GPU renderer a converted copy of such columns on every render.
+    Called by ``ensure_sanity``, i.e., on loading, saving and in most
+    processing functions.
+
+    Parameters
+    ----------
+    locs : pd.DataFrame
+        Localizations.
+
+    Returns
+    -------
+    locs : pd.DataFrame
+        The same DataFrame if nothing had to change, else a copy.
+    """
+    casts = {
+        name: np.float32
+        for name, dtype in locs.dtypes.items()
+        if dtype == np.float64
+    }
+    if "frame" in locs.columns:
+        frame_dtype = locs["frame"].dtype
+        if np.issubdtype(frame_dtype, np.integer) and frame_dtype != np.uint32:
+            casts["frame"] = np.uint32
+    if not casts:
+        return locs
+    return locs.astype(casts, copy=False)
 
 
 def is_loc_at(x: float, y: float, locs: pd.DataFrame, r: float) -> BoolArray1D:
@@ -1613,13 +2675,16 @@ def locs_at(x: float, y: float, locs: pd.DataFrame, r: float) -> pd.DataFrame:
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def is_loc_at_numba(
+def is_loc_in_circle(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
     r: float,
 ) -> BoolArray1D:
-    """Numba implementation of ``is_loc_at``.
+    """Check which localizations are within radius ``r`` from position
+    ``(x, y)``.
+
+    Array analogue of ``is_loc_at``, usable in numba-compiled code.
 
     Parameters
     ----------
@@ -1643,13 +2708,15 @@ def is_loc_at_numba(
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def locs_at_numba(
+def locs_in_circle(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
     r: float,
 ) -> FloatArray2D:
-    """Numba implementation of ``locs_at``.
+    """Return localizations within radius ``r`` from position ``(x, y)``.
+
+    Array analogue of ``locs_at``, usable in numba-compiled code.
 
     Parameters
     ----------
@@ -1665,7 +2732,7 @@ def locs_at_numba(
     picked_xy : FloatArray2D
         ``(2, n_picked)`` coordinates within ``r`` of ``(x, y)``.
     """
-    is_picked = is_loc_at_numba(x, y, locs_xy, r)
+    is_picked = is_loc_in_circle(x, y, locs_xy, r)
     return locs_xy[:, is_picked]
 
 
@@ -1691,7 +2758,7 @@ def rmsd_at_com(locs_xy: FloatArray2D) -> float:
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def is_loc_in_square_numba(
+def is_loc_in_square(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
@@ -1700,7 +2767,7 @@ def is_loc_in_square_numba(
     """Check which localizations are within the axis-aligned square of
     side length ``a`` centered at ``(x, y)``.
 
-    Square analogue of ``is_loc_at_numba``. The bounds are exclusive,
+    Square analogue of ``is_loc_in_circle``. The bounds are exclusive,
     matching ``postprocess._picked_square_locs``.
 
     Parameters
@@ -1725,7 +2792,7 @@ def is_loc_in_square_numba(
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def locs_in_square_numba(
+def locs_in_square(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
@@ -1747,14 +2814,14 @@ def locs_in_square_numba(
     -------
     picked_xy : FloatArray2D
         ``(2, n_picked)`` coordinates inside the square. See
-        ``is_loc_in_square_numba``.
+        ``is_loc_in_square``.
     """
-    is_picked = is_loc_in_square_numba(x, y, locs_xy, a)
+    is_picked = is_loc_in_square(x, y, locs_xy, a)
     return locs_xy[:, is_picked]
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def is_loc_in_box_numba(
+def is_loc_in_box(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
@@ -1764,9 +2831,8 @@ def is_loc_in_box_numba(
     """Check which localizations are within the axis-aligned box of
     width ``w`` and height ``h`` centered at ``(x, y)``.
 
-    Generalization of ``is_loc_in_square_numba`` to independent side
-    lengths. The bounds are exclusive, matching
-    ``postprocess._picked_box_locs``.
+    Generalization of ``is_loc_in_square`` to independent side lengths.
+    The bounds are exclusive, matching ``postprocess._picked_box_locs``.
 
     Parameters
     ----------
@@ -1789,7 +2855,7 @@ def is_loc_in_box_numba(
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def locs_in_box_numba(
+def locs_in_box(
     x: float,
     y: float,
     locs_xy: FloatArray2D,
@@ -1812,14 +2878,14 @@ def locs_in_box_numba(
     -------
     picked_xy : FloatArray2D
         ``(2, n_picked)`` coordinates inside the box. See
-        ``is_loc_in_box_numba``.
+        ``is_loc_in_box``.
     """
-    is_picked = is_loc_in_box_numba(x, y, locs_xy, w, h)
+    is_picked = is_loc_in_box(x, y, locs_xy, w, h)
     return locs_xy[:, is_picked]
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def is_loc_in_rectangle_numba(
+def is_loc_in_oriented_rectangle(
     xc: float,
     yc: float,
     theta: float,
@@ -1870,7 +2936,7 @@ def is_loc_in_rectangle_numba(
 
 
 @numba.jit(nopython=True, nogil=True, cache=True)
-def locs_in_rectangle_numba(
+def locs_in_oriented_rectangle(
     xc: float,
     yc: float,
     theta: float,
@@ -1897,9 +2963,9 @@ def locs_in_rectangle_numba(
     -------
     picked_xy : FloatArray2D
         ``(2, n_picked)`` coordinates inside the rectangle. See
-        ``is_loc_in_rectangle_numba``.
+        ``is_loc_in_oriented_rectangle``.
     """
-    is_picked = is_loc_in_rectangle_numba(
+    is_picked = is_loc_in_oriented_rectangle(
         xc, yc, theta, length, width, locs_xy
     )
     return locs_xy[:, is_picked]
@@ -1992,18 +3058,29 @@ def rectangles_overlap(  # noqa: C901
 
     Parameters
     ----------
-    x1, y1, x2, y2 : float
-        Centers of the two rectangles.
-    theta1, theta2 : float
-        Angles of the center axes (radians).
-    length1, length2 : float
-        Lengths of the rectangles along their center axes.
-    width1, width2 : float
-        Widths of the rectangles.
-    r1, r2 : float
-        Circumscribed circle radii, i.e.,
-        ``sqrt(length ** 2 + width ** 2) / 2``. Passed in because they
-        are usually precomputed.
+    x1, y1 : float
+        Center of the first rectangle.
+    theta1 : float
+        Angle of the first rectangle's center axis (radians).
+    length1 : float
+        Length of the first rectangle along its center axis.
+    width1 : float
+        Width of the first rectangle.
+    r1 : float
+        Circumscribed circle radius of the first rectangle, i.e.,
+        ``sqrt(length1 ** 2 + width1 ** 2) / 2``. Passed in because it
+        is usually precomputed.
+    x2, y2 : float
+        Center of the second rectangle.
+    theta2 : float
+        Angle of the second rectangle's center axis (radians).
+    length2 : float
+        Length of the second rectangle along its center axis.
+    width2 : float
+        Width of the second rectangle.
+    r2 : float
+        Circumscribed circle radius of the second rectangle, see
+        ``r1``.
 
     Returns
     -------
@@ -2077,11 +3154,9 @@ def check_if_in_polygon(
         for j in range(n_polygon):
             j_next = (j + 1) % n_polygon
             if ((Y[j] > y[i]) != (Y[j_next] > y[i])) and (
-                (
-                    x[i]
-                    < X[j]
-                    + (X[j_next] - X[j]) * (y[i] - Y[j]) / (Y[j_next] - Y[j])
-                )
+                x[i]
+                < X[j]
+                + (X[j_next] - X[j]) * (y[i] - Y[j]) / (Y[j_next] - Y[j])
             ):
                 count += 1
         if count % 2 == 1:
@@ -2336,7 +3411,7 @@ def brush_stroke_arrays(
     """Split a brush stroke into its width and its path arrays.
 
     A brush stroke is stored as ``(width, path)``, where ``path`` is the
-    list of ``(x, y)`` positions the cursor swept, in camera pixels.
+    list of ``(x, y)`` positions the cursor swept, in nm.
     Loading a picks file yields lists rather than tuples, so the stroke
     is indexed rather than unpacked.
 
@@ -2348,7 +3423,7 @@ def brush_stroke_arrays(
     Returns
     -------
     width : float
-        Width of the stroke in camera pixels.
+        Width of the stroke in nm.
     X, Y : FloatArray1D
         x and y coordinates of the path.
     """
@@ -2394,8 +3469,7 @@ def merge_brush_strokes(
     interest, and merging is transitive: a stroke bridging two picks
     joins all three into one. Picks are returned in the order of their
     newest stroke, so the stroke drawn last always ends up as
-    ``picks[-1][-1]`` - which is what makes "remove the last stroke"
-    well defined after adding, undoing or loading alike.
+    ``picks[-1][-1]``.
 
     Parameters
     ----------
@@ -2520,51 +3594,217 @@ def minimize_shifts(
     shifts_x: FloatArray2D,
     shifts_y: FloatArray2D,
     shifts_z: FloatArray2D | None = None,
-) -> tuple[FloatArray1D, FloatArray1D, FloatArray1D | None]:
-    """Minimize shifts in x, y, and z directions. Used for drift
-    correction.
+    *,
+    weights: FloatArray2D | list[FloatArray2D] | None = None,
+    return_covariance: bool = False,
+) -> tuple:
+    """Find the shift of each segment (e.g., of each time segment for
+    undrifting or of each channel for aligning) from the shifts measured
+    between pairs of segments, by least squares. Used for drift
+    correction and channel alignment.
+
+    For each pair i < j, ``shifts_x[i, j]`` (and ``shifts_y``,
+    ``shifts_z``) is the measured shift of segment j relative to segment
+    i, i.e., ``shift_x[j] - shift_x[i]``. The first segment is the
+    reference (shift 0). The entries for i >= j are not used. Each
+    dimension is solved separately.
 
     Parameters
     ----------
     shifts_x, shifts_y : FloatArray2D
-        Shifts in x and y directions, shape (n_channels, n_channels).
+        Shifts in x and y directions, shape (n_segments, n_segments).
+        NaN marks a pair that was not measured, which is left out.
     shifts_z : FloatArray2D, optional
-        Shifts in z direction, shape (n_channels, n_channels). If None,
+        Shifts in z direction, shape (n_segments, n_segments). If None,
         only x and y shifts are minimized.
+    weights : FloatArray2D, list of FloatArray2D or None, optional
+        Weight of each pair, shape (n_segments, n_segments), usually the
+        inverse variance of its measured shift, 1 / sigma^2; or one such
+        array per dimension (x, y and z, in this order). Pairs with
+        weight 0 are left out. If None, all pairs count equally (the
+        result is the same as with equal weights). Default is None.
+    return_covariance : bool, optional
+        If True, the covariance matrix of the shifts of each dimension is
+        returned as well. With ``weights``, it is (A^T W A)^-1, taking
+        the weights as the inverse variances of the measured shifts;
+        without, the variance of the measured shifts is estimated from
+        the residuals of the fit, which needs more pairs than segments
+        minus one (otherwise the covariance is NaN). Default is False.
 
     Returns
     -------
     shift_y, shift_x : FloatArray1D
-        Minimized shifts in y and x direction.
+        Minimized shifts in y and x direction, shape (n_segments,).
     shift_z : FloatArray1D, optional
         Minimized shifts in z direction if ``shifts_z`` is specified.
+    covariances : tuple of FloatArray2D, optional
+        If ``return_covariance``, the covariance matrices of
+        ``shift_y``, ``shift_x`` (and ``shift_z``), each of shape
+        (n_segments, n_segments); the row and column of the reference
+        segment are 0. The square roots of their diagonals are the
+        standard errors of the shifts.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match, a weight is negative or NaN, or the
+        measured pairs of a dimension do not connect every segment to
+        the first one.
     """
-    n_channels = shifts_x.shape[0]
-    n_pairs = int(n_channels * (n_channels - 1) / 2)
-    n_dims = 2 if shifts_z is None else 3
-    rij = np.zeros((n_pairs, n_dims))
-    A = np.zeros((n_pairs, n_channels - 1))
-    flag = 0
-    for i in range(n_channels - 1):
-        for j in range(i + 1, n_channels):
-            rij[flag, 0] = shifts_y[i, j]
-            rij[flag, 1] = shifts_x[i, j]
-            if n_dims == 3:
-                rij[flag, 2] = shifts_z[i, j]
-            A[flag, i:j] = 1
-            flag += 1
-    Dj = np.dot(np.linalg.pinv(A), rij)
-    shift_y = np.insert(np.cumsum(Dj[:, 0]), 0, 0)
-    shift_x = np.insert(np.cumsum(Dj[:, 1]), 0, 0)
-    if n_dims == 2:
-        return shift_y, shift_x
-    else:
-        shift_z = np.insert(np.cumsum(Dj[:, 2]), 0, 0)
-        return shift_y, shift_x, shift_z
+    n_segments = shifts_x.shape[0]
+    # in the order of the returned shifts: y, x, z
+    measured = [shifts_y, shifts_x] + ([] if shifts_z is None else [shifts_z])
+    for shifts in measured:
+        if np.shape(shifts) != (n_segments, n_segments):
+            raise ValueError(
+                "The shifts must have the shape (n_segments, n_segments)."
+            )
+    dim_weights = _shift_weights(weights, len(measured), n_segments)
+    rows, columns = np.triu_indices(n_segments, 1)
+    n_pairs = len(rows)
+    # unknowns: the steps between consecutive segments, whose cumulative
+    # sums are the shifts; pair (i, j) sums the steps i to j - 1
+    A = np.zeros((n_pairs, n_segments - 1))
+    for flag, (i, j) in enumerate(zip(rows, columns)):
+        A[flag, i:j] = 1
+    results, covariances = [], []
+    for shifts, weights_ in zip(measured, dim_weights):
+        r = np.asarray(shifts, dtype=np.float64)[rows, columns]
+        if weights_ is None:
+            w = np.ones(n_pairs)
+        else:
+            w = weights_[rows, columns]
+            if not (w >= 0).all():
+                raise ValueError("The weights must not be negative or NaN.")
+        valid = np.isfinite(r) & (w > 0)
+        if valid.all() and weights_ is None:
+            steps = np.dot(np.linalg.pinv(A), r)  # the original solution
+        else:
+            steps = _weighted_steps(A, r, w, valid, rows, columns)
+        results.append(np.insert(np.cumsum(steps), 0, 0))
+        if return_covariance:
+            covariances.append(
+                _shift_covariance(
+                    A[valid], w[valid], r[valid], steps, weights_ is None
+                )
+            )
+    if return_covariance:
+        return *results, tuple(covariances)
+    return tuple(results)
+
+
+def _shift_weights(
+    weights: FloatArray2D | list[FloatArray2D] | None,
+    n_dims: int,
+    n_segments: int,
+) -> list[FloatArray2D | None]:
+    """The weights of ``minimize_shifts`` for each dimension, in the
+    order of the returned shifts (y, x, z), checked: one array for all
+    dimensions or one per dimension (x, y, z), or None for each."""
+    if weights is None:
+        return [None] * n_dims
+    if np.ndim(weights) == 2:
+        weights = [weights] * n_dims
+    elif len(weights) != n_dims:
+        raise ValueError(
+            f"{len(weights)} weight arrays given for {n_dims} dimensions."
+        )
+    else:  # x, y(, z) -> y, x(, z)
+        weights = [weights[1], weights[0], *weights[2:]]
+    dim_weights = []
+    for weights_ in weights:
+        weights_ = np.asarray(weights_, dtype=np.float64)
+        if weights_.shape != (n_segments, n_segments):
+            raise ValueError(
+                "The weights must have the shape (n_segments, n_segments)."
+            )
+        dim_weights.append(weights_)
+    return dim_weights
+
+
+def _weighted_steps(
+    A: FloatArray2D,
+    r: FloatArray1D,
+    w: FloatArray1D,
+    valid: np.ndarray,
+    rows: IntArray1D,
+    columns: IntArray1D,
+) -> FloatArray1D:
+    """The steps between consecutive segments of ``minimize_shifts``
+    from the ``valid`` measured pairs ``(rows, columns)``, by weighted
+    least squares (design matrix ``A``, measured shifts ``r``, weights
+    ``w``).
+
+    Raises
+    ------
+    ValueError
+        If the valid pairs do not connect every segment to the first
+        one.
+    """
+    n_segments = A.shape[1] + 1
+    if not _pairs_connect(rows[valid], columns[valid], n_segments):
+        raise ValueError(
+            "The measured pairs do not connect every segment to "
+            "the first one, so their shifts are undetermined."
+        )
+    A_valid = A[valid]
+    normal = A_valid.T @ (w[valid, None] * A_valid)
+    return np.linalg.solve(normal, A_valid.T @ (w[valid] * r[valid]))
+
+
+def _shift_covariance(
+    A_valid: FloatArray2D,
+    w_valid: FloatArray1D,
+    r_valid: FloatArray1D,
+    steps: FloatArray1D,
+    estimate_variance: bool,
+) -> FloatArray2D:
+    """Covariance matrix of the shifts of one dimension of
+    ``minimize_shifts`` from its measured pairs (design matrix
+    ``A_valid``, weights ``w_valid``, measured shifts ``r_valid``) and
+    the fitted ``steps``; the variance of the measured shifts is
+    estimated from the residuals if ``estimate_variance``."""
+    n_segments = A_valid.shape[1] + 1
+    covariance = np.zeros((n_segments, n_segments))
+    if n_segments > 1:
+        normal = A_valid.T @ (w_valid[:, None] * A_valid)
+        steps_covariance = np.linalg.inv(normal)
+        if estimate_variance:
+            # the variance of the measured shifts from the residuals
+            n_free = len(r_valid) - (n_segments - 1)
+            residuals = r_valid - A_valid @ steps
+            steps_covariance *= (
+                residuals @ residuals / n_free if n_free else np.nan
+            )
+        # the shifts are the cumulative sums of the steps
+        to_shifts = np.tril(np.ones((n_segments - 1, n_segments - 1)))
+        covariance[1:, 1:] = to_shifts @ steps_covariance @ to_shifts.T
+    return covariance
+
+
+def _pairs_connect(
+    rows: IntArray1D,
+    columns: IntArray1D,
+    n_segments: int,
+) -> bool:
+    """Whether the pairs ``(rows[k], columns[k])`` connect every one of
+    ``n_segments`` segments to the first one."""
+    neighbors = [[] for _ in range(n_segments)]
+    for i, j in zip(rows, columns):
+        neighbors[i].append(j)
+        neighbors[j].append(i)
+    reached = {0}
+    queue = [0]
+    while queue:
+        for neighbor in neighbors[queue.pop()]:
+            if neighbor not in reached:
+                reached.add(neighbor)
+                queue.append(neighbor)
+    return len(reached) == n_segments
 
 
 def n_futures_done(futures: list[Future]) -> int:
-    """Return the number of finished futures, used in multiprocessing.
+    """Return the number of finished futures, e.g., of a pool of workers.
 
     Parameters
     ----------
@@ -2577,31 +3817,6 @@ def n_futures_done(futures: list[Future]) -> int:
         How many of them have completed.
     """
     return sum([_.done() for _ in futures])
-
-
-def remove_from_rec(rec_array: np.recarray, name: str) -> np.recarray:
-    """Remove a column from the existing recarray.
-
-    Parameters
-    ----------
-    rec_array : np.recarray
-        Recarray from which the column is removed.
-    name : str
-        Name of the column to be removed.
-
-    Returns
-    -------
-    rec_array : np.recarray
-        Recarray without the column.
-    """
-    deprecation_warning(
-        "Removing columns from recarrays is deprecated and will be removed in "
-        " Picasso 1.0. Since 0.9.0, Picasso uses pandas DataFrames instead of"
-        " recarrays. Simply use locs.drop('new_column', axis=1) to remove a"
-        " column from the DataFrame."
-    )
-    rec_array = drop_fields(rec_array, name, usemask=False, asrecarray=True)
-    return rec_array
 
 
 def locs_glob_map(
@@ -2684,9 +3899,9 @@ def get_pick_rectangle_corners(
     width: float,
 ) -> tuple[list[float], list[float]]:
     """Find the positions of corners of a rectangular pick.
-    A rectangular pick is defined by:
-        [(start_x, start_y), (end_x, end_y)]
-    and its width. (all values in camera pixels).
+
+    A rectangular pick is defined by ``[(start_x, start_y), (end_x,
+    end_y)]`` and its width, all values in nm.
 
     Parameters
     ----------
@@ -2695,7 +3910,7 @@ def get_pick_rectangle_corners(
     end_x, end_y : float
         Ending point of the pick.
     width : float
-        Width of the pick in camera pixels.
+        Width of the pick in nm.
 
     Returns
     -------
@@ -2725,11 +3940,11 @@ def get_pick_box_corners(
 ) -> tuple[list[float], list[float]]:
     """Find the positions of corners of a box pick.
 
-    A box pick is defined by two opposite corners:
-        ``((x0, y0), (x1, y1))``
-    (all values in camera pixels). The corners are returned in the same
-    order as ``get_pick_rectangle_corners``, i.e., counter-clockwise
-    starting from the corner with the smaller x and y.
+    A box pick is defined by two opposite corners,
+    ``((x0, y0), (x1, y1))``, all values in nm. The corners
+    are returned in the same order as ``get_pick_rectangle_corners``,
+    i.e., counter-clockwise starting from the corner with the smaller x
+    and y.
 
     Parameters
     ----------
@@ -2787,22 +4002,20 @@ def _pick_areas_polygon(
     Returns
     -------
     areas : FloatArray1D
-        Pick areas.
+        Pick areas; NaN for polygons that are not closed.
     """
-    areas = []
+    areas = np.full(len(picks), np.nan)
     for i, pick in enumerate(picks):
         if len(pick) < 3 or pick[0] != pick[-1]:  # not a closed polygon
             continue
         X, Y = get_pick_polygon_corners(pick)
-        areas.append(polygon_area(X, Y))
-    areas = np.array(areas)
-    areas = areas[areas > 0]  # remove open polygons
+        areas[i] = polygon_area(X, Y)
     return areas
 
 
 def _pick_areas_rectangle(
     picks: list[list[tuple[float, float]]],
-    w: float,
+    w: float | FloatArray1D,
 ) -> FloatArray1D:
     """Return pick areas for each pick in picks.
 
@@ -2811,18 +4024,19 @@ def _pick_areas_rectangle(
     picks : list
         List of picks, each pick is a list of coordinates of the
         rectangle corners.
-    w : float
-        Pick width.
+    w : float or FloatArray1D
+        Pick width, or the width of each pick.
 
     Returns
     -------
     areas : FloatArray1D
         Pick areas, same units as ``w``.
     """
+    w = np.broadcast_to(np.asarray(w, dtype=np.float64), (len(picks),))
     areas = np.zeros(len(picks))
     for i, pick in enumerate(picks):
         (xs, ys), (xe, ye) = pick
-        areas[i] = w * np.sqrt((xe - xs) ** 2 + (ye - ys) ** 2)
+        areas[i] = w[i] * np.sqrt((xe - xs) ** 2 + (ye - ys) ** 2)
     return areas
 
 
@@ -2916,7 +4130,7 @@ def _brush_bounds(
     Returns
     -------
     bounds : tuple
-        ``(x_min, x_max, y_min, y_max)`` in camera pixels.
+        ``(x_min, x_max, y_min, y_max)`` in nm.
 
     Raises
     ------
@@ -2937,49 +4151,171 @@ def _brush_bounds(
     return float(x_min), float(x_max), float(y_min), float(y_max)
 
 
+def pick_shapes_and_sizes(
+    picks: list,
+    pick_shape: str | Sequence[str] | None,
+    pick_size: float | Sequence[float | None] | None = None,
+) -> tuple[list[str], list[float | None]]:
+    """Return the shape and the size of every pick, after checking them.
+
+    Functions that take picks accept one shape (``pick_shape``) and one
+    size (``pick_size``) for all picks, or a sequence with one entry per
+    pick, so that picks of different shapes and sizes can be mixed.
+    This resolves both arguments into one entry per pick.
+
+    Parameters
+    ----------
+    picks : list
+        Picks (nm) in the format of their shapes, see
+        ``io.load_picks``.
+    pick_shape : str, sequence of str or None
+        Shape of all picks, one of ``PICK_SHAPES``, or the shape of each
+        pick. None is allowed only with no picks.
+    pick_size : float, sequence of float or None, optional
+        Size of all picks in nm, or the size of each pick: the diameter
+        of circles, the width of rectangles and the side length of
+        squares. Ignored (returned as None) for polygons, boxes and
+        brush picks, which carry their own extent. Default is None.
+
+    Returns
+    -------
+    shapes : list of str
+        Shape of each pick.
+    sizes : list of float or None
+        Size of each pick in nm, None for polygons, boxes and brush
+        picks.
+
+    Raises
+    ------
+    ValueError
+        If a shape is unknown, if a sequence does not hold one entry
+        per pick, or if a circle, rectangle or square has no positive
+        size.
+
+    Examples
+    --------
+    >>> from picasso import lib
+    >>> picks = [(150.0, 80.0), (400.0, 230.0), ((0.0, 0.0), (90.0, 60.0))]
+    >>> lib.pick_shapes_and_sizes(
+    ...     picks, ["Circle", "Circle", "Box"], [100.0, 140.0, None]
+    ... )
+    (['Circle', 'Circle', 'Box'], [100.0, 140.0, None])
+    """
+    n_picks = len(picks)
+    shapes = _pick_shapes(pick_shape, n_picks)
+    if np.ndim(pick_size) == 0:  # one size (or None) for all picks
+        sizes = [pick_size] * n_picks
+    else:
+        sizes = list(pick_size)
+        if len(sizes) != n_picks:
+            raise ValueError(
+                f"pick_size holds {len(sizes)} sizes for {n_picks} picks."
+            )
+    for i, (shape, size) in enumerate(zip(shapes, sizes)):
+        if shape in PICK_SHAPES_WITHOUT_SIZE:
+            sizes[i] = None
+            continue
+        try:
+            value = float(size)
+        except (TypeError, ValueError):
+            value = np.nan
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"{shape} picks need a size (pick_size, positive, in nm), "
+                f"got {size!r}."
+            )
+        sizes[i] = value
+    return shapes, sizes
+
+
+def _pick_shapes(
+    pick_shape: str | Sequence[str] | None, n_picks: int
+) -> list[str]:
+    """The shape of each of ``n_picks`` picks, checked, see
+    ``pick_shapes_and_sizes``."""
+    if isinstance(pick_shape, str) or pick_shape is None:
+        if pick_shape is None and n_picks:
+            raise ValueError("The shape of the picks (pick_shape) is needed.")
+        shapes = [pick_shape] * n_picks
+        checked = [pick_shape] if pick_shape is not None else []
+    else:
+        shapes = list(pick_shape)
+        checked = shapes
+        if len(shapes) != n_picks:
+            raise ValueError(
+                f"pick_shape holds {len(shapes)} shapes for {n_picks} picks."
+            )
+    for shape in checked:
+        if shape not in PICK_SHAPES:
+            raise ValueError(
+                f"Unrecognized pick shape: {shape}. Choose one of "
+                f"{PICK_SHAPES}."
+            )
+    return shapes
+
+
+def _compact_pick_shapes_and_sizes(
+    shapes: list[str], sizes: list[float | None]
+) -> tuple[str | list[str] | None, float | list[float | None] | None]:
+    """Reverse ``pick_shapes_and_sizes``: the shape (size) shared by all
+    picks, or the list with one entry per pick if they differ. None for
+    no picks."""
+    if not len(shapes):
+        return None, None
+    shape = shapes[0] if all(_ == shapes[0] for _ in shapes) else list(shapes)
+    size = sizes[0] if all(_ == sizes[0] for _ in sizes) else list(sizes)
+    return shape, size
+
+
 def pick_areas(
     picks: list[tuple],
-    pick_shape: Literal[
-        "Circle", "Rectangle", "Polygon", "Square", "Box", "Brush"
-    ],
-    pick_size: float | None,
+    pick_shape: (
+        Literal["Circle", "Rectangle", "Polygon", "Square", "Box", "Brush"]
+        | Sequence[str]
+    ),
+    pick_size: float | Sequence[float | None] | None,
 ) -> FloatArray1D:
     """Get pick areas for each pick in picks.
 
     Parameters
     ----------
     picks : list of tuples
-        Coordinates of picks in camera pixels.
-    pick_shape : {"Circle", "Rectangle", "Polygon", "Square", "Box", "Brush"}
-        Shape of picks.
-    pick_size : float or None
-        Size of picks in camera pixels. For circles - diameters. For
-        rectangles - width. For squares - side length. For polygons,
-        boxes and brush picks - ignored.
+        Coordinates of picks in nm.
+    pick_shape : {"Circle", "Rectangle", "Polygon", "Square", "Box", \
+            "Brush"} or sequence of str
+        Shape of picks, or the shape of each pick (see
+        ``pick_shapes_and_sizes``).
+    pick_size : float, sequence of float or None
+        Size of picks in nm, or the size of each pick. For circles -
+        diameters. For rectangles - width. For squares - side length.
+        For polygons, boxes and brush picks - ignored.
 
     Returns
     -------
     areas : FloatArray1D
-        Pick areas in camera pixels squared.
+        Pick areas in nm squared. Polygons that are not closed are left
+        out, like in ``postprocess.picked_locs``.
     """
-    if pick_shape == "Circle":
-        r = pick_size / 2
-        # same area for all picks
-        areas = np.pi * r**2 * np.ones(len(picks))
-    elif pick_shape == "Rectangle":
-        areas = _pick_areas_rectangle(picks, pick_size)
-    elif pick_shape == "Polygon":
-        areas = _pick_areas_polygon(picks)
-    elif pick_shape == "Square":
-        # same area for all picks
-        areas = pick_size**2 * np.ones(len(picks))
-    elif pick_shape == "Box":
-        areas = _pick_areas_box(picks)
-    elif pick_shape == "Brush":
-        areas = _pick_areas_brush(picks)
-    else:
-        raise ValueError(f"Unknown pick shape: {pick_shape}")
-    return areas
+    shapes, sizes = pick_shapes_and_sizes(picks, pick_shape, pick_size)
+    areas = np.zeros(len(picks))
+    for shape in set(shapes):
+        idx = [i for i, _ in enumerate(shapes) if _ == shape]
+        subset = [picks[i] for i in idx]
+        if shape not in PICK_SHAPES_WITHOUT_SIZE:
+            size = np.array([sizes[i] for i in idx])
+        if shape == "Circle":
+            areas[idx] = np.pi * (size / 2) ** 2
+        elif shape == "Rectangle":
+            areas[idx] = _pick_areas_rectangle(subset, size)
+        elif shape == "Polygon":
+            areas[idx] = _pick_areas_polygon(subset)
+        elif shape == "Square":
+            areas[idx] = size**2
+        elif shape == "Box":
+            areas[idx] = _pick_areas_box(subset)
+        elif shape == "Brush":
+            areas[idx] = _pick_areas_brush(subset)
+    return areas[~np.isnan(areas)]  # without open polygons
 
 
 def pick_bounds(
@@ -2997,19 +4333,19 @@ def pick_bounds(
     Parameters
     ----------
     pick : tuple
-        Coordinates of one pick in camera pixels. Must match the format
+        Coordinates of one pick in nm. Must match the format
         of ``pick_shape``.
     pick_shape : {"Circle", "Rectangle", "Polygon", "Square", "Box", "Brush"}
         Shape of the pick.
     pick_size : float or None
-        Size of the pick in camera pixels. For circles - diameter. For
+        Size of the pick in nm. For circles - diameter. For
         rectangles - width. For squares - side length. For polygons,
         boxes and brush picks - ignored.
 
     Returns
     -------
     bounds : tuple
-        ``(x_min, x_max, y_min, y_max)`` in camera pixels. For an open
+        ``(x_min, x_max, y_min, y_max)`` in nm. For an open
         polygon (fewer than three vertices or not closed), the bounding
         box of its vertices is returned; an empty polygon or brush pick
         raises ``ValueError``.
@@ -3054,14 +4390,14 @@ def point_in_pick(
     Parameters
     ----------
     x, y : float
-        Position to test, in camera pixels.
+        Position to test, in nm.
     pick : tuple
-        Coordinates of one pick in camera pixels. Must match the format
+        Coordinates of one pick in nm. Must match the format
         of ``pick_shape``.
     pick_shape : {"Circle", "Rectangle", "Polygon", "Square", "Box", "Brush"}
         Shape of the pick.
     pick_size : float or None
-        Size of the pick in camera pixels. For circles - diameter. For
+        Size of the pick in nm. For circles - diameter. For
         rectangles - width. For squares - side length. For polygons,
         boxes and brush picks - ignored.
 
@@ -3076,16 +4412,14 @@ def point_in_pick(
         r = pick_size / 2
         return bool((x - pick[0]) ** 2 + (y - pick[1]) ** 2 < r**2)
     elif pick_shape == "Square":
-        return bool(
-            is_loc_in_square_numba(pick[0], pick[1], point_xy, pick_size)[0]
-        )
+        return bool(is_loc_in_square(pick[0], pick[1], point_xy, pick_size)[0])
     elif pick_shape == "Rectangle":
         (xs, ys), (xe, ye) = pick
         # the oriented test rotates the point into the rectangle's
         # frame, which - unlike ray casting over the corners - is well
         # defined for axis-aligned rectangles
         return bool(
-            is_loc_in_rectangle_numba(
+            is_loc_in_oriented_rectangle(
                 0.5 * (xs + xe),
                 0.5 * (ys + ye),
                 np.arctan2(ye - ys, xe - xs),
@@ -3106,7 +4440,7 @@ def point_in_pick(
     elif pick_shape == "Box":
         (x0, y0), (x1, y1) = pick
         return bool(
-            is_loc_in_box_numba(
+            is_loc_in_box(
                 0.5 * (x0 + x1),
                 0.5 * (y0 + y1),
                 point_xy,
@@ -3127,10 +4461,20 @@ def point_in_pick(
 
 
 def permutation_test(
-    arr1: FloatArray1D, arr2: FloatArray1D, iterations: int = 1000
+    arr1: FloatArray1D,
+    arr2: FloatArray1D,
+    iterations: int = 1000,
+    alternative: Literal["two-sided", "less", "greater"] = "two-sided",
+    seed: int | None = 0,
 ) -> tuple[float, float, float]:
     """Perform a permutation test to compare two arrays. The test
     statistic is the Kolmogorov-Smirnov statistic.
+
+    The two arrays are pooled, and their labels are shuffled
+    ``iterations`` times, keeping the sizes of the two groups. The
+    p-value is the fraction of shuffles with a statistic at least as
+    large as the observed one, with the observed arrangement counted as
+    one of them, so that it is never 0.
 
     Parameters
     ----------
@@ -3138,31 +4482,130 @@ def permutation_test(
         Arrays to be compared.
     iterations : int, optional
         Number of permutations to perform. Default is 1000.
+    alternative : {"two-sided", "less", "greater"}, optional
+        Alternative hypothesis of the KS test, see
+        ``scipy.stats.ks_2samp``. "greater" tests whether the values of
+        ``arr1`` tend to be smaller than those of ``arr2`` (the CDF of
+        ``arr1`` lies above that of ``arr2``). Default is "two-sided".
+    seed : int or None, optional
+        Seed of the random number generator used for the shuffles, so
+        that the permutation p-value is reproducible. None gives a
+        different result on each call. Default is 0.
 
     Returns
     -------
     obs_d : float
         Observed KS statistic.
     p_perm : float
-        Permutation p-value.
+        Permutation p-value, at least ``1 / (iterations + 1)``.
     ks_pval : float
         KS test theoretical p-value.
     """
+    rng = np.random.default_rng(seed)
     combined = np.concatenate([arr1, arr2])
     n1 = len(arr1)
 
     # observe the real difference
-    obs_d, ks_pval = stats.ks_2samp(arr1, arr2)
+    obs_d, ks_pval = stats.ks_2samp(arr1, arr2, alternative=alternative)
 
-    # build null distribution by shuffling
-    null_dist = []
-    for _ in range(iterations):
-        shuffled = np.random.permutation(combined)
-        d_perm, _ = stats.ks_2samp(shuffled[:n1], shuffled[n1:])
-        null_dist.append(d_perm)
+    def statistic(x, y):
+        # only the statistic: the asymptotic method skips the exact p-value,
+        # which ks_2samp would otherwise compute and which makes a one-sided
+        # test about a hundred times slower
+        return stats.ks_2samp(x, y, alternative=alternative, method="asymp")[0]
 
-    p_perm = np.sum(np.array(null_dist) >= obs_d) / iterations
+    # build null distribution by shuffling; the observed statistic it is
+    # compared with is computed the same way, so that ties count as ties
+    observed = statistic(arr1, arr2)
+    null_dist = np.empty(iterations)
+    for i in range(iterations):
+        shuffled = rng.permutation(combined)
+        null_dist[i] = statistic(shuffled[:n1], shuffled[n1:])
+
+    # the observed arrangement is one of the possible ones (Phipson and
+    # Smyth, 2010), which also keeps p from being exactly 0
+    p_perm = (np.sum(null_dist >= observed) + 1) / (iterations + 1)
     return obs_d, p_perm, ks_pval
+
+
+def _subcluster_label(
+    name: str, dist: float | None, comparator: str, mean: float, std: float
+) -> str:
+    """Legend label for one subclustering population's histogram bar.
+
+    ``comparator`` is "<" for the clustered population, ">" for sparse.
+    """
+    if dist is not None:
+        return (
+            f"{name} (d {comparator} {dist:.1f} nm) {mean:.1f} +/- {std:.1f}"
+        )
+    return f"{name} {mean:.1f} +/- {std:.1f}"
+
+
+def _plot_subcluster_bar(
+    ax: plt.Axes,
+    events: IntArray1D,
+    label: str,
+    color: str,
+    fill: bool = True,
+    outline: bool = False,
+) -> None:
+    """Bar histogram + mean line for one subclustering population."""
+    # resolve "CN" colors now: lines would otherwise look them up when
+    # drawn, outside of any style context active here
+    color = mcolors.to_hex(color)
+    vals, counts = np.unique(events, return_counts=True)
+    # half-transparent so that both populations stay visible
+    style = histogram_style(color, fill, outline, fill_alpha=0.5)
+    ax.bar(vals, counts, width=0.8, label=label, **style)
+    ax.axvline(events.mean(), color=color, linestyle="--")
+
+
+def _subclustering_title(
+    has_clustered: bool,
+    has_sparse: bool,
+    clustered_n_events: IntArray1D,
+    sparse_n_events: IntArray1D,
+    one_sided: bool = False,
+) -> str:
+    """Plot title: KS-test summary, or why no test was performed.
+
+    With ``one_sided``, the test is whether the clustered molecules have
+    fewer events than the sparse ones, i.e., whether the CDF of the
+    clustered population lies above that of the sparse one.
+    """
+    if has_clustered and has_sparse:
+        alternative = "greater" if one_sided else "two-sided"
+        stat, p_perm, p = permutation_test(
+            clustered_n_events, sparse_n_events, alternative=alternative
+        )
+        p_value_str = r"$p_{value}$"
+        test = "one-sided KS test" if one_sided else "KS test"
+        return (
+            f"{test}: stat={stat:.4f}\n"
+            f"permutation {p_value_str}={p_perm:.4f}\n"
+            f"theoretical {p_value_str}={p:.4f}"
+        )
+    if has_clustered or has_sparse:
+        return (
+            "Only one population found, no statistical test performed; "
+            "adjust distance parameters."
+        )
+    return (
+        "No molecules found in either population, adjust distance parameters."
+    )
+
+
+def _save_subclustering_plot(
+    fig: plt.Figure, plot_path: str | list[str]
+) -> None:
+    """Save ``fig`` to each path in ``plot_path`` (a str or list of strs)."""
+    if not len(plot_path):
+        return
+    if isinstance(plot_path, str):
+        plot_path = [plot_path]
+    for path in plot_path:
+        fig.savefig(path, dpi=300)
 
 
 def plot_subclustering_check(
@@ -3172,9 +4615,18 @@ def plot_subclustering_check(
     return_fig: bool = False,
     clustering_dist: float | None = None,
     sparse_dist: float | None = None,
+    fig: plt.Figure | None = None,
+    fill: bool = True,
+    outline: bool = False,
+    one_sided: bool = False,
 ) -> tuple[plt.Figure, plt.Axes] | tuple[None, None]:
     """Plot the results of subclustering analysis, see
     ``picasso.clusterer.test_subclustering``.
+
+    The title reports a Kolmogorov-Smirnov test between the numbers of
+    events of the two populations, with a permutation p-value from 1000
+    shuffles of the population labels (see ``permutation_test``) and
+    the theoretical p-value.
 
     Parameters
     ----------
@@ -3191,6 +4643,17 @@ def plot_subclustering_check(
     clustering_dist, sparse_dist : float, optional
         Clustering and sparse distances that are displayed in the
         legend. If None, distances are not displayed. Default is None.
+    fig : plt.Figure, optional
+        If given, the plot is drawn on this figure (which is cleared
+        first). Otherwise, a new figure is created. Default is None.
+    fill, outline : bool, optional
+        Whether the bars are filled and/or outlined, see
+        ``histogram_style``. Default is filled without an outline.
+    one_sided : bool, optional
+        If True, test only whether the clustered molecules have fewer
+        events than the sparse ones, which is what subclustering
+        predicts. Otherwise, test for any difference between the two
+        distributions. Default is False.
 
     Returns
     -------
@@ -3201,54 +4664,37 @@ def plot_subclustering_check(
     has_clustered = len(clustered_n_events) > 0
     has_sparse = len(sparse_n_events) > 0
 
-    m_clustered = clustered_n_events.mean()
-    m_sparse = sparse_n_events.mean()
-    s_clustered = clustered_n_events.std()
-    s_sparse = sparse_n_events.std()
-
     # create the plot
-    fig, ax1 = plt.subplots(1, figsize=(6, 4), constrained_layout=True)
+    if fig is None:
+        fig, ax1 = plt.subplots(1, figsize=(6, 4), constrained_layout=True)
+    else:
+        fig.clear()
+        ax1 = fig.subplots()
     if has_clustered or has_sparse:
         all_events = np.concatenate((sparse_n_events, clustered_n_events))
         min_bin, max_bin = np.percentile(all_events, [2.5, 97.5])
 
     if has_clustered:
-        vals, counts = np.unique(clustered_n_events, return_counts=True)
-        if clustering_dist is not None:
-            label = (
-                f"Clustered (d < {clustering_dist:.1f} nm) "
-                f"{m_clustered:.1f} +/- {s_clustered:.1f}"
-            )
-        else:
-            label = f"Clustered {m_clustered:.1f} +/- {s_clustered:.1f}"
-        ax1.bar(
-            vals,
-            counts,
-            width=0.8,
-            alpha=0.5,
-            label=label,
-            color="C0",
+        label = _subcluster_label(
+            "Clustered",
+            clustering_dist,
+            "<",
+            clustered_n_events.mean(),
+            clustered_n_events.std(),
         )
-        ax1.axvline(m_clustered, color="C0", linestyle="--")
+        _plot_subcluster_bar(
+            ax1, clustered_n_events, label, "C0", fill, outline
+        )
 
     if has_sparse:
-        vals, counts = np.unique(sparse_n_events, return_counts=True)
-        if sparse_dist is not None:
-            label = (
-                f"Sparse (d > {sparse_dist:.1f} nm) "
-                f"{m_sparse:.1f} +/- {s_sparse:.1f}"
-            )
-        else:
-            label = f"Sparse {m_sparse:.1f} +/- {s_sparse:.1f}"
-        ax1.bar(
-            vals,
-            counts,
-            width=0.8,
-            alpha=0.5,
-            label=label,
-            color="C1",
+        label = _subcluster_label(
+            "Sparse",
+            sparse_dist,
+            ">",
+            sparse_n_events.mean(),
+            sparse_n_events.std(),
         )
-        ax1.axvline(m_sparse, color="C1", linestyle="--")
+        _plot_subcluster_bar(ax1, sparse_n_events, label, "C1", fill, outline)
 
     if has_clustered or has_sparse:
         ax1.set_xlabel("Number of events")
@@ -3256,30 +4702,15 @@ def plot_subclustering_check(
         ax1.set_xlim(min_bin - 1, max_bin + 1)
         ax1.legend()
 
-    if has_clustered and has_sparse:
-        stat, p_perm, p = permutation_test(clustered_n_events, sparse_n_events)
-        p_value_str = r"$p_{value}$"
-        title = (
-            f"KS test: stat={stat:.4f}\n"
-            f"permutation {p_value_str}={p_perm:.4f}\n"
-            f"theoretical {p_value_str}={p:.4f}"
-        )
-    elif has_clustered or has_sparse:
-        title = (
-            "Only one population found, no statistical test performed; "
-            "adjust distance parameters."
-        )
-    else:
-        title = (
-            "No molecules found in either population, adjust distance"
-            " parameters."
-        )
+    title = _subclustering_title(
+        has_clustered,
+        has_sparse,
+        clustered_n_events,
+        sparse_n_events,
+        one_sided=one_sided,
+    )
     ax1.set_title(title, fontsize=10)
-    if len(plot_path):
-        if isinstance(plot_path, str):
-            plot_path = [plot_path]
-        for path in plot_path:
-            fig.savefig(path, dpi=300)
+    _save_subclustering_plot(fig, plot_path)
 
     if return_fig:
         return fig, ax1
@@ -3289,7 +4720,7 @@ def plot_subclustering_check(
 
 
 def plot_rel_sigma_check(
-    mols: pd.DataFrame, info: list[dict], path: str
+    mols: pd.DataFrame, info: list[dict] | None = None, *, path: str
 ) -> None:
     """Plot the relative sigma of G5M molecules to inspect if lp values
     reflect the experimental sizes of localization clouds.
@@ -3298,8 +4729,9 @@ def plot_rel_sigma_check(
     ----------
     mols : pd.DataFrame
         Molecules to be plotted, output of ``picasso.g5m.g5m``.
-    info : list of dicts
-        Molecuels metadata.
+    info : list of dicts or None, optional
+        Metadata of ``mols``. Not used; accepted so that the call
+        matches the other functions on localizations. Default is None.
     path : str
         Path to save the plot.
     """
@@ -3332,72 +4764,119 @@ def plot_rel_sigma_check(
 
 
 def unfold_localizations_square(
-    locs: pd.DataFrame,
-    info: list[dict],
+    locs: pd.DataFrame | list[pd.DataFrame],
+    info: list[dict] | list[list[dict]],
     *,
     n_square: int = 10,
-    spacing: int | float = 1,
+    spacing: int | float = 250.0,
+) -> (
+    tuple[pd.DataFrame, list[dict]]
+    | tuple[list[pd.DataFrame], list[list[dict]]]
 ):
     """Shift localizations onto a square grid (tile) based on their
     group indices. The localizations must contain a 'group' column.
 
+    Several channels can be unfolded together: each group then gets the
+    same tile in every channel, and the channels keep their positions
+    relative to each other within a tile. The group indices must
+    therefore refer to the same structures in all channels, e.g., the
+    picks the localizations were taken from (see ``sync_groups``).
+
     Parameters
     ----------
-    locs : pd.DataFrame
-        Localizations to be unfolded. Must contain a 'group' column.
-    info : list of dicts
-        Localization metadata.
+    locs : pd.DataFrame or list of pd.DataFrame
+        Localizations to be unfolded, or one DataFrame per channel.
+        Each must contain a 'group' column.
+    info : list of dicts or list of lists of dicts
+        Localization metadata, or the metadata of each channel.
     n_square : int, optional
         Number of groups per square side. Default is 10.
     spacing : int or float, optional
-        Spacing between groups in camera pixels. Default is 1.
+        Spacing between groups in nm. Default is 250.
 
     Returns
     -------
-    shifted_locs : pd.DataFrame
+    shifted_locs : pd.DataFrame or list of pd.DataFrame
         Localizations shifted onto a square grid based on their group
-        indices.
-    updated_info : list of dicts
-        Updated metadata with new FOV dimensions after unfolding.
+        indices; one DataFrame per channel if a list was given. The
+        groups are renumbered consecutively from 0 (in the order of
+        the original indices, across all channels).
+    info : list of dicts or list of lists of dicts
+        Metadata of ``shifted_locs`` (of each channel): ``info`` with
+        the new field of view (``Width`` and ``Height``, the same in all
+        channels) and an entry recording the unfolding appended, see
+        ``lib.append_metadata``.
     """
-    assert (
-        "group" in locs.columns
-    ), "Localizations must contain a 'group' column."
-    # ensure groups are consecutive integers starting from 0
-    locs = locs.copy()  # pandas SettingWithCopyWarning
-    updated_info = deepcopy(info)
-    unique_groups = np.unique(locs["group"])
-    group_mapping = {old: new for new, old in enumerate(unique_groups)}
-    locs["group"] = locs["group"].map(group_mapping)
+    single = isinstance(locs, pd.DataFrame)
+    channels = [locs] if single else list(locs)
+    infos = [info] if single else list(info)
+    if len(channels) != len(infos):
+        raise ValueError(
+            f"Got {len(channels)} localization lists but {len(infos)}"
+            " metadata lists."
+        )
+    for channel in channels:
+        assert "group" in channel.columns, (
+            "Localizations must contain a 'group' column."
+        )
+    channels = [channel.copy() for channel in channels]  # pandas warning
 
-    # shift localizations to the middle of the FOV and by the COM
-    # of each group
-    cx = get_from_metadata(updated_info, "Width", raise_error=True) / 2
-    cy = get_from_metadata(updated_info, "Height", raise_error=True) / 2
-    for group_id in np.unique(locs["group"]):
-        mask = locs["group"] == group_id
-        mean_x = locs.loc[mask, "x"].mean()
-        mean_y = locs.loc[mask, "y"].mean()
-        locs.loc[mask, "x"] += cx - mean_x
-        locs.loc[mask, "y"] += cy - mean_y
-
-    # unfold onto grid
-    locs["x"] += np.mod(locs["group"], n_square) * spacing
-    locs["y"] += np.floor(locs["group"] / n_square) * spacing
-
-    locs["x"] -= locs["x"].mean()
-    locs["y"] -= locs["y"].mean()
-    locs["x"] += np.absolute(locs["x"].min())
-    locs["y"] += np.absolute(locs["y"].min())
-
-    # Update FOV and clean up
-    updated_info = overwrite_metadata(
-        updated_info, "Width", int(np.ceil(locs["x"].max()))
+    # number the groups consecutively from 0, across all channels, so
+    # that a group takes the same tile in each of them
+    unique_groups = np.unique(
+        np.concatenate([channel["group"].to_numpy() for channel in channels])
     )
-    updated_info = overwrite_metadata(
-        updated_info, "Height", int(np.ceil(locs["y"].max()))
+    for channel in channels:
+        channel["group"] = np.searchsorted(
+            unique_groups, channel["group"].to_numpy()
+        )
+
+    # center each group on its center of mass, pooled over the channels
+    # so that their registration is kept, and move it onto its tile
+    pooled = pd.concat(
+        [channel[["group", "x", "y"]] for channel in channels],
+        ignore_index=True,
     )
-    return locs, updated_info
+    com = pooled.groupby("group")[["x", "y"]].mean()
+    for channel in channels:
+        group = channel["group"].to_numpy()
+        channel["x"] += (
+            np.mod(group, n_square) * spacing
+            - com["x"].reindex(group).to_numpy()
+        )
+        channel["y"] += (
+            np.floor_divide(group, n_square) * spacing
+            - com["y"].reindex(group).to_numpy()
+        )
+
+    # move the grid to the origin
+    x_min = min(channel["x"].min() for channel in channels if len(channel))
+    y_min = min(channel["y"].min() for channel in channels if len(channel))
+    for channel in channels:
+        channel["x"] -= x_min
+        channel["y"] -= y_min
+    x_max = max(channel["x"].max() for channel in channels if len(channel))
+    y_max = max(channel["y"].max() for channel in channels if len(channel))
+
+    # update the FOV (camera pixels) and record the step
+    entry = step_info(
+        "Unfold groups",
+        **{"Groups per row": n_square, "Spacing (nm)": spacing},
+    )
+    updated_infos = []
+    for channel_info in infos:
+        updated_info = deepcopy(channel_info)
+        pixelsize = float(get_from_metadata(updated_info, "Pixelsize"))
+        updated_info = overwrite_metadata(
+            updated_info, "Width", int(np.floor(x_max / pixelsize)) + 1
+        )
+        updated_info = overwrite_metadata(
+            updated_info, "Height", int(np.floor(y_max / pixelsize)) + 1
+        )
+        updated_infos.append(append_metadata(updated_info, entry))
+    if single:
+        return channels[0], updated_infos[0]
+    return channels, updated_infos
 
 
 def sync_groups(locs: list[pd.DataFrame]) -> list[pd.DataFrame]:
@@ -3416,9 +4895,9 @@ def sync_groups(locs: list[pd.DataFrame]) -> list[pd.DataFrame]:
     synced_locs : list of pd.DataFrame
         List of localization lists with synced group indices.
     """
-    assert all(
-        "group" in loc.columns for loc in locs
-    ), "All localization lists must contain a 'group' column."
+    assert all("group" in loc.columns for loc in locs), (
+        "All localization lists must contain a 'group' column."
+    )
     unique_groups = [np.unique(loc["group"]) for loc in locs]
     common_groups = set(unique_groups[0]).intersection(*unique_groups)
     for i in range(len(locs)):
@@ -3484,7 +4963,9 @@ def lateral_transforms(calibration: dict | list | None) -> list[dict]:
     return list(calibration.get(LATERAL_TRANSFORMS_KEY) or [])
 
 
-def resolve_lateral_transforms(source: dict | list | str | None) -> list:
+def resolve_lateral_transforms(
+    source: dict | list | str | None, pixelsize: float | None = None
+) -> list:
     """The lateral corrections held by ``source``, reading it from disk if
     it is a path.
 
@@ -3493,23 +4974,31 @@ def resolve_lateral_transforms(source: dict | list | str | None) -> list:
     source : dict, list, str or None
         A calibration dictionary, a list of entries, the path of a
         calibration file of any kind (see ``io.load_any_calibration``), or
-        None.
+        None. Entries given in memory are taken as they are (nm).
+    pixelsize : float, optional
+        Camera pixel size in nm, used only when `source` is the path of
+        a calibration file written before Picasso 1.0 (camera pixels,
+        no format marker), whose corrections are then converted to nm
+        (see ``io.load_any_calibration``). Default is None.
 
     Returns
     -------
     transforms : list of dicts
-        The entries in the order they must be applied. Empty if `source`
-        is None or carries none.
+        The entries in the order they must be applied, in nm. Empty if
+        `source` is None or carries none.
 
     Raises
     ------
     ValueError
         If `source` is a path to a file that carries no lateral
         corrections, which would otherwise be a silent no-op.
+    io.MissingPixelsizeError
+        If `source` is the path of a file written before Picasso 1.0 and
+        `pixelsize` is None.
     """
     if not isinstance(source, str):
         return lateral_transforms(source)
-    transforms = lateral_transforms(io.load_any_calibration(source))
+    transforms = lateral_transforms(io.load_any_calibration(source, pixelsize))
     if not transforms:
         raise ValueError(
             f"No lateral corrections found in {source}. Build one with "
@@ -3526,14 +5015,15 @@ def lateral_transform_models(calibration: dict | list | None) -> list:
     Parameters
     ----------
     calibration : dict, list or None
-        A calibration carrying an ``"Affine transforms"`` list, that list
+        A calibration carrying a ``"Lateral transforms"`` list, that list
         itself, or None. Its items may be entries (dicts with a
         ``"Transform"`` key) or bare transforms.
 
     Returns
     -------
     models : list of picasso.transforms.Transform
-        One transform per correction, in application order.
+        One transform per correction, in application order, in nm (the
+        unit of the coordinates they correct).
     """
     from picasso import transforms as _tf
 
@@ -3584,9 +5074,12 @@ def apply_lateral_transforms(
 ) -> pd.DataFrame:
     """Map ``locs`` x/y through a calibration's lateral corrections.
 
-    The transforms are applied in stored order, in camera-pixel
-    coordinates. Returns ``locs`` unchanged (and untouched) when there is
-    nothing to apply, so this is safe to call on every fit path.
+    The transforms are applied in stored order, in nm (the unit of the
+    localizations and of the corrections since Picasso 1.0; corrections
+    from earlier calibration files are converted when the file is
+    loaded, see ``io.load_any_calibration``). Returns ``locs`` unchanged
+    (and untouched) when there is nothing to apply, so this is safe to
+    call on every fit path.
 
     Parameters
     ----------
@@ -3708,5 +5201,9 @@ def describe_lateral_transforms(calibration: dict | list | None) -> list[str]:
         model = (transform.get("Transform") or {}).get("model")
         pairs = transform.get("Bead pairs")
         label = f"{purpose}, {model}" if model else str(purpose)
-        described.append(f"{label} ({pairs} bead pairs)" if pairs else label)
+        if pairs:
+            label += f" ({pairs} bead pairs)"
+        elif transform.get("Source") == "manual":
+            label += " (entered manually)"
+        described.append(label)
     return described

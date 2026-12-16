@@ -5,7 +5,16 @@ picasso.aim
 Picasso implementation of Adaptive Intersection Maximization (AIM)
 for fast undrifting in 2D and 3D.
 
-Adapted from: Ma, H., et al. Science Advances. 2024.
+Adapted from: Ma, H., et al. Science Advances. 2024. Translated from
+the authors' MATLAB code to Python and numba, and modified. License
+(Apache-2.0): ``LICENSES/AIM-LICENSE.txt``.
+
+References
+----------
+Ma, H., Chen, M., Nguyen, P. & Liu, Y. Toward drift-free high-throughput
+nanoscopy through adaptive intersection maximization. Sci Adv 10,
+eadm7765 (2024).
+https://doi.org/10.1126/sciadv.adm7765
 
 :authors: Hongqiang Ma, Maomao Chen, Phuong Nguyen, Yang Liu,
     Rafal Kowalewski
@@ -21,7 +30,9 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import InterpolatedUnivariateSpline
 
-from . import lib, __version__
+from . import lib
+
+__all__ = ["aim", "intersection_max", "intersection_max_z"]
 
 
 @numba.njit(cache=True, nogil=True)
@@ -118,9 +129,25 @@ def _count_intersections_box(
     This reduces the work from ``M * box**2 * log L`` to roughly
     ``M * box * (log L + box)``.
 
-    ``l0_coords`` must be sorted and unique. Parameters mirror
-    ``_count_intersections``; ``box`` is the side length of the search
-    region, so ``shifts.size == box * box``.
+    ``l0_coords`` must be sorted and unique.
+
+    Parameters
+    ----------
+    l0_coords : lib.IntArray1D
+        Sorted, unique coordinates of the reference localizations, shape
+        ``(L,)``.
+    l0_counts : lib.IntArray1D
+        Counts of the unique reference coordinates, shape ``(L,)``.
+    l1_coords : lib.IntArray1D
+        Sorted, unique coordinates of the target localizations, shape
+        ``(M,)``.
+    l1_counts : lib.IntArray1D
+        Counts of the unique target coordinates, shape ``(M,)``.
+    shifts : lib.IntArray1D
+        Encoded shifts spanning the search region, laid out row-major
+        as ``shifts[i * box + j]``, so ``shifts.size == box * box``.
+    box : int
+        Side length of the search region.
 
     Returns
     -------
@@ -223,9 +250,9 @@ def _point_intersect_2d(
     x1, y1 : lib.SeriesOrFloatArray1D
         x and y coordinates of the target (currently undrifted) localizations.
     intersect_d : float
-        Intersect distance in camera pixels.
+        Intersect distance in nm.
     width_units : float
-        Width of the camera image in units of intersect_d.
+        Width of the field of view in units of intersect_d.
     shifts_xy : lib.IntArray1D
         1D array with x and y shifts.
     box : int
@@ -275,11 +302,11 @@ def _point_intersect_3d(
         x, y, and z coordinates of the target (currently undrifted)
         localizations.
     intersect_d : float
-        Intersect distance in camera pixels.
+        Intersect distance in nm.
     width_units : float
-        Width of the camera image in units of intersect_d.
+        Width of the field of view in units of intersect_d.
     height_units : float
-        Height of the camera image in units of intersect_d.
+        Height of the field of view in units of intersect_d.
     shifts_z : lib.IntArray1D
         1D array with z shifts.
 
@@ -310,26 +337,26 @@ def _point_intersect_3d(
 def _get_fft_peak(
     roi_cc: lib.IntArray2D, intersect_d: float
 ) -> tuple[float, float]:
-    """Estimate the precise sub-pixel position of the peak of ``roi_cc``
+    """Estimate the precise sub-bin position of the peak of ``roi_cc``
     with FFT.
 
     The phase of the first Fourier coefficient gives the peak position in
     units of ``roi_cc`` bins. Adjacent bins are one integer shift of the
-    local search region apart, i.e. ``intersect_d`` camera pixels, so the
-    peak is scaled by ``intersect_d`` to return camera pixels.
+    local search region apart, i.e. ``intersect_d`` nm, so the peak is
+    scaled by ``intersect_d`` to return nm.
 
     Parameters
     ----------
     roi_cc : lib.IntArray2D
         2D array with numbers of intersections in the local search region.
     intersect_d : float
-        Intersect distance in camera pixels, i.e. the spacing between
-        adjacent bins of ``roi_cc``.
+        Intersect distance in nm, i.e. the spacing between adjacent bins
+        of ``roi_cc``.
 
     Returns
     -------
     px, py : float
-        Estimated x and y coordinates of the peak, in camera pixels.
+        Estimated x and y coordinates of the peak, in nm.
     """
     fft_values = np.fft.fft2(roi_cc.T)
     ang_x = np.angle(fft_values[0, 1])
@@ -338,23 +365,23 @@ def _get_fft_peak(
         np.abs(ang_x) / (2 * np.pi / roi_cc.shape[0])
         - (roi_cc.shape[0] - 1) / 2
     )  # peak in x
-    px *= intersect_d  # convert from bins to camera pixels
+    px *= intersect_d  # convert from bins to nm
     ang_y = np.angle(fft_values[1, 0])
     ang_y = ang_y - 2 * np.pi * (ang_y > 0)  # normalize
     py = (
         np.abs(ang_y) / (2 * np.pi / roi_cc.shape[1])
         - (roi_cc.shape[1] - 1) / 2
     )  # peak in y
-    py *= intersect_d  # convert from bins to camera pixels
+    py *= intersect_d  # convert from bins to nm
     return px, py
 
 
 def _get_fft_peak_z(roi_cc: lib.IntArray1D, intersect_d: float) -> float:
-    """Estimate the precise sub-pixel position of the peak of 1D
+    """Estimate the precise sub-bin position of the peak of 1D
     ``roi_cc``.
 
     See :func:`_get_fft_peak` (its 2D counterpart) for the scaling of the
-    peak from ``roi_cc`` bins to camera pixels.
+    peak from ``roi_cc`` bins to nm.
 
     Parameters
     ----------
@@ -362,13 +389,13 @@ def _get_fft_peak_z(roi_cc: lib.IntArray1D, intersect_d: float) -> float:
         1D array with numbers of intersections in the local search
         region.
     intersect_d : float
-        Intersect distance in camera pixels, i.e. the spacing between
-        adjacent bins of ``roi_cc``.
+        Intersect distance in nm, i.e. the spacing between adjacent bins
+        of ``roi_cc``.
 
     Returns
     -------
     pz : float
-        Estimated z-coordinate of the peak, in camera pixels.
+        Estimated z-coordinate of the peak, in nm.
     """
     fft_values = np.fft.fft(roi_cc)
     ang_z = np.angle(fft_values[1])
@@ -376,7 +403,7 @@ def _get_fft_peak_z(roi_cc: lib.IntArray1D, intersect_d: float) -> float:
     pz = (
         np.abs(ang_z) / (2 * np.pi / roi_cc.size) - (roi_cc.size - 1) / 2
     )  # peak in z
-    pz *= intersect_d  # convert from bins to camera pixels
+    pz *= intersect_d  # convert from bins to nm
     return pz
 
 
@@ -420,6 +447,123 @@ def _interpolate_drift(
     return interpolated
 
 
+def _check_exclude_self_reference(x, y, l0, width_units, intersect_d):
+    """Verify that the reference matches the target for ``exclude_self``.
+
+    Parameters
+    ----------
+    x, y : lib.SeriesOrFloatArray1D
+        x and y coordinates of the target localizations in nm.
+    l0 : lib.IntArray1D
+        Reference localizations encoded as 1D integers in units of
+        ``intersect_d`` (``x + y * width_units``).
+    width_units : float
+        Width of the field of view in units of ``intersect_d``.
+    intersect_d : float
+        Intersect distance in nm.
+
+    Raises
+    ------
+    ValueError
+        If the reference is not the same localizations as ``x``/``y``,
+        in which case each segment's own bins cannot be identified in
+        the reference.
+    """
+    l1 = np.int32(
+        np.round(np.asarray(x) / intersect_d)
+        + np.round(np.asarray(y) / intersect_d) * width_units
+    )
+    if not np.array_equal(l0, l1):
+        raise ValueError(
+            "exclude_self requires the reference to be the target"
+            " itself, but ref_x/ref_y differ from x/y."
+        )
+
+
+def _align_segment(
+    lo,
+    hi,
+    x_sorted,
+    y_sorted,
+    rel_drift_x,
+    rel_drift_y,
+    exclude_self,
+    l0_sorted,
+    l0_coords,
+    l0_counts,
+    intersect_d,
+    width_units,
+    shifts_xy,
+    box,
+):
+    """Estimate the sub-pixel shift of one segment against the reference.
+
+    Parameters
+    ----------
+    lo, hi : int
+        Start (inclusive) and end (exclusive) indices of the segment in
+        the frame-sorted target arrays.
+    x_sorted, y_sorted : lib.FloatArray1D
+        x and y coordinates of the target localizations, sorted by
+        frame.
+    rel_drift_x, rel_drift_y : float
+        Accumulated relative drift applied to the segment before the
+        intersection counting.
+    exclude_self : bool
+        If True, the segment's own localizations are taken out of the
+        reference counts while it is being aligned.
+    l0_sorted : lib.IntArray1D or None
+        Encoded reference localizations in the frame-sorted order. Only
+        used (and required) when ``exclude_self`` is True.
+    l0_coords : lib.IntArray1D
+        Sorted, unique coordinates of the reference localizations.
+    l0_counts : lib.IntArray1D
+        Counts of the unique reference coordinates. Temporarily modified
+        in place when ``exclude_self`` is True and restored afterwards.
+    intersect_d : float
+        Intersect distance in nm.
+    width_units : float
+        Width of the field of view in units of ``intersect_d``.
+    shifts_xy : lib.IntArray1D
+        Encoded x and y shifts spanning the local search region.
+    box : int
+        Side length of the local search region.
+
+    Returns
+    -------
+    tuple of float or None
+        ``(px, py)`` shift, or None if there is nothing to align (an
+        empty segment, or, with ``exclude_self``, a reference left with
+        no localizations once the segment is taken out of it).
+    """
+    if hi == lo:  # no target localizations in this segment
+        return None
+
+    x1 = x_sorted[lo:hi] + rel_drift_x
+    y1 = y_sorted[lo:hi] + rel_drift_y
+
+    # take this segment out of the reference counts (restored below).
+    # Counts that drop to zero are left in place: a zero count
+    # contributes min(0, target count) == 0 to every shift.
+    if exclude_self:
+        own, own_counts = np.unique(l0_sorted[lo:hi], return_counts=True)
+        own_pos = np.searchsorted(l0_coords, own)
+        l0_counts[own_pos] -= own_counts
+
+    # count the number of intersected localizations
+    roi_cc = _point_intersect_2d(
+        l0_coords, l0_counts, x1, y1, intersect_d, width_units, shifts_xy, box
+    )
+
+    if exclude_self:
+        l0_counts[own_pos] += own_counts
+        if not roi_cc.any():  # nothing left to align against
+            return None
+
+    # estimate the precise sub-pixel position of the peak of roi_cc with FFT
+    return _get_fft_peak(roi_cc, intersect_d)
+
+
 def intersection_max(
     x: lib.SeriesOrFloatArray1D,
     y: lib.SeriesOrFloatArray1D,
@@ -432,7 +576,7 @@ def intersection_max(
     width: int,
     aim_round: int = 1,
     exclude_self: bool = False,
-    progress: lib.ProgressType | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> tuple[
     lib.FloatArray1D, lib.FloatArray1D, lib.FloatArray1D, lib.FloatArray1D
 ]:
@@ -450,12 +594,12 @@ def intersection_max(
         Frame indices of the segmentation bounds. Defines temporal
         intervals used to estimate drift.
     intersect_d : float
-        Intersect distance in camera pixels.
+        Intersect distance in nm.
     roi_r : float
-        Radius of the local search region in camera pixels. Should be
-        higher than the maximum expected drift within one segment.
-    width : int
-        Width of the camera image in camera pixels.
+        Radius of the local search region in nm. Should be higher than
+        the maximum expected drift within one segment.
+    width : float
+        Width of the field of view in nm.
     aim_round : {1, 2}
         Round of AIM algorithm. The first round uses the first interval
         as reference, the second round uses the entire dataset as
@@ -470,9 +614,12 @@ def intersection_max(
         at zero shift, which biases the estimated shift towards zero and
         compresses exactly the large corrections the second round exists
         to make. Default is False.
-    progress : lib.ProgressType | None, optional
-        Progress dialog. If TqdmProgress, progress is displayed with tqdm.
-        If None or MockProgress, progress is not displayed. Default is None.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Undrifting xy by AIM (1/2)"
+        (or "(2/2)" in the second round) over the segments aligned
+        (all but the first in the first round). Default is None.
 
     Returns
     -------
@@ -482,8 +629,6 @@ def intersection_max(
         Drift in x and y directions.
     """
     assert aim_round in [1, 2], "aim_round must be 1 or 2."
-    if progress is None:
-        progress = lib.MockProgress()
 
     # number of segments
     n_segments = len(seg_bounds) - 1
@@ -515,15 +660,7 @@ def intersection_max(
     if exclude_self:
         # a segment's own bins are subtracted from the reference counts,
         # which is only defined if the reference holds the same bins
-        l1 = np.int32(
-            np.round(np.asarray(x) / intersect_d)
-            + np.round(np.asarray(y) / intersect_d) * width_units
-        )
-        if not np.array_equal(l0, l1):
-            raise ValueError(
-                "exclude_self requires the reference to be the target"
-                " itself, but ref_x/ref_y differ from x/y."
-            )
+        _check_exclude_self_reference(x, y, l0, width_units, intersect_d)
 
     # sort the target localizations by frame so that each segment is a
     # contiguous slice (located with searchsorted). This avoids
@@ -541,66 +678,51 @@ def intersection_max(
     # contribution can be taken out of it again (see exclude_self)
     l0_sorted = l0[order] if exclude_self else None
 
-    # initialize progress such that if GUI is used, tqdm is omitted
-    start_idx = 1 if aim_round == 1 else 0
-    iterator = progress.get_iterator(start_idx, n_segments)
+    # the first segment is the reference of the first round
+    first = 1 if aim_round == 1 else 0
+    n_steps = max(n_segments - first, 0)
+    label = f"Undrifting xy by AIM ({aim_round}/2)"
+    with lib.tracked_progress(progress, label, unit="segment") as progress:
+        lib.start_phase(progress, label, n_steps, unit="segment")
+        progress.set_value(0)
+        # run across each segment
+        for s in range(first, n_segments):
+            # get the target localizations within the current segment
+            lo, hi = seg_idx[s], seg_idx[s + 1]
 
-    # run across each segment
-    for s in iterator:
-        # get the target localizations within the current segment
-        lo, hi = seg_idx[s], seg_idx[s + 1]
-
-        # skip if no target localizations
-        if hi == lo:
-            drift_x[s] = drift_x[s - 1]
-            drift_y[s] = drift_y[s - 1]
-            continue
-
-        # undrifting from the previous round (new array, not a view)
-        x1 = x_sorted[lo:hi] + rel_drift_x
-        y1 = y_sorted[lo:hi] + rel_drift_y
-
-        # take this segment out of the reference counts (restored below).
-        # Counts that drop to zero are left in place: a zero count
-        # contributes min(0, target count) == 0 to every shift.
-        if exclude_self:
-            own, own_counts = np.unique(l0_sorted[lo:hi], return_counts=True)
-            own_pos = np.searchsorted(l0_coords, own)
-            l0_counts[own_pos] -= own_counts
-
-        # count the number of intersected localizations
-        roi_cc = _point_intersect_2d(
-            l0_coords,
-            l0_counts,
-            x1,
-            y1,
-            intersect_d,
-            width_units,
-            shifts_xy,
-            box,
-        )
-
-        if exclude_self:
-            l0_counts[own_pos] += own_counts
-            # nothing left to align against (e.g. a single segment)
-            if not roi_cc.any():
+            shift = _align_segment(
+                lo,
+                hi,
+                x_sorted,
+                y_sorted,
+                rel_drift_x,
+                rel_drift_y,
+                exclude_self,
+                l0_sorted,
+                l0_coords,
+                l0_counts,
+                intersect_d,
+                width_units,
+                shifts_xy,
+                box,
+            )
+            if shift is None:
+                # no target localizations, or (with exclude_self) nothing
+                # left to align against, e.g. a single segment
                 drift_x[s] = drift_x[s - 1]
                 drift_y[s] = drift_y[s - 1]
+                progress.set_value(s + 1 - first)
                 continue
 
-        # estimate the precise sub-pixel position of the peak of roi_cc
-        # with FFT
-        px, py = _get_fft_peak(roi_cc, intersect_d)
-
-        # update the relative drift reference for the subsequent
-        # segmented subset (interval) and save the drifts
-        rel_drift_x += px
-        rel_drift_y += py
-        drift_x[s] = -rel_drift_x
-        drift_y[s] = -rel_drift_y
-
-        # update progress
-        progress.set_value(s)
+            # update the relative drift reference for the subsequent
+            # segmented subset (interval) and save the drifts
+            px, py = shift
+            rel_drift_x += px
+            rel_drift_y += py
+            drift_x[s] = -rel_drift_x
+            drift_y[s] = -rel_drift_y
+            progress.set_value(s + 1 - first)
+        progress.set_value(n_steps)
 
     # interpolate the drifts (cubic spline) for all frames
     drift_x, drift_y = _interpolate_drift(seg_bounds, drift_x, drift_y)
@@ -623,22 +745,67 @@ def intersection_max_z(
     seg_bounds: lib.IntArray1D,
     intersect_d: float,
     roi_r: float,
-    width: int,
-    height: int,
-    pixelsize: float,
+    width: float,
+    height: float,
     aim_round: int = 1,
     exclude_self: bool = False,
-    progress: lib.ProgressType | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> tuple[lib.FloatArray1D, lib.FloatArray1D]:
     """Maximize intersection (undrift) for 3D localizations.
 
-    Assumes that x and y coordinates were already undrifted. See
-    :func:`intersection_max` for the algorithm and parameters
-    explanation (its 2D counterpart).
+    Assumes that x and y coordinates were already undrifted.
+
+    Parameters
+    ----------
+    x, y : lib.SeriesOrFloatArray1D
+        x and y coordinates of the (already undrifted in x and y)
+        localizations in nm.
+    z : lib.SeriesOrFloatArray1D
+        z coordinates of the localizations in nm.
+    ref_x, ref_y : lib.SeriesOrFloatArray1D
+        x and y coordinates of the reference localizations in nm.
+    ref_z : lib.SeriesOrFloatArray1D
+        z coordinates of the reference localizations in nm.
+    frame : lib.SeriesOrIntArray1D
+        Frame indices of localizations, starting at 1.
+    seg_bounds : lib.IntArray1D
+        Frame indices of the segmentation bounds. Defines temporal
+        intervals used to estimate drift.
+    intersect_d : float
+        Intersect distance in nm.
+    roi_r : float
+        Radius of the local search region in nm. Should be higher than
+        the maximum expected drift within one segment.
+    width, height : float
+        Width and height of the field of view in nm.
+    aim_round : {1, 2}, optional
+        Round of AIM algorithm, see :func:`intersection_max`. Default
+        is 1.
+    exclude_self : bool, optional
+        Leave each segment out of the reference while that segment is
+        being aligned, see :func:`intersection_max`. Default is False.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Undrifting z by AIM (1/2)"
+        (or "(2/2)" in the second round) over the segments aligned
+        (all but the first in the first round). Default is None.
+
+    Returns
+    -------
+    z_pdc : lib.FloatArray1D
+        Undrifted z coordinates in nm.
+    drift_z : lib.FloatArray1D
+        Drift in z in nm for every frame.
+
+    Raises
+    ------
+    ValueError
+        If ``exclude_self`` is True and the reference is not the same
+        localizations as the target.
     """
-    # convert z to camera pixels
-    z = z.copy() / pixelsize
-    ref_z = ref_z.copy() / pixelsize
+    z = np.asarray(z, dtype=np.float64)
+    ref_z = np.asarray(ref_z, dtype=np.float64)
 
     # number of segments
     n_segments = len(seg_bounds) - 1
@@ -698,63 +865,69 @@ def intersection_max_z(
     # with seg_bounds[s] < frame <= seg_bounds[s + 1]
     seg_idx = np.searchsorted(frame_sorted, seg_bounds, side="right")
 
-    # initialize progress such that if GUI is used, tqdm is omitted
-    start_idx = 1 if aim_round == 1 else 0
-    iterator = progress.get_iterator(start_idx, n_segments)
+    # the first segment is the reference of the first round
+    first = 1 if aim_round == 1 else 0
+    n_steps = max(n_segments - first, 0)
+    label = f"Undrifting z by AIM ({aim_round}/2)"
+    with lib.tracked_progress(progress, label, unit="segment") as progress:
+        lib.start_phase(progress, label, n_steps, unit="segment")
+        progress.set_value(0)
+        # run across each segment
+        for s in range(first, n_segments):
+            # get the target localizations within the current segment
+            lo, hi = seg_idx[s], seg_idx[s + 1]
 
-    # run across each segment
-    for s in iterator:
-        # get the target localizations within the current segment
-        lo, hi = seg_idx[s], seg_idx[s + 1]
-
-        # skip if no target localizations
-        if hi == lo:
-            drift_z[s] = drift_z[s - 1]
-            continue
-
-        x1 = x_sorted[lo:hi]
-        y1 = y_sorted[lo:hi]
-        # undrifting from the previous round (new array, not a view)
-        z1 = z_sorted[lo:hi] + rel_drift_z
-
-        # take this segment out of the reference counts (see the 2D
-        # counterpart); restored right after the intersection counting
-        if exclude_self:
-            own, own_counts = np.unique(l0_sorted[lo:hi], return_counts=True)
-            own_pos = np.searchsorted(l0_coords, own)
-            l0_counts[own_pos] -= own_counts
-
-        # count the number of intersected localizations
-        roi_cc = _point_intersect_3d(
-            l0_coords,
-            l0_counts,
-            x1,
-            y1,
-            z1,
-            intersect_d,
-            width_units,
-            height_units,
-            shifts_z,
-        )
-
-        if exclude_self:
-            l0_counts[own_pos] += own_counts
-            # nothing left to align against (e.g. a single segment)
-            if not roi_cc.any():
+            # skip if no target localizations
+            if hi == lo:
                 drift_z[s] = drift_z[s - 1]
+                progress.set_value(s + 1 - first)
                 continue
 
-        # estimate the precise sub-pixel position of the peak of roi_cc
-        # with FFT
-        pz = _get_fft_peak_z(roi_cc, intersect_d)
+            x1 = x_sorted[lo:hi]
+            y1 = y_sorted[lo:hi]
+            # undrifting from the previous round (new array, not a view)
+            z1 = z_sorted[lo:hi] + rel_drift_z
 
-        # update the relative drift reference for the subsequent
-        # segmented subset (interval) and save the drifts
-        rel_drift_z += pz
-        drift_z[s] = -rel_drift_z
+            # take this segment out of the reference counts (see the 2D
+            # counterpart); restored right after the intersection counting
+            if exclude_self:
+                own, own_counts = np.unique(
+                    l0_sorted[lo:hi], return_counts=True
+                )
+                own_pos = np.searchsorted(l0_coords, own)
+                l0_counts[own_pos] -= own_counts
 
-        # update progress
-        progress.set_value(s)
+            # count the number of intersected localizations
+            roi_cc = _point_intersect_3d(
+                l0_coords,
+                l0_counts,
+                x1,
+                y1,
+                z1,
+                intersect_d,
+                width_units,
+                height_units,
+                shifts_z,
+            )
+
+            if exclude_self:
+                l0_counts[own_pos] += own_counts
+                # nothing left to align against (e.g. a single segment)
+                if not roi_cc.any():
+                    drift_z[s] = drift_z[s - 1]
+                    progress.set_value(s + 1 - first)
+                    continue
+
+            # estimate the precise sub-pixel position of the peak of roi_cc
+            # with FFT
+            pz = _get_fft_peak_z(roi_cc, intersect_d)
+
+            # update the relative drift reference for the subsequent
+            # segmented subset (interval) and save the drifts
+            rel_drift_z += pz
+            drift_z[s] = -rel_drift_z
+            progress.set_value(s + 1 - first)
+        progress.set_value(n_steps)
 
     # interpolate the drifts (cubic spline) for all frames
     (drift_z,) = _interpolate_drift(seg_bounds, drift_z)
@@ -762,20 +935,17 @@ def intersection_max_z(
     # undrift the localizations
     z_pdc = z - drift_z[frame - 1]
 
-    # convert back to nm
-    z_pdc *= pixelsize
-    drift_z *= pixelsize
-
     return z_pdc, drift_z
 
 
 def aim(
     locs: pd.DataFrame,
     info: list[dict],
+    *,
     segmentation: int = 100,
-    intersect_d: float = 20 / 130,
-    roi_r: float = 60 / 130,
-    progress: lib.ProgressDialog | Literal["console"] | None = None,
+    intersect_d: float = 20.0,
+    roi_r: float = 60.0,
+    progress: lib.Progress | Literal["console"] | None = None,
 ) -> tuple[pd.DataFrame, list[dict], pd.DataFrame]:
     """Apply AIM undrifting to the localizations.
 
@@ -785,35 +955,49 @@ def aim(
         Localizations list to be undrifted.
     info : list of dicts
         Localizations list's metadata.
-    intersect_d : float
-        Intersect distance in camera pixels.
-    segmentation : int
-        Time interval for drift tracking, unit: frames.
-    roi_r : float
-        Radius of the local search region in camera pixels. Should be
-        larger than the  maximum expected drift within segmentation.
-    progress : picasso.lib.ProgressDialog or "console" or None, optional
-        Progress dialog. If "console", progress is displayed in the
-        console. If None, no progress is displayed. Default is None.
+    segmentation : int, optional
+        Time interval for drift tracking, unit: frames. Default is 100.
+    intersect_d : float, optional
+        Intersect distance in nm. Default is 20.
+    roi_r : float, optional
+        Radius of the local search region in nm. Should be larger than
+        the maximum expected drift within segmentation. Default is 60.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports "Undrifting xy by AIM (1/2)"
+        and "(2/2)" over the segments (see ``intersection_max``) and,
+        for 3D localizations, "Undrifting z by AIM (1/2)" and "(2/2)"
+        (see ``intersection_max_z``). Default is None.
 
     Returns
     -------
     locs : pd.DataFrame
         Undrifted localizations.
-    new_info : list of 1 dict
-        Updated metadata.
+    info : list of dicts
+        Metadata of the undrifted localizations: ``info`` with an entry
+        recording the undrifting appended, see ``lib.append_metadata``.
     drift : pd.DataFrame
-        Drift in x and y directions (and z if applicable).
+        Drift in x and y directions (and z if applicable), in nm.
     """
-    progress = lib.normalize_progress(
-        progress, description="Undrifting by AIM (1/2)"
-    )
+    with lib.tracked_progress(
+        progress, "Undrifting xy by AIM (1/2)", unit="segment"
+    ) as progress:
+        return _aim(locs, info, segmentation, intersect_d, roi_r, progress)
 
+
+def _aim(
+    locs: pd.DataFrame,
+    info: list[dict],
+    segmentation: int,
+    intersect_d: float,
+    roi_r: float,
+    progress: lib.Progress,
+) -> tuple[pd.DataFrame, list[dict], pd.DataFrame]:
+    """AIM undrifting with a normalized progress tracker, see ``aim``."""
     locs = locs.copy()
     # extract metadata
-    width = lib.get_from_metadata(info, "Width", raise_error=True)
-    height = lib.get_from_metadata(info, "Height", raise_error=True)
-    pixelsize = lib.get_from_metadata(info, "Pixelsize", raise_error=True)
+    width, height = lib.field_of_view(info)
     n_frames = lib.get_from_metadata(info, "Frames", raise_error=True)
 
     # frames should start at 1
@@ -844,7 +1028,6 @@ def aim(
         progress=progress,
     )
     # the second run is with the entire dataset as reference
-    progress.zero_progress(description="Undrifting by AIM (2/2)")
     x_pdc, y_pdc, drift_x2, drift_y2 = intersection_max(
         x_pdc,
         y_pdc,
@@ -874,7 +1057,6 @@ def aim(
 
     # 3D undrifting
     if "z" in locs.columns:
-        progress.zero_progress(description="Undrifting z (1/2)")
         ref_x = x_pdc[frame <= segmentation]
         ref_y = y_pdc[frame <= segmentation]
         ref_z = locs["z"][frame <= segmentation]
@@ -891,11 +1073,9 @@ def aim(
             roi_r,
             width,
             height,
-            pixelsize,
             aim_round=1,
             progress=progress,
         )
-        progress.zero_progress(description="Undrifting z (2/2)")
         z_pdc, drift_z2 = intersection_max_z(
             x_pdc,
             y_pdc,
@@ -909,7 +1089,6 @@ def aim(
             roi_r,
             width,
             height,
-            pixelsize,
             aim_round=2,
             exclude_self=True,
             progress=progress,
@@ -931,12 +1110,10 @@ def aim(
     locs["y"] = y_pdc
     if "z" in locs.columns:
         locs["z"] = z_pdc
-    new_info = {
-        "Generated by": f"Picasso v{__version__} AIM",
-        "Intersect distance (nm)": intersect_d * pixelsize,
+    entry = {
+        **lib.step_info("AIM"),
+        "Intersect distance (nm)": intersect_d,
         "Segmentation": segmentation,
-        "Search regions radius (nm)": roi_r * pixelsize,
+        "Search regions radius (nm)": roi_r,
     }
-    new_info = info + [new_info]
-    progress.close()
-    return locs, new_info, drift
+    return locs, lib.append_metadata(info, entry), drift

@@ -12,18 +12,32 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from picasso import localize, registration, spline, transforms
+from picasso import localize, registration, spline, transforms, wavelet
 from picasso.fitting import precision
 
 from tests.conftest import (
     BOX,
-    CAMERA_INFO,
+    _MemmapPicassoMovie,
     IDENTITY,
+    PIXELSIZE,
     affine,
     affine_matrix,
     apply_transform,
     linear_part,
 )
+from tests.conftest import CAMERA_INFO as _CAMERA_INFO
+from tests._progress_tracking import (  # noqa: E402
+    RecordingProgress,
+    assert_phases_complete,
+)
+
+# the calibration records the camera pixel size (nm), so it is required
+CAMERA_INFO = {**_CAMERA_INFO, "Pixelsize": PIXELSIZE}
+
+# Bead detection of the synthetic z-stacks, and of the blinking signal used
+# by the data-driven re-registration.
+NG = localize.NetGradient(2000.0)
+SIGNAL_NG = localize.NetGradient(800.0)
 
 # ---------------------------------------------------------------------------
 # Synthetic bead z-stack
@@ -213,6 +227,29 @@ class TestTemplateHelpers:
         assert z_center == 2
         assert eff_sigma == pytest.approx(1.0, abs=0.4)
 
+    def test_focus_step_ignores_degenerate_and_faint_slices(self):
+        """Neither a slice the Gaussian cannot describe (a line, whose fit
+        collapses one width) nor a faint narrow lobe far out of focus is
+        taken for the focus."""
+        box, nz = 11, 7
+        yy, xx = np.mgrid[0:box, 0:box]
+        c = box // 2
+
+        def gauss(s, peak=1.0):
+            return peak * np.exp(-((xx - c) ** 2 + (yy - c) ** 2) / (2 * s**2))
+
+        vol = np.zeros((box, box, nz), dtype=np.float32)
+        vol[:, :, 0] = 0.3 * (np.abs(yy - c) <= 0)  # a 1-px line
+        vol[:, :, 1] = gauss(2.4, 0.3)
+        vol[:, :, 2] = gauss(1.8, 0.6)
+        vol[:, :, 3] = gauss(1.2)  # the focus
+        vol[:, :, 4] = gauss(1.8, 0.6)
+        vol[:, :, 5] = gauss(2.4, 0.3)
+        vol[:, :, 6] = gauss(0.8, 0.05)  # faint narrow lobe
+        z_center, eff_sigma = spline._focus_step(vol)
+        assert z_center == 3
+        assert eff_sigma == pytest.approx(1.2, abs=0.1)
+
     def test_register_and_average_centers_beads(self):
         box, nz = BOX, 3
         yy, xx = np.mgrid[0:box, 0:box]
@@ -260,7 +297,7 @@ class TestTemplateHelpers:
         peak_row, peak_col = np.unravel_index(np.argmax(focus), focus.shape)
         assert (peak_row, peak_col) == (c, c)
 
-    def test_focus_center_offset_matches_a_known_shift(self):
+    def test_template_center_offset_matches_a_known_shift(self):
         box, nz = BOX, 3
         yy, xx = np.mgrid[0:box, 0:box]
         c = box // 2
@@ -270,11 +307,11 @@ class TestTemplateHelpers:
             volume[:, :, k] = np.exp(
                 -((xx - (c + dx)) ** 2 + (yy - (c + dy)) ** 2) / (2 * 1.2**2)
             )
-        d_row, d_col = spline._focus_center_offset(volume, z_center=1)
+        d_row, d_col = spline._template_center_offset(volume)
         assert d_row == pytest.approx(dy, abs=0.05)
         assert d_col == pytest.approx(dx, abs=0.05)
 
-    def test_focus_center_offset_is_accurate_within_its_bound(self):
+    def test_template_center_offset_is_accurate_within_its_bound(self):
         # inside the cap the measurement plus one cubic shift must land on the
         # center; this is what makes a single centering pass enough
         from scipy.ndimage import shift as ndi_shift
@@ -288,16 +325,16 @@ class TestTemplateHelpers:
                 volume[:, :, k] = np.exp(
                     -((xx - (c + d)) ** 2 + (yy - (c - d)) ** 2) / (2 * 1.1**2)
                 )
-            d_row, d_col = spline._focus_center_offset(volume, 2)
+            d_row, d_col = spline._template_center_offset(volume)
             assert d_col == pytest.approx(d, abs=0.02)
             assert d_row == pytest.approx(-d, abs=0.02)
             centered = ndi_shift(
                 volume, shift=(-d_row, -d_col, 0.0), order=3, mode="nearest"
             )
-            left = spline._focus_center_offset(centered, 2)
+            left = spline._template_center_offset(centered)
             assert max(abs(left[0]), abs(left[1])) < 0.02
 
-    def test_focus_center_offset_refuses_beyond_the_cap(self):
+    def test_template_center_offset_refuses_beyond_the_cap(self):
         # a shift this large cannot be delivered on a small box (the PSF runs
         # off the edge), so the volume is left alone rather than half-moved
         box, nz = BOX, 5
@@ -309,15 +346,42 @@ class TestTemplateHelpers:
             volume[:, :, k] = np.exp(
                 -((xx - (c + d)) ** 2 + (yy - c) ** 2) / (2 * 1.1**2)
             )
-        assert spline._focus_center_offset(volume, 2) == (0.0, 0.0)
+        assert spline._template_center_offset(volume) == (0.0, 0.0)
 
-    def test_focus_center_offset_rejects_implausible_shifts(self):
+    def test_psf_center_is_the_axis_of_a_double_helix(self):
+        """Two lobes rotating about an off-center axis: the center is the
+        axis, at every z, though no single slice has a spot there."""
+        box, nz = 31, 21
+        yy, xx = np.mgrid[0:box, 0:box]
+        axis_x, axis_y = 15 + 2.3, 15 - 1.6
+        volume = np.zeros((box, box, nz))
+        for k, angle in enumerate(np.linspace(0.3, 2.2, nz)):
+            for sign in (1, -1):
+                lx = axis_x + sign * 5 * np.cos(angle)
+                ly = axis_y + sign * 5 * np.sin(angle)
+                volume[:, :, k] += np.exp(
+                    -((xx - lx) ** 2 + (yy - ly) ** 2) / (2 * 1.3**2)
+                )
+        d_row, d_col = spline._psf_center_offset(volume + 0.05)
+        assert d_col == pytest.approx(2.3, abs=0.05)
+        assert d_row == pytest.approx(-1.6, abs=0.05)
+
+    def test_recut_moves_the_boxes_onto_the_psf(self):
+        beads = pd.DataFrame({"x": [20, 40], "y": [20, 45]})
+        # within half a pixel (plus hysteresis): nothing to cut
+        assert spline._recut_beads(beads, (0.55, -0.3), 7, (50, 50)) is None
+        # (row, col): the boxes move 4 px down and 2 px left
+        moved = spline._recut_beads(beads, (4.2, -1.6), 7, (50, 50))
+        # the second bead's box would leave the frame at the bottom: dropped
+        assert moved[["x", "y"]].to_numpy().tolist() == [[18, 24]]
+
+    def test_template_center_offset_rejects_implausible_shifts(self):
         # a bead average is centered to well under a pixel; a large estimate
         # means the estimate is wrong, and shifting on it would do harm
         box, nz = BOX, 3
         volume = np.zeros((box, box, nz), dtype=np.float32)
         volume[0, 0, :] = 1.0  # all the signal jammed into one corner
-        assert spline._focus_center_offset(volume, z_center=1) == (0.0, 0.0)
+        assert spline._template_center_offset(volume) == (0.0, 0.0)
 
 
 def _volumes_with_one_outlier(box=BOX, nz=5, n_good=5, seed=0):
@@ -407,7 +471,7 @@ class TestBeadFiltering:
     def test_build_template_records_the_filtering(self):
         movie, _, _ = _synthetic_bead_movie()
         built = spline.build_psf_template(
-            movie, CAMERA_INFO, box=BOX, minimum_ng=2000.0, d=20.0
+            movie, CAMERA_INFO, box=BOX, identification_method=NG, d=20.0
         )
         quality = built["bead_quality"]
         assert len(quality["keep"]) == built["n_beads"]
@@ -417,7 +481,7 @@ class TestBeadFiltering:
     def test_inspection_data_and_rejection_reasons(self):
         movie, _, _ = _synthetic_bead_movie()
         built = spline.build_psf_template(
-            movie, CAMERA_INFO, box=BOX, minimum_ng=2000.0, d=20.0
+            movie, CAMERA_INFO, box=BOX, identification_method=NG, d=20.0
         )
         # pretend the last bead was rejected for both reasons
         quality = built["bead_quality"]
@@ -444,7 +508,7 @@ class TestBeadFiltering:
 
         movie, _, _ = _synthetic_bead_movie()
         built = spline.build_psf_template(
-            movie, CAMERA_INFO, box=BOX, minimum_ng=2000.0, d=20.0
+            movie, CAMERA_INFO, box=BOX, identification_method=NG, d=20.0
         )
         built["bead_quality"]["keep"][-1] = False
         data = spline.bead_inspection_data(
@@ -520,7 +584,7 @@ class TestBeadFiltering:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             path=path,
             return_diagnostics=True,
@@ -550,7 +614,7 @@ class TestBeadFiltering:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             path=path,
             return_diagnostics=True,
@@ -570,7 +634,7 @@ class TestBuildPsfTemplate:
             movie,
             CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
         )
         template = built["template"]
@@ -585,6 +649,18 @@ class TestBuildPsfTemplate:
         )
         assert template.min() == pytest.approx(0.0, abs=0.1)
         assert built["effective_sigma"] > 0
+
+    def test_detection_needs_an_identification_method(self):
+        # only given bead positions make the identification method optional
+        movie, _, _ = _synthetic_bead_movie()
+        with pytest.raises(ValueError, match="identification method"):
+            spline.build_psf_template(
+                movie,
+                CAMERA_INFO,
+                box=BOX,
+                identification_method=None,
+                d=20.0,
+            )
 
 
 def _labeled_bead_movie(n_frames, fov_of=None, h=48, w=48):
@@ -756,7 +832,7 @@ class TestMultiFov:
         fov_of_frame = spline._fov_of_frame(n_frames, n_fov, "z")
         segments = spline._reference_frame_segments(step_of_frame, step_range)
         beads = spline._detect_bead_positions(
-            movie, 2000.0, BOX, segments, fov_of_frame=fov_of_frame
+            movie, NG, BOX, segments, fov_of_frame=fov_of_frame
         )
         assert "fov" in beads.columns
         # every field's beads are found (pooling would merge/lose some)
@@ -822,7 +898,7 @@ class TestMultiFov:
                 movie,
                 CAMERA_INFO,
                 box=BOX,
-                minimum_ng=2000.0,
+                identification_method=NG,
                 d=20.0,
                 frames_per_step=n_fov,
                 frame_order=order,
@@ -856,7 +932,7 @@ class TestZBinning:
             movie,
             CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=self.D,
             beads=self._beads(bead_xy),
             return_spots=True,
@@ -889,7 +965,7 @@ class TestZBinning:
             movie,
             CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=self.D,
             beads=beads,
             z_binning=3,
@@ -899,7 +975,7 @@ class TestZBinning:
             pre.mean(axis=1),
             CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=3 * self.D,
             beads=beads,
         )
@@ -921,7 +997,7 @@ class TestZBinning:
             movie,
             CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=self.D,
             frames_per_step=2,
             frame_order="fov",
@@ -945,7 +1021,7 @@ class TestZBinning:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=self.D,
             z_binning=3,
         )
@@ -962,7 +1038,7 @@ class TestZBinning:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=self.D,
         )
         assert calib["z_step_nm"] == pytest.approx(self.D)
@@ -977,7 +1053,7 @@ class TestZBinning:
                 movie,
                 CAMERA_INFO,
                 box=BOX,
-                minimum_ng=2000.0,
+                identification_method=NG,
                 d=self.D,
                 z_binning=5,
             )
@@ -1017,7 +1093,7 @@ class TestCalibrateSpline:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             model="spline-3d",
             path=path,
@@ -1029,6 +1105,12 @@ class TestCalibrateSpline:
         loaded = io.load_spline_calibration(path)
         coefficients = precision._spline_coeff_reshaped(loaded)
         assert coefficients.ndim == 7  # (C, niz, niy, nix, 4, 4, 4)
+        # and records how the beads were identified
+        assert localize.IdentificationParameters.from_info(
+            loaded["Identification"]
+        ) == localize.IdentificationParameters(
+            method=NG, box=BOX, edge_spots=False
+        )
 
     def test_calibrate_spline_2d(self):
         movie, _, _ = _synthetic_bead_movie()
@@ -1037,13 +1119,26 @@ class TestCalibrateSpline:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             model="spline-2d",
         )
         assert calib["model"] == "spline-2d"
         assert calib["coefficients"].shape[0] == 16
         assert list(calib["n_data"]) == [BOX, BOX]
+
+    def test_bare_number_is_not_an_identification_method(self):
+        # a minimum net gradient must be wrapped in localize.NetGradient
+        movie, _, _ = _synthetic_bead_movie()
+        with pytest.raises(TypeError, match="NetGradient"):
+            spline.calibrate_spline(
+                movie,
+                info=[{"Frames": int(movie.shape[0])}],
+                camera_info=CAMERA_INFO,
+                box=BOX,
+                identification_method=5000,
+                d=20.0,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1145,13 +1240,13 @@ class TestRansacMatch:
         )
         mid = spline._reference_mid_frame(step_of_frame, step_range)
         beads_ref = spline._detect_bead_positions(
-            movie_ref, 2000.0, BOX, ref_bounds
+            movie_ref, NG, BOX, ref_bounds
         )
         transform, n_matches = spline._estimate_channel_transform(
             movie_ref,
             movie_c,
             beads_ref,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             mid,
@@ -1181,14 +1276,14 @@ class TestRansacMatch:
         )
         mid = spline._reference_mid_frame(step_of_frame, step_range)
         beads_ref = spline._detect_bead_positions(
-            movie_ref, 2000.0, BOX, ref_bounds
+            movie_ref, NG, BOX, ref_bounds
         )
         n_ref = len(beads_ref)
         transform, n_matches = spline._estimate_channel_transform(
             movie_ref,
             movie_c,
             beads_ref,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             mid,
@@ -1205,6 +1300,168 @@ class TestRansacMatch:
         np.testing.assert_allclose(
             mapped[:, 1], h - 1 - ref_xy[:, 1], atol=1.0
         )
+
+
+class TestSubpixelChannelGeometry:
+    """The multichannel calibration measures the beads to sub-pixel
+    precision for the channel registration and builds every channel's PSF
+    around the position the linked fit evaluates it at, so the channels'
+    models agree with each other and with the registration."""
+
+    # bead centers off the pixel grid, by different fractions
+    BEADS = [(12.3, 14.6), (30.7, 28.2), (16.1, 33.4), (35.5, 12.8)]
+    SHIFT = (0.4, -0.3)  # channel 1 = reference shifted by this (x, y)
+
+    def _movies(self):
+        ref, _, focus = _synthetic_bead_movie(bead_xy=self.BEADS)
+        shifted = [
+            (x + self.SHIFT[0], y + self.SHIFT[1]) for x, y in self.BEADS
+        ]
+        chan, _, _ = _synthetic_bead_movie(bead_xy=shifted)
+        return ref, chan, focus
+
+    def test_dedupe_places_the_bead_at_its_median_detection(self):
+        # one bead whose integer detection wanders over the reference frames;
+        # the first in scan order (lowest x) is two pixels off its center
+        x = np.array([10, 11, 12, 12, 12, 13, 12])
+        y = np.array([20, 20, 20, 21, 20, 20, 20])
+        bx, by = spline._dedupe_beads(x, y, BOX)
+        assert bx.tolist() == [12] and by.tolist() == [20]
+
+    def test_subpixel_bead_positions(self):
+        movie, _, _ = _synthetic_bead_movie(bead_xy=self.BEADS)
+        # integer detections, one of them 2 px off its bead in x
+        beads = pd.DataFrame(
+            {
+                "x": [12, 31, 16, 34],
+                "y": [15, 28, 33, 13],
+            }
+        )
+        n = movie.shape[0]
+        xy = spline._subpixel_bead_positions(
+            movie, beads, BOX, [(n // 3, 2 * n // 3)]
+        )
+        np.testing.assert_allclose(xy, np.array(self.BEADS), atol=0.02)
+
+    def test_registration_is_subpixel(self):
+        ref, chan, _ = self._movies()
+        info = [{"Frames": int(ref.shape[0])}]
+        calib = spline.calibrate_spline_multichannel(
+            [ref, chan],
+            infos=[info, info],
+            camera_infos=[CAMERA_INFO, CAMERA_INFO],
+            box=BOX,
+            identification_method=NG,
+            d=20.0,
+            model="translation",
+        )
+        shift = transforms.from_dict(calib["channel_transforms"][1]).shift
+        np.testing.assert_allclose(shift, self.SHIFT, atol=0.02)
+
+    def test_linked_fit_recovers_the_beads(self):
+        """The linked fit of the calibration's own beads lands on the true,
+        sub-pixel bead centers: the channels' models agree."""
+        ref, chan, focus = self._movies()
+        info = [{"Frames": int(ref.shape[0])}]
+        calib = spline.calibrate_spline_multichannel(
+            [ref, chan],
+            infos=[info, info],
+            camera_infos=[CAMERA_INFO, CAMERA_INFO],
+            box=BOX,
+            identification_method=NG,
+            d=20.0,
+            model="translation",
+        )
+        frames = np.arange(focus - 3, focus + 4)
+        x0 = np.array([round(x) for x, _ in self.BEADS])
+        y0 = np.array([round(y) for _, y in self.BEADS])
+        ids = pd.DataFrame(
+            {
+                "frame": np.repeat(frames, len(x0)),
+                "x": np.tile(x0, len(frames)),
+                "y": np.tile(y0, len(frames)),
+                "net_gradient": np.ones(len(frames) * len(x0), np.float32),
+            }
+        )
+        locs, _ = localize.fit_spline_multichannel(
+            [ref, chan],
+            info,
+            camera_infos=[CAMERA_INFO, CAMERA_INFO],
+            identifications=ids,
+            box=BOX,
+            calibration=calib,
+            mle=True,
+        )
+        assert len(locs) == len(ids)
+        beads = np.array(self.BEADS) * PIXELSIZE
+        fitted = locs[["x", "y"]].to_numpy()
+        nearest = np.argmin(
+            ((fitted[:, None, :] - beads[None, :, :]) ** 2).sum(axis=2), axis=1
+        )
+        # one common offset is a free choice of the template's center; what
+        # must hold is that every bead lands on its own sub-pixel center
+        error = fitted - beads[nearest]
+        error -= np.median(error, axis=0)
+        # the rest is the template's own interpolation error; channel models
+        # that disagree leave several times more
+        assert np.abs(error).max() < 0.1 * PIXELSIZE
+
+    def test_joint_registration_keeps_the_channel_offset(self):
+        """One shift per bead, applied to all channels: a constant offset
+        between the channels survives the registration (centering every
+        channel on its own would remove it)."""
+        rng = np.random.RandomState(0)
+        box, n_steps = 15, 21
+        rows, cols = np.mgrid[0:box, 0:box]
+        z = np.arange(n_steps)
+        volumes = [np.zeros((5, box, box, n_steps)) for _ in range(2)]
+        for b in range(5):
+            dr, dc = rng.uniform(-0.5, 0.5, 2)  # per-bead jitter
+            for c, (oc, s_focus) in enumerate(((0.0, 10), (0.6, 13))):
+                sigma = 1.2 * (1 + 0.08 * np.abs(z - s_focus))
+                r0, c0 = 7 + dr, 7 + dc + oc
+                volumes[c][b] = 100 + 3000 * np.exp(
+                    -(
+                        (rows[..., None] - r0) ** 2
+                        + (cols[..., None] - c0) ** 2
+                    )
+                    / (2 * sigma**2)
+                )
+        means, _, qualities = spline._register_and_average_channels(
+            volumes, [10, 13]
+        )
+        assert qualities[0]["keep"] is qualities[1]["keep"]
+        d0 = spline._spot_center_offset(means[0][:, :, 10])
+        d1 = spline._spot_center_offset(means[1][:, :, 13])
+        # the reference is centered, channel 1 keeps its 0.6 px column offset
+        np.testing.assert_allclose(d0, (0.0, 0.0), atol=0.02)
+        np.testing.assert_allclose(np.subtract(d1, d0), (0.0, 0.6), atol=0.02)
+
+    @pytest.mark.parametrize("split_fov", [False, True])
+    def test_signal_registration_refuses_multiplane(self, split_fov):
+        """A biplane calibration cannot be re-registered from the signal."""
+        calib = {
+            "n_channels": 2,
+            "box": BOX,
+            "n_data": [BOX, BOX, 1],
+            "plane_offsets": [0.0, 500.0],
+            "channel_transforms": [IDENTITY, IDENTITY],
+        }
+        with pytest.raises(ValueError, match="focus 500 nm apart"):
+            if split_fov:
+                calib["split_fov"] = True
+                movie = np.zeros((10, 48, 96), dtype=np.uint16)
+                spline.refine_split_fov_transforms_from_signal(
+                    movie,
+                    calib,
+                    identification_method=SIGNAL_NG,
+                    regions=[[[0, 0], [48, 48]], [[0, 48], [48, 96]]],
+                )
+            else:
+                movie = np.zeros((10, 48, 48), dtype=np.uint16)
+                spline.refine_multichannel_transforms_from_signal(
+                    [movie, movie], calib, identification_method=SIGNAL_NG
+                )
 
 
 class TestCalibrateSplineMultichannel:
@@ -1236,7 +1493,7 @@ class TestCalibrateSplineMultichannel:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             path=path,
             model=model,
@@ -1264,7 +1521,7 @@ class TestCalibrateSplineMultichannel:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             photon_ratios=[[0.7, 0.3], [0.4, 0.6]],
             path=path,
@@ -1284,6 +1541,12 @@ class TestCalibrateSplineMultichannel:
         loaded = io.load_spline_calibration(path)
         coefficients = precision._spline_coeff_reshaped(loaded)
         assert coefficients.shape[0] == 2  # one coefficient block per channel
+        # one method shared by the channels is recorded once
+        assert localize.IdentificationParameters.from_info(
+            loaded["Identification"]
+        ) == localize.IdentificationParameters(
+            method=NG, box=BOX, edge_spots=False
+        )
         # co-focal channels: both planes at the same focus
         np.testing.assert_allclose(
             calib["plane_offsets"], [0.0, 0.0], atol=25.0
@@ -1306,7 +1569,7 @@ class TestCalibrateSplineMultichannel:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=d_nm,
             path=str(tmp_path / "biplane_spline_calib.hdf5"),
         )
@@ -1330,7 +1593,7 @@ class TestCalibrateSplineMultichannel:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             path=str(tmp_path / "mirrored_spline_calib.hdf5"),
         )
@@ -1345,8 +1608,10 @@ class TestCalibrateSplineMultichannel:
         assert abs(t1[1, 2] - (h - 1)) < 2.0  # y offset ~ H - 1
 
     def test_axial_precision_multichannel_is_joint(self):
-        """The multichannel axial-precision diagnostic must fit all channels
-        *jointly* (the real pipeline) rather than each plane alone. This checks
+        """The multichannel axial-precision diagnostic fits jointly.
+
+        It must fit all channels *jointly* (the real pipeline) rather than
+        each plane alone. This checks
         the joint contract: it stacks every channel's per-frame spots, fits them
         against the full calibration, tags the result as a joint N-channel fit
         and returns one bias/precision sample per z-step. (Degeneracy-breaking
@@ -1363,7 +1628,7 @@ class TestCalibrateSplineMultichannel:
             infos=[info, info],
             camera_infos=[CAMERA_INFO, CAMERA_INFO],
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
         )
         # rebuild each channel's per-frame spots at its (mapped) bead positions,
@@ -1374,7 +1639,7 @@ class TestCalibrateSplineMultichannel:
             movie_ref.shape[0], 20.0, 1, "fov", None
         )
         rb = spline._reference_frame_segments(step_of_frame, step_range)
-        beads_ref = spline._detect_bead_positions(movie_ref, 2000.0, BOX, rb)
+        beads_ref = spline._detect_bead_positions(movie_ref, NG, BOX, rb)
         ref_xy = beads_ref[["x", "y"]].to_numpy(float)
         per_channel = []
         for c, m in enumerate(movies):
@@ -1393,7 +1658,7 @@ class TestCalibrateSplineMultichannel:
                     m,
                     CAMERA_INFO,
                     BOX,
-                    2000.0,
+                    NG,
                     20.0,
                     beads=beads_c,
                     return_spots=True,
@@ -1500,7 +1765,7 @@ class TestChannelTransformMultiFov:
 
         beads_ref = spline._detect_bead_positions(
             movie,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             roi=ref_roi,
@@ -1523,7 +1788,7 @@ class TestChannelTransformMultiFov:
                 movie,
                 movie,
                 beads_ref,
-                2000.0,
+                NG,
                 BOX,
                 ref_bounds,
                 mid,
@@ -1636,7 +1901,7 @@ class TestChannelTransformMultiFov:
         mid = spline._reference_mid_frame(step_of_frame, step_range)
         beads_ref = spline._detect_bead_positions(
             movie,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             roi=spline._normalized_region(regions[0]),
@@ -1668,7 +1933,7 @@ class TestChannelTransformMultiFov:
                     movie,
                     movie,
                     beads_ref,
-                    2000.0,
+                    NG,
                     BOX,
                     ref_bounds,
                     mid,
@@ -1715,14 +1980,14 @@ class TestSplitFovTransform:
         ref_roi = spline._normalized_region(regions[0])
         chan_roi = spline._normalized_region(regions[1])
         beads_ref = spline._detect_bead_positions(
-            movie, 2000.0, BOX, ref_bounds, roi=ref_roi
+            movie, NG, BOX, ref_bounds, roi=ref_roi
         )
         # coarse shift = (x0_ref - x0_c, y0_ref - y0_c) = (0 - 48, 0 - 0)
         transform, n_matches = spline._estimate_channel_transform(
             movie,
             movie,
             beads_ref,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             mid,
@@ -1755,14 +2020,14 @@ class TestSplitFovTransform:
         ref_roi = spline._normalized_region(regions[0])
         chan_roi = spline._normalized_region(regions[1])
         beads_ref = spline._detect_bead_positions(
-            movie, 2000.0, BOX, ref_bounds, roi=ref_roi
+            movie, NG, BOX, ref_bounds, roi=ref_roi
         )
         n_ref = len(beads_ref)
         transform, n_matches = spline._estimate_channel_transform(
             movie,
             movie,
             beads_ref,
-            2000.0,
+            NG,
             BOX,
             ref_bounds,
             mid,
@@ -1806,7 +2071,7 @@ class TestCalibrateSplitFov:
             info=info,
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             regions=regions,
             path=path,
@@ -1838,13 +2103,15 @@ class TestCalibrateSplitFov:
             info=info,
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=[NG, localize.NetGradient(1900.0)],
             d=20.0,
             regions=regions,
             reference=1,
         )
         # reference region stored first, transform now maps region-1 -> region-0
         assert calib["regions"][0] == [[0, 48], [48, 96]]
+        # the per-region thresholds follow the regions
+        assert calib["Identification"]["Min. Net Gradient"] == [1900.0, 2000.0]
         np.testing.assert_allclose(
             affine_matrix(calib["channel_transforms"][1]),
             [[1.0, 0.0, -(48 + dx)], [0.0, 1.0, -dy]],
@@ -1860,7 +2127,7 @@ class TestCalibrateSplitFov:
             info=info,
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             regions=regions,
             path=str(path),
@@ -1882,7 +2149,7 @@ class TestCalibrateSplitFov:
                 info=info,
                 camera_info=CAMERA_INFO,
                 box=BOX,
-                minimum_ng=2000.0,
+                identification_method=NG,
                 d=20.0,
                 regions=regions,
             )
@@ -1953,7 +2220,16 @@ class TestRefineSplitFovTransformsFromSignal:
             ],
         }
         updated, reg_info = spline.refine_split_fov_transforms_from_signal(
-            movie, calib, regions, minimum_ng=800.0, box=BOX
+            movie,
+            calib,
+            regions=regions,
+            identification_method=SIGNAL_NG,
+            box=BOX,
+        )
+        assert localize.IdentificationParameters.from_info(
+            updated["Signal registration identification"]
+        ) == localize.IdentificationParameters(
+            method=SIGNAL_NG, box=BOX, edge_spots=False
         )
         # only ~50 frames are sampled (not all 150), so expect fewer pairs
         assert reg_info[0]["n_matches"] >= 40
@@ -1992,7 +2268,11 @@ class TestRefineSplitFovTransformsFromSignal:
             ],
         }
         updated, reg_info = spline.refine_split_fov_transforms_from_signal(
-            movie, calib, regions, minimum_ng=800.0, box=BOX
+            movie,
+            calib,
+            regions=regions,
+            identification_method=SIGNAL_NG,
+            box=BOX,
         )
         assert reg_info[0]["n_matches"] >= 40
         assert reg_info[0]["rms"] < 1.0
@@ -2033,8 +2313,8 @@ class TestRefineSplitFovTransformsFromSignal:
             spline.refine_split_fov_transforms_from_signal(
                 movie,
                 calib,
-                [[[0, 0], [48, 48]], [[0, 48], [48, 96]]],
-                minimum_ng=800.0,
+                regions=[[[0, 0], [48, 48]], [[0, 48], [48, 96]]],
+                identification_method=SIGNAL_NG,
                 box=BOX,
             )
 
@@ -2101,20 +2381,78 @@ class TestRefineMultichannelTransformsFromSignal:
         }
         seed = affine_matrix(calib["channel_transforms"][1])
         updated, reg_info = spline.refine_multichannel_transforms_from_signal(
-            movies, calib, minimum_ng=800.0, box=BOX
+            movies, calib, identification_method=SIGNAL_NG, box=BOX
+        )
+        assert localize.IdentificationParameters.from_info(
+            updated["Signal registration identification"]
+        ) == localize.IdentificationParameters(
+            method=SIGNAL_NG, box=BOX, edge_spots=False
         )
         # only ~50 frames are sampled (not all 150), so expect fewer pairs
         assert reg_info[0]["n_matches"] >= 40
         assert reg_info[0]["rms"] < 1.0
-        # the refined transform recovers the truth (a residual sub-pixel bias
-        # remains because identify uses a centroid, not a Gaussian fit) ...
+        # the refined transform recovers the truth (the detections are
+        # measured to sub-pixel precision) ...
         fitted = affine_matrix(updated["channel_transforms"][1])
-        np.testing.assert_allclose(fitted, true_transform, atol=0.35)
+        np.testing.assert_allclose(fitted, true_transform, atol=0.05)
         # ... and is much closer to the truth than the stale stored seed
         assert (
             np.abs(fitted - true_transform).max()
             < 0.5 * np.abs(seed - true_transform).max()
         )
+
+    def test_per_channel_identification_methods(self, monkeypatch):
+        # each channel, the reference included, detects with its own entry
+        truth = np.array([[1.0, 0.0, 2.0], [0.0, 1.0, -1.5]])
+        movies = self._blinking_movies(truth)
+        calib = {
+            "n_channels": 2,
+            "box": BOX,
+            "n_data": [BOX, BOX, 1],
+            "channel_transforms": [
+                IDENTITY,
+                affine([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]).to_dict(),
+            ],
+        }
+        methods = [localize.NetGradient(800.0), localize.NetGradient(850.0)]
+        used = {}
+        original = spline._movie_detections_by_frame
+
+        def spy(movie, sample_frames, identification_method, box):
+            channel = next(c for c, m in enumerate(movies) if m is movie)
+            used[channel] = identification_method
+            return original(movie, sample_frames, identification_method, box)
+
+        monkeypatch.setattr(spline, "_movie_detections_by_frame", spy)
+        updated, reg_info = spline.refine_multichannel_transforms_from_signal(
+            movies, calib, identification_method=methods, box=BOX
+        )
+        assert used == {0: methods[0], 1: methods[1]}
+        assert reg_info[0]["n_matches"] >= 40
+        np.testing.assert_allclose(
+            affine_matrix(updated["channel_transforms"][1]), truth, atol=0.35
+        )
+
+    def test_rejects_wrong_number_of_methods(self):
+        movies = self._blinking_movies(
+            np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]), n_frames=10
+        )
+        calib = {
+            "n_channels": 2,
+            "box": BOX,
+            "n_data": [BOX, BOX, 1],
+            "channel_transforms": [
+                IDENTITY,
+                affine([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]).to_dict(),
+            ],
+        }
+        with pytest.raises(ValueError, match="identification methods"):
+            spline.refine_multichannel_transforms_from_signal(
+                movies,
+                calib,
+                identification_method=[SIGNAL_NG] * 3,
+                box=BOX,
+            )
 
     def test_rejects_split_fov_calibration(self):
         movies = self._blinking_movies(
@@ -2130,7 +2468,7 @@ class TestRefineMultichannelTransformsFromSignal:
         }
         with pytest.raises(ValueError):
             spline.refine_multichannel_transforms_from_signal(
-                movies, calib, minimum_ng=800.0, box=BOX
+                movies, calib, identification_method=SIGNAL_NG, box=BOX
             )
 
     def test_raises_without_shared_signal(self):
@@ -2157,7 +2495,10 @@ class TestRefineMultichannelTransformsFromSignal:
         }
         with pytest.raises(ValueError):
             spline.refine_multichannel_transforms_from_signal(
-                [ref_movie, c_movie], calib, minimum_ng=800.0, box=BOX
+                [ref_movie, c_movie],
+                calib,
+                identification_method=SIGNAL_NG,
+                box=BOX,
             )
 
 
@@ -2168,14 +2509,13 @@ class TestRefineMultichannelTransformsFromSignal:
 
 class TestCliWiring:
     def test_fit_method_map(self):
-        from picasso import __main__ as cli
-
+        aliases = localize.FIT_METHOD_ALIASES
         # bare names are the CPU fit, "-gpu" the Gpufit one - the convention
         # the Gaussian methods already follow
-        assert cli._FIT_METHOD_MAP["spline"] == "spline"
-        assert cli._FIT_METHOD_MAP["spline-mle"] == "spline-mle"
-        assert cli._FIT_METHOD_MAP["spline-gpu"] == "spline-gpu"
-        assert cli._FIT_METHOD_MAP["spline-mle-gpu"] == "spline-mle-gpu"
+        assert aliases["spline"] == "spline"
+        assert aliases["spline-mle"] == "spline-mle"
+        assert aliases["spline-gpu"] == "spline-gpu"
+        assert aliases["spline-mle-gpu"] == "spline-mle-gpu"
 
     def test_only_the_gpu_codes_require_a_gpu(self):
         """The CPU codes must not trip the GPU precheck, and every "-gpu" one
@@ -2185,12 +2525,12 @@ class TestCliWiring:
         from picasso import __main__ as cli
 
         src = inspect.getsource(cli._localize)
-        assert '_FIT_METHOD_MAP[args.fit_method].endswith("-gpu")' in src
+        assert 'resolve_fit_method(args.fit_method)[0].endswith("-gpu")' in src
         # aliases that hide the suffix still resolve to a GPU code ...
-        assert cli._FIT_METHOD_MAP["lq-gpu-3d"].endswith("-gpu")
+        assert localize.resolve_fit_method("lq-gpu-3d")[0].endswith("-gpu")
         # ... and no CPU alias does
         for alias in ("spline", "spline-mle", "lq", "mle", "lq-3d", "avg"):
-            assert not cli._FIT_METHOD_MAP[alias].endswith("-gpu")
+            assert not localize.resolve_fit_method(alias)[0].endswith("-gpu")
 
     def test_spline_calibrate_handler_exists(self):
         from picasso import __main__ as cli
@@ -2215,7 +2555,7 @@ class TestCliWiring:
             info=[{"Frames": int(movie.shape[0])}],
             camera_info=CAMERA_INFO,
             box=BOX,
-            minimum_ng=2000.0,
+            identification_method=NG,
             d=20.0,
             path=path,
         )
@@ -2324,7 +2664,7 @@ class TestGuiWiring:
 
         movie, _, _ = _synthetic_bead_movie()
         built = spline.build_psf_template(
-            movie, CAMERA_INFO, box=BOX, minimum_ng=2000.0, d=20.0
+            movie, CAMERA_INFO, box=BOX, identification_method=NG, d=20.0
         )
         built["bead_quality"]["keep"][-1] = False
         data = spline.bead_inspection_data(
@@ -2352,7 +2692,7 @@ class TestGuiWiring:
 
         movie, _, _ = _synthetic_bead_movie()
         built = spline.build_psf_template(
-            movie, CAMERA_INFO, box=BOX, minimum_ng=2000.0, d=20.0
+            movie, CAMERA_INFO, box=BOX, identification_method=NG, d=20.0
         )
         data = spline.bead_inspection_data(
             built, {"z_center": float(built["z_center"]), "pixelsize": 130.0}
@@ -2438,3 +2778,399 @@ class TestGuiWiring:
 
         src = inspect.getsource(glocalize.SplineCalibrationWorker.run)
         assert src.count("z_binning=self.z_binning") == 3
+
+
+# ---------------------------------------------------------------------------
+# Wavelet bead detection
+# ---------------------------------------------------------------------------
+
+
+class TestWaveletDetection:
+    """Every calibration entry point detects by wavelet segmentation when
+    its identification method is a ``wavelet.WaveletParameters`` (the method
+    selected for the movie)."""
+
+    WAVELET = wavelet.WaveletParameters()
+
+    def test_calibrate_spline(self):
+        movie, bead_xy, _ = _synthetic_bead_movie()
+        calib = spline.calibrate_spline(
+            movie,
+            info=[{"Frames": int(movie.shape[0])}],
+            camera_info=CAMERA_INFO,
+            box=BOX,
+            identification_method=self.WAVELET,
+            d=20.0,
+        )
+        assert calib["n_beads"] == len(bead_xy)
+
+    def test_detect_bead_positions(self):
+        movie, bead_xy, focus = _synthetic_bead_movie()
+        beads = spline._detect_bead_positions(
+            movie, self.WAVELET, BOX, (focus - 2, focus + 2)
+        )
+        assert sorted(zip(beads["x"], beads["y"])) == sorted(bead_xy)
+
+    def test_calibrate_spline_multichannel(self):
+        movie_ref, bead_xy, _ = _synthetic_bead_movie()
+        movie_c = np.roll(movie_ref, shift=(2, -1), axis=(1, 2))
+        info = [{"Frames": int(movie_ref.shape[0])}]
+        calib = spline.calibrate_spline_multichannel(
+            [movie_ref, movie_c],
+            infos=[info, info],
+            camera_infos=[CAMERA_INFO, CAMERA_INFO],
+            box=BOX,
+            identification_method=self.WAVELET,
+            d=20.0,
+        )
+        probe = np.array([[20.0, 20.0]])
+        shifted = transforms.from_dict(calib["channel_transforms"][1])
+        np.testing.assert_allclose(
+            shifted.apply(probe), probe + [-1.0, 2.0], atol=0.6
+        )
+
+    def test_calibrate_spline_split_fov_forwards(self, monkeypatch):
+        seen = {}
+
+        def spy(**kwargs):
+            seen.update(kwargs)
+            return {}
+
+        monkeypatch.setattr(spline, "calibrate_spline_multichannel", spy)
+        spline.calibrate_spline_split_fov(
+            np.zeros((3, 16, 32)),
+            [{}],
+            camera_info=CAMERA_INFO,
+            box=BOX,
+            identification_method=self.WAVELET,
+            d=20.0,
+            regions=[[[0, 0], [16, 16]], [[0, 16], [16, 32]]],
+        )
+        assert seen["identification_method"] is self.WAVELET
+
+    def test_refine_multichannel_transforms_from_signal(self):
+        truth = np.array([[1.0, 0.0, 2.0], [0.0, 1.0, -1.5]])
+        movies = TestRefineMultichannelTransformsFromSignal._blinking_movies(
+            truth
+        )
+        calib = {
+            "n_channels": 2,
+            "box": BOX,
+            "n_data": [BOX, BOX, 1],
+            "channel_transforms": [
+                IDENTITY,
+                affine([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]).to_dict(),
+            ],
+        }
+        updated, reg_info = spline.refine_multichannel_transforms_from_signal(
+            movies, calib, identification_method=self.WAVELET, box=BOX
+        )
+        assert reg_info[0]["n_matches"] >= 40
+        np.testing.assert_allclose(
+            affine_matrix(updated["channel_transforms"][1]), truth, atol=0.35
+        )
+
+    def test_refine_split_fov_transforms_from_signal(self):
+        truth = np.array([[1.0, 0.0, 1.5], [0.0, 1.0, -1.0]])
+        movie, regions = (
+            TestRefineSplitFovTransformsFromSignal._blinking_movie(truth)
+        )
+        calib = {
+            "split_fov": True,
+            "n_channels": 2,
+            "box": BOX,
+            "n_data": [BOX, BOX, 1],
+            "regions": regions,
+            "channel_registration": [IDENTITY, IDENTITY],
+            "channel_transforms": [
+                affine([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).to_dict(),
+                affine([[1.0, 0.0, 48.0], [0.0, 1.0, 0.0]]).to_dict(),
+            ],
+        }
+        updated, reg_info = spline.refine_split_fov_transforms_from_signal(
+            movie,
+            calib,
+            regions=regions,
+            identification_method=self.WAVELET,
+            box=BOX,
+        )
+        assert reg_info[0]["n_matches"] >= 40
+        # the detections are integer box centers, as for the net gradient,
+        # which leaves a sub-pixel residual (the tolerance of the
+        # multichannel refinement above)
+        np.testing.assert_allclose(
+            affine_matrix(updated["channel_registration"][1]),
+            truth,
+            atol=0.35,
+        )
+
+
+class TestCalibrationProgress:
+    """``progress``: one "Calibrating spline" phase over three steps.
+
+    The old step callback was silently ignored with ``"console"``."""
+
+    @staticmethod
+    def _single(progress):
+        movie, _, _ = _synthetic_bead_movie()
+        return spline.calibrate_spline(
+            movie,
+            info=[{"Frames": int(movie.shape[0])}],
+            camera_info=CAMERA_INFO,
+            box=BOX,
+            identification_method=NG,
+            d=20.0,
+            model="spline-2d",
+            progress=progress,
+        )
+
+    @staticmethod
+    def _multichannel(progress):
+        movie_ref, _, _ = _synthetic_bead_movie()
+        movie_c = np.roll(movie_ref, shift=(2, -1), axis=(1, 2))
+        info = [{"Frames": int(movie_ref.shape[0])}]
+        return spline.calibrate_spline_multichannel(
+            [movie_ref, movie_c],
+            infos=[info, info],
+            camera_infos=[CAMERA_INFO, CAMERA_INFO],
+            box=BOX,
+            identification_method=NG,
+            d=20.0,
+            progress=progress,
+        )
+
+    @staticmethod
+    def _split_fov(progress):
+        movie, regions, _ = _synthetic_split_fov_movie(2, -1)
+        return spline.calibrate_spline_split_fov(
+            movie,
+            info=[{"Frames": int(movie.shape[0])}],
+            camera_info=CAMERA_INFO,
+            box=BOX,
+            identification_method=NG,
+            d=20.0,
+            regions=regions,
+            progress=progress,
+        )
+
+    @pytest.mark.parametrize("which", ["single", "multichannel", "split_fov"])
+    def test_tracker_sees_three_steps(self, which):
+        tracker = RecordingProgress()
+        getattr(self, f"_{which}")(tracker)
+        assert_phases_complete(tracker, ["Calibrating spline"])
+        phase = tracker.phases[0]
+        assert phase["maximum"] == 3
+        assert phase["values"] == [0, 1, 2, 3]
+        assert phase["unit"] == "step"
+
+    def test_none_is_silent_and_console_works(self, capsys):
+        self._single(None)
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
+        self._single("console")
+        assert "Calibrating spline" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Lobed PSFs (double helix): centering, PSF filter, given bead positions
+# ---------------------------------------------------------------------------
+
+DH_BEADS = [(20.0, 22.0), (45.0, 20.0), (24.0, 46.0), (48.0, 47.0)]
+DH_LOBE_RADIUS = 4.0
+DH_BOX = 21
+
+
+def _double_helix_movie(n_frames=21, size=70, beads=DH_BEADS, ratio=None):
+    """A bead z-stack of a double-helix-like PSF: two Gaussian lobes
+    ``DH_LOBE_RADIUS`` px either side of each bead, rotating by about 110
+    degrees over the scan, the same total brightness at every z. The upper
+    lobe is the brighter one in the first half of the scan and the lower in
+    the second (``ratio``), as in a real double helix, so a local maximum
+    sits on one lobe or the other depending on z."""
+    yy, xx = np.mgrid[0:size, 0:size]
+    movie = np.zeros((n_frames, size, size), dtype=np.float32)
+    angles = np.linspace(0.4, 2.3, n_frames)
+    for f, angle in enumerate(angles):
+        weight = 1.15 if f < n_frames // 2 else 0.85
+        img = np.full((size, size), 100.0)
+        for bx, by in beads:
+            for sign, w in ((1, weight), (-1, 2.0 - weight)):
+                lx = bx + sign * DH_LOBE_RADIUS * np.cos(angle)
+                ly = by + sign * DH_LOBE_RADIUS * np.sin(angle)
+                img += (
+                    2000.0
+                    * w
+                    * np.exp(-((xx - lx) ** 2 + (yy - ly) ** 2) / (2 * 1.3**2))
+                )
+        movie[f] = img
+    return movie.astype(np.uint16)
+
+
+class TestLobedPSF:
+    """A PSF of several lobes: the calibration centers it on its axis, and
+    the PSF filter puts the identification boxes there too."""
+
+    @pytest.fixture(scope="class")
+    def calibration(self, tmp_path_factory):
+        movie = _double_helix_movie()
+        path = str(tmp_path_factory.mktemp("dh") / "dh_calib.hdf5")
+        calib = spline.calibrate_spline(
+            movie,
+            [{"Frames": movie.shape[0]}],
+            camera_info=CAMERA_INFO,
+            box=DH_BOX,
+            identification_method=NG,
+            d=20.0,
+            path=path,
+        )
+        return calib, path
+
+    def test_the_template_is_centered_on_the_axis(self):
+        movie = _double_helix_movie()
+        built = spline.build_psf_template(movie, CAMERA_INFO, DH_BOX, NG, 20.0)
+        # the detected boxes sit on a lobe, ~4 px off; the template is moved
+        # onto the axis all the same
+        d_row, d_col = spline._psf_center_offset(built["template"])
+        assert max(abs(d_row), abs(d_col)) < 0.1
+
+    def test_the_kernel_is_the_z_averaged_psf(self, calibration):
+        calib, _ = calibration
+        kernel = spline.psf_filter_kernel(calib)
+        assert kernel.shape == (DH_BOX, DH_BOX)
+        assert kernel.sum() == pytest.approx(1.0)
+        assert kernel.min() >= 0
+        # a ring around the center: the center pixel is not its maximum
+        c = DH_BOX // 2
+        assert kernel[c, c] < 0.5 * kernel.max()
+        # and centered on the box
+        d_row, d_col = spline._spot_center_offset(kernel)
+        assert max(abs(d_row), abs(d_col)) < 0.1
+
+    def test_the_psf_filter_identifies_the_axis(self, calibration):
+        calib, path = calibration
+        movie = _double_helix_movie()
+        info = [{"Frames": movie.shape[0]}]
+        beads = np.array(DH_BEADS)
+
+        def box_offsets(psf_filter):
+            parameters = localize.IdentificationParameters(
+                method=localize.NetGradient(500.0),
+                box=DH_BOX,
+                psf_filter=psf_filter,
+            )
+            ids, _ = localize.identify(movie, info, parameters=parameters)
+            xy = ids[["x", "y"]].to_numpy(float)
+            d = np.hypot(*(xy[:, None, :] - beads[None, :, :]).T).T
+            return ids, d.min(axis=1)
+
+        _, raw = box_offsets(None)
+        # without the filter every box sits on a lobe
+        assert np.median(raw) > 3.0
+        ids, filtered = box_offsets(localize.PSFFilter.from_file(path))
+        # with it, one box per bead and frame, off the lobes and near the
+        # axis (the brighter lobe pulls the filter's maximum toward it a
+        # little; where two pixels nearly tie, rounding picks one, so
+        # allow a diagonal step more) ...
+        assert len(ids) == len(DH_BEADS) * movie.shape[0]
+        assert filtered.max() < 0.75 * DH_LOBE_RADIUS
+        # ... close enough for the fit to land on the bead at every z
+        locs, _ = localize.fit(
+            _MemmapPicassoMovie(movie, info),
+            info,
+            camera_info=CAMERA_INFO,
+            identifications=ids,
+            box=DH_BOX,
+            fitting_method="spline-mle",
+            spline_calibration=calib,
+        )
+        xy = locs[["x", "y"]].to_numpy() / PIXELSIZE
+        nearest = np.argmin(
+            ((xy[:, None, :] - beads[None, :, :]) ** 2).sum(axis=2), axis=1
+        )
+        error = xy - beads[nearest]
+        # the template's center (that of the PSF summed over z) need not be
+        # the geometric axis exactly: a constant offset, the same for every
+        # bead at every z, and small
+        offset = np.median(error, axis=0)
+        assert np.hypot(*offset) < 0.5
+        assert np.abs(error - offset).max() < 0.05
+
+    def test_the_filter_survives_the_metadata(self, calibration):
+        _, path = calibration
+        parameters = localize.IdentificationParameters(
+            method=localize.NetGradient(500.0),
+            box=DH_BOX,
+            psf_filter=localize.PSFFilter.from_file(path),
+        )
+        info = parameters.to_info()
+        assert info["PSF Filter Calibration"] == path
+        assert localize.IdentificationParameters.from_info(info) == parameters
+        # without it, the key is absent
+        assert "PSF Filter Calibration" not in (
+            localize.IdentificationParameters(
+                method=localize.NetGradient(500.0), box=DH_BOX
+            ).to_info()
+        )
+
+    def test_a_missing_filter_calibration_is_reported(self, tmp_path):
+        info = {
+            "Box Size": 7,
+            "Min. Net Gradient": 100,
+            "PSF Filter Calibration": str(tmp_path / "gone.hdf5"),
+        }
+        with pytest.raises(ValueError, match="not found"):
+            localize.IdentificationParameters.from_info(info)
+
+    def test_the_filtered_movie_is_a_correlation(self):
+        from scipy.ndimage import correlate
+
+        rng = np.random.default_rng(0)
+        movie = rng.poisson(50, (2, 30, 40)).astype(np.uint16)
+        kernel = rng.random((5, 7))
+        filtered = localize.PSFFilteredMovie(movie, kernel)
+        expected = correlate(
+            movie[1].astype(np.float64), kernel / kernel.sum(), mode="nearest"
+        )
+        np.testing.assert_allclose(filtered[1], expected, rtol=1e-4)
+
+    def test_the_kernel_must_have_odd_sides(self):
+        with pytest.raises(ValueError, match="odd sides"):
+            localize.PSFFilter(np.ones((4, 5)))
+        with pytest.raises(TypeError):
+            localize.IdentificationParameters(
+                method=localize.NetGradient(1),
+                box=7,
+                psf_filter=np.ones((5, 5)),
+            )
+
+    @pytest.mark.parametrize("kind", ["array", "identifications"])
+    def test_given_bead_positions(self, kind):
+        movie = _double_helix_movie()
+        info = [{"Frames": movie.shape[0]}]
+        if kind == "array":
+            # one box per bead, deliberately 2 px off the axis
+            positions = np.array(DH_BEADS) + [2.0, -2.0]
+        else:
+            # the boxes the PSF filter identified: on the axis
+            positions = pd.DataFrame(
+                {
+                    "frame": np.repeat(np.arange(movie.shape[0]), 4),
+                    "x": np.tile([b[0] for b in DH_BEADS], movie.shape[0]),
+                    "y": np.tile([b[1] for b in DH_BEADS], movie.shape[0]),
+                }
+            )
+        calib = spline.calibrate_spline(
+            movie,
+            info,
+            camera_info=CAMERA_INFO,
+            box=DH_BOX,
+            identification_method=NG,
+            d=20.0,
+            bead_positions=positions,
+        )
+        assert calib["Bead positions"] == "given"
+        assert calib["n_beads"] == len(DH_BEADS)
+        # either way the PSF ends up on the box center
+        kernel = spline.psf_filter_kernel(calib)
+        d_row, d_col = spline._spot_center_offset(kernel)
+        assert max(abs(d_row), abs(d_col)) < 0.1

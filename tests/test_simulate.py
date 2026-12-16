@@ -169,7 +169,7 @@ class TestDistphotons:
     def test_matches_paintgen_shapes(self):
         np.random.seed(6)
         structures = np.zeros((5, 1))
-        photonsinframe, timetrace, kinetics = simulate.distphotons(
+        photonsinframe, timetrace, kinetics = simulate.distribute_photons(
             structures=structures,
             itime=1.0,
             frames=100,
@@ -197,7 +197,7 @@ class TestDistphotonsxy:
             ]
         )
         photondist = np.array([[50]])  # 1 frame x 1 site
-        photonpos = simulate.distphotonsxy(
+        photonpos = simulate.distribute_photons_xy(
             runner=0,
             photondist=photondist,
             structures=structures,
@@ -213,7 +213,7 @@ class TestDistphotonsxy:
         structures = np.array([[20.0], [20.0], [1.0], [0.0], [0.0]])
         photondist = np.array([[5000]])
         psf = 0.8
-        photonpos = simulate.distphotonsxy(
+        photonpos = simulate.distribute_photons_xy(
             runner=0,
             photondist=photondist,
             structures=structures,
@@ -232,7 +232,7 @@ class TestConvertMovie:
     def test_zero_photons_zero_frame(self):
         structures = np.array([[5.0], [5.0], [1.0], [0.0], [0.0]])
         photondist = np.array([[0]])
-        frame = simulate.convertMovie(
+        frame = simulate.convert_movie(
             runner=0,
             photondist=photondist,
             structures=structures,
@@ -253,7 +253,7 @@ class TestConvertMovie:
         np.random.seed(9)
         structures = np.array([[8.0], [8.0], [1.0], [0.0], [0.0]])
         photondist = np.array([[2000]])
-        frame = simulate.convertMovie(
+        frame = simulate.convert_movie(
             runner=0,
             photondist=photondist,
             structures=structures,
@@ -286,7 +286,7 @@ class TestDefineStructure:
         y = np.array([5.0, 10.0, 15.0])
         ex = np.array([1.0, 1.0, 1.0])
         z = np.array([0.0, 0.0, 0.0])
-        s = simulate.defineStructure(x, y, ex, z, pixelsize=1.0, mean=True)
+        s = simulate.define_structure(x, y, ex, z, pixelsize=1.0, mean=True)
         # rows: x, y, ex, z
         assert s.shape == (4, 3)
         assert s[0].mean() == pytest.approx(0.0, abs=1e-9)
@@ -297,7 +297,7 @@ class TestDefineStructure:
         y = np.array([5.0, 15.0])
         ex = np.array([1.0, 1.0])
         z = np.array([0.0, 0.0])
-        s = simulate.defineStructure(x, y, ex, z, pixelsize=1.0, mean=False)
+        s = simulate.define_structure(x, y, ex, z, pixelsize=1.0, mean=False)
         np.testing.assert_allclose(s[0], x)
         np.testing.assert_allclose(s[1], y)
 
@@ -306,14 +306,14 @@ class TestDefineStructure:
         y = np.array([0.0, 130.0])
         ex = np.array([1.0, 1.0])
         z = np.array([0.0, 0.0])
-        s = simulate.defineStructure(x, y, ex, z, pixelsize=130.0, mean=False)
+        s = simulate.define_structure(x, y, ex, z, pixelsize=130.0, mean=False)
         np.testing.assert_allclose(s[0], [1.0, 2.0])
         np.testing.assert_allclose(s[1], [0.0, 1.0])
 
 
 class TestGeneratePositions:
     def test_grid_arrangement(self):
-        pos = simulate.generatePositions(
+        pos = simulate.generate_positions(
             number=4, imagesize=100, frame=10, arrangement=0
         )
         assert pos.shape == (4, 2)
@@ -324,7 +324,7 @@ class TestGeneratePositions:
     def test_random_arrangement_count_and_range(self):
         np.random.seed(10)
         n = 25
-        pos = simulate.generatePositions(
+        pos = simulate.generate_positions(
             number=n, imagesize=100, frame=10, arrangement=1
         )
         assert pos.shape == (n, 2)
@@ -343,7 +343,7 @@ class TestRotateStructure:
                 [0.0, 0.0, 0.0, 0.0],
             ]
         )
-        s_rot = simulate.rotateStructure(s)
+        s_rot = simulate.rotate_structure(s)
 
         def _pair_dists(arr):
             xy = arr[:2].T
@@ -367,7 +367,7 @@ class TestRotateStructure:
                 [10.0, 20.0, 30.0],  # z
             ]
         )
-        s_rot = simulate.rotateStructure(s)
+        s_rot = simulate.rotate_structure(s)
         np.testing.assert_array_equal(s_rot[2], s[2])
         np.testing.assert_array_equal(s_rot[3], s[3])
 
@@ -383,7 +383,7 @@ class TestIncorporateStructure:
                 [0.0, 0.0, 0.0],
             ]
         )
-        out = simulate.incorporateStructure(s, incorporation=1.0)
+        out = simulate.incorporate_structure(s, incorporation=1.0)
         assert out.shape == s.shape
 
     def test_zero_incorporation_returns_empty(self):
@@ -396,7 +396,7 @@ class TestIncorporateStructure:
                 [0.0, 0.0, 0.0],
             ]
         )
-        out = simulate.incorporateStructure(s, incorporation=0.0)
+        out = simulate.incorporate_structure(s, incorporation=0.0)
         assert out.shape[1] == 0
 
 
@@ -411,7 +411,7 @@ class TestRandomExchange:
                 [100.0, 200.0, 300.0, 400.0],  # z
             ]
         )
-        out = simulate.randomExchange(pos.copy())
+        out = simulate.random_exchange(pos.copy())
         np.testing.assert_array_equal(out[0], pos[0])
         np.testing.assert_array_equal(out[1], pos[1])
         np.testing.assert_array_equal(out[3], pos[3])
@@ -432,7 +432,7 @@ class TestPrepareStructures:
             ]
         )
         gridpos = np.array([[10.0, 10.0], [30.0, 30.0], [50.0, 50.0]])
-        newpos = simulate.prepareStructures(
+        newpos = simulate.prepare_structures(
             structure=structure,
             gridpos=gridpos,
             orientation=0,
@@ -465,8 +465,8 @@ class TestMovieRoundtrip:
             "Generated by": "test_simulate roundtrip",
         }
         raw_path = tmp_path / "movie.raw"
-        simulate.saveMovie(str(raw_path), movie, info)
-        # saveMovie writes both .raw and .yaml (via io.save_raw → save_info)
+        simulate.save_movie(str(raw_path), movie, info)
+        # save_movie writes both .raw and .yaml (via io.save_raw → save_info)
         yaml_path = tmp_path / "movie.yaml"
         assert raw_path.exists()
         assert yaml_path.exists()
@@ -484,9 +484,136 @@ class TestMovieRoundtrip:
             "Pixelsize": 130,
         }
         path = tmp_path / "info.yaml"
-        simulate.saveInfo(str(path), info)
+        simulate.save_info(str(path), info)
         assert path.exists()
         loaded = io.load_info(str(path))
         # save_info wraps into [info]; load_info also returns a list
         assert loaded[0]["Frames"] == 10
         assert loaded[0]["Pixelsize"] == 130
+
+
+# ---------------------------------------------------------------------------
+# ground_truth_locs — the simulated emitters in Picasso's coordinates
+# ---------------------------------------------------------------------------
+
+
+def _two_sites() -> np.ndarray:
+    """Two binding sites: x and y in camera pixels in the simulation's
+    frame, exchange round, structure index and z in nm."""
+    return np.array(
+        [
+            [10.25, 20.6],
+            [5.75, 14.15],
+            [1, 1],
+            [0, 1],
+            [12.0, -30.0],
+        ]
+    )
+
+
+class TestGroundTruthLocs:
+    def test_one_row_per_site_and_emitting_frame(self):
+        photondist = np.array([[0, 500, 0, 20], [300, 0, 0, 40]])
+        locs = simulate.ground_truth_locs(
+            _two_sites(), photondist, height=32, pixelsize=130.0
+        )
+        assert list(locs.columns) == [
+            "frame",
+            "x",
+            "y",
+            "photons",
+            "lpx",
+            "lpy",
+        ]
+        assert locs["frame"].tolist() == [0, 1, 3, 3]
+        assert locs["photons"].tolist() == [300, 500, 20, 40]
+        assert (locs["lpx"] == 0).all() and (locs["lpy"] == 0).all()
+        assert locs["frame"].dtype == np.uint32
+
+    def test_converts_to_picasso_frame_in_nm(self):
+        # pixel i spans [i, i + 1) and y points up in the simulation;
+        # Picasso puts pixel centers on integers and y down the rows
+        photondist = np.array([[1], [1]])
+        locs = simulate.ground_truth_locs(
+            _two_sites(), photondist, height=32, pixelsize=130.0
+        )
+        np.testing.assert_allclose(
+            locs["x"], [(10.25 - 0.5) * 130, (20.6 - 0.5) * 130], rtol=1e-6
+        )
+        np.testing.assert_allclose(
+            locs["y"],
+            [(32 - 5.75 - 0.5) * 130, (32 - 14.15 - 0.5) * 130],
+            rtol=1e-6,
+        )
+
+    def test_z_only_in_3d(self):
+        photondist = np.array([[1], [1]])
+        locs = simulate.ground_truth_locs(
+            _two_sites(), photondist, height=32, pixelsize=130.0, is_3d=True
+        )
+        assert locs["z"].tolist() == [12.0, -30.0]
+        assert "z" not in simulate.ground_truth_locs(
+            _two_sites(), photondist, height=32, pixelsize=130.0
+        )
+
+    def test_rejects_mismatched_photon_distribution(self):
+        with pytest.raises(ValueError, match="binding sites"):
+            simulate.ground_truth_locs(
+                _two_sites(), np.ones((3, 2)), height=32, pixelsize=130.0
+            )
+
+    def test_fitting_the_movie_finds_the_ground_truth(self):
+        """Pins the coordinate convention: the movie Simulate renders,
+        localized by Picasso, puts each emitter where its ground truth
+        says."""
+        from picasso import localize
+
+        np.random.seed(1)
+        height = 32
+        pixelsize = 100.0
+        structures = _two_sites()
+        photondist = np.full((2, 1), 100_000)
+        frame = simulate.convert_movie(
+            0,
+            photondist,
+            structures,
+            height,
+            1,
+            1.0,  # PSF sigma (camera pixels)
+            0,
+            0,
+            0,
+            False,
+            [],
+            [],
+        )
+        frames = (frame + 5.0)[None].astype(np.uint16)
+        info = [
+            {
+                "Frames": 1,
+                "Width": height,
+                "Height": height,
+                "Pixelsize": pixelsize,
+                "Baseline": 0,
+                "Sensitivity": 1,
+                "Gain": 1,
+            }
+        ]
+        locs = localize.localize_frames(
+            frames,
+            info,
+            identification_parameters=localize.IdentificationParameters(
+                method=localize.NetGradient(5000), box=7
+            ),
+            fitting_method="gaussmle",
+            parallel=False,
+        )
+        truth = simulate.ground_truth_locs(
+            structures, photondist, height=height, pixelsize=pixelsize
+        )
+        locs = locs.sort_values("x", ignore_index=True)
+        truth = truth.sort_values("x", ignore_index=True)
+        assert len(locs) == len(truth) == 2
+        # 1e5 photons: the fit is precise to well below 0.02 px
+        np.testing.assert_allclose(locs["x"], truth["x"], atol=2.0)
+        np.testing.assert_allclose(locs["y"], truth["y"], atol=2.0)

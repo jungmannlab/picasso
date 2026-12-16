@@ -5,19 +5,33 @@ picasso.masking.
 :copyright: Copyright (c) 2025 Jungmann Lab, MPI of Biochemistry
 """
 
+import logging
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
 from PyQt6 import QtCore, QtGui
 from scipy.spatial.transform import Rotation
 
-from picasso import io, masking, render
+from picasso import io, lib, masking, postprocess, render
 
+from tests._progress_tracking import (
+    CancelingProgress,
+    RecordingProgress,
+    assert_phases_complete,
+)
 from tests.conftest import PIXELSIZE
 
-# parameters reused across tests
-VIEWPORT = ((15, 15), (16, 16))
-FULL_VIEWPORT = ((0, 0), (32, 32))
+# parameters reused across tests; the test data covers 32 x 32 camera
+# pixels of PIXELSIZE nm and every length (coordinates, viewports,
+# precisions, blur widths) is in nm
+FOV_NM = 32 * PIXELSIZE
+VIEWPORT = (
+    (15 * PIXELSIZE, 15 * PIXELSIZE),
+    (16 * PIXELSIZE, 16 * PIXELSIZE),
+)
+FULL_VIEWPORT = ((0, 0), (FOV_NM, FOV_NM))
 BLUR_METHODS = ["gaussian", "gaussian_iso", "smooth", "convolve"]
 LINEAR_BLUR_METHODS = ["smooth", "convolve"]  # preserve total mass
 MASKING_METHODS = [
@@ -119,7 +133,7 @@ class TestRender:
         assert n > 0, "Test data should have locs in viewport"
 
     def test_viewport_exact_shape(self, locs, info):
-        """Image shape is exactly oversampling * viewport size."""
+        """Image shape is exactly viewport size / display pixel size."""
         n, im = render.render(
             locs, info, disp_px_size=PIXELSIZE / 130, viewport=VIEWPORT
         )
@@ -185,7 +199,7 @@ class TestRender:
             disp_px_size=PIXELSIZE / 5,
             viewport=FULL_VIEWPORT,
             blur_method="gaussian",
-            min_blur_width=2.0,
+            min_blur_width=2.0 * PIXELSIZE,
         )
         assert im_wide.max() < im_narrow.max()
 
@@ -253,9 +267,11 @@ class TestRender:
 
     def test_gaussian_angle_zero_matches_unrotated(self):
         """An 'angle' column of 0 reproduces the axis-aligned render."""
+        # a 2000 x 2000 nm field of view; coordinates and precisions
+        # in nm (as in all the synthetic tests below)
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         base = pd.DataFrame(
-            {"x": [10.0], "y": [10.0], "lpx": [0.6], "lpy": [0.2]}
+            {"x": [1000.0], "y": [1000.0], "lpx": [60.0], "lpy": [20.0]}
         )
         _, im_plain = render.render(
             base, info, disp_px_size=25.0, blur_method="gaussian"
@@ -273,15 +289,15 @@ class TestRender:
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         rotated = pd.DataFrame(
             {
-                "x": [10.0],
-                "y": [10.0],
-                "lpx": [0.6],
-                "lpy": [0.2],
+                "x": [1000.0],
+                "y": [1000.0],
+                "lpx": [60.0],
+                "lpy": [20.0],
                 "angle": [90.0],
             }
         )
         swapped = pd.DataFrame(
-            {"x": [10.0], "y": [10.0], "lpx": [0.2], "lpy": [0.6]}
+            {"x": [1000.0], "y": [1000.0], "lpx": [20.0], "lpy": [60.0]}
         )
         _, im_rot = render.render(
             rotated, info, disp_px_size=25.0, blur_method="gaussian"
@@ -295,7 +311,7 @@ class TestRender:
         """A non-zero rotation tilts the ellipse while conserving mass."""
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         base = pd.DataFrame(
-            {"x": [10.0], "y": [10.0], "lpx": [0.6], "lpy": [0.2]}
+            {"x": [1000.0], "y": [1000.0], "lpx": [60.0], "lpy": [20.0]}
         )
         _, im0 = render.render(
             base.assign(angle=[0.0]),
@@ -317,7 +333,7 @@ class TestRender:
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         empty = (
             pd.DataFrame(
-                {"x": [10.0], "y": [10.0], "lpx": [0.6], "lpy": [0.2]}
+                {"x": [1000.0], "y": [1000.0], "lpx": [60.0], "lpy": [20.0]}
             )
             .assign(angle=[0.0])
             .iloc[:0]
@@ -333,12 +349,12 @@ class TestRender:
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         base = pd.DataFrame(
             {
-                "x": [10.0],
-                "y": [10.0],
+                "x": [1000.0],
+                "y": [1000.0],
                 "z": [0.0],
-                "lpx": [0.6],
-                "lpy": [0.2],
-                "lpz": [0.4],
+                "lpx": [60.0],
+                "lpy": [20.0],
+                "lpz": [40.0],
             }
         )
         ang = (0.3, 0.2, 0.1)
@@ -367,12 +383,12 @@ class TestRender:
         info = {"Pixelsize": 100.0, "Height": 20, "Width": 20}
         base = pd.DataFrame(
             {
-                "x": [10.0],
-                "y": [10.0],
+                "x": [1000.0],
+                "y": [1000.0],
                 "z": [0.0],
-                "lpx": [0.6],
-                "lpy": [0.2],
-                "lpz": [0.4],
+                "lpx": [60.0],
+                "lpy": [20.0],
+                "lpz": [40.0],
                 "angle": [40.0],
             }
         )
@@ -390,7 +406,7 @@ class TestRender:
 
 
 # ---------------------------------------------------------------------------
-# render_hist_numba
+# render_hist
 # ---------------------------------------------------------------------------
 
 
@@ -399,8 +415,8 @@ class TestRenderHistNumba:
         """Integration check on the real test dataset."""
         x = locs["x"].to_numpy().astype(np.float32)
         y = locs["y"].to_numpy().astype(np.float32)
-        n, im = render.render_hist_numba(
-            x, y, oversampling=4.0, t_min=0.0, t_max=32.0
+        n, im = render.render_hist(
+            x, y, oversampling=4.0 / PIXELSIZE, t_min=0.0, t_max=FOV_NM
         )
         assert im.shape == (128, 128)
         assert im.dtype == np.float32
@@ -411,7 +427,7 @@ class TestRenderHistNumba:
         x = np.array([0.5, 1.5, 2.5], dtype=np.float32)
         y = np.array([0.5, 1.5, 2.5], dtype=np.float32)
 
-        n, im = render.render_hist_numba(
+        n, im = render.render_hist(
             x, y, oversampling=1.0, t_min=0.0, t_max=3.0
         )
 
@@ -424,9 +440,7 @@ class TestRenderHistNumba:
         x = np.array([0.5, 5.5], dtype=np.float32)
         y = np.array([0.5, 5.5], dtype=np.float32)
 
-        n, _ = render.render_hist_numba(
-            x, y, oversampling=1.0, t_min=0.0, t_max=3.0
-        )
+        n, _ = render.render_hist(x, y, oversampling=1.0, t_min=0.0, t_max=3.0)
 
         assert n == 1
 
@@ -434,8 +448,8 @@ class TestRenderHistNumba:
         x = np.array([0.5], dtype=np.float32)
         y = np.array([0.5], dtype=np.float32)
 
-        _, im1 = render.render_hist_numba(x, y, 1.0, 0.0, 1.0)
-        _, im2 = render.render_hist_numba(x, y, 2.0, 0.0, 1.0)
+        _, im1 = render.render_hist(x, y, 1.0, 0.0, 1.0)
+        _, im2 = render.render_hist(x, y, 2.0, 0.0, 1.0)
 
         assert im1.shape == (1, 1)
         assert im2.shape == (2, 2)
@@ -444,7 +458,7 @@ class TestRenderHistNumba:
         x = np.array([], dtype=np.float32)
         y = np.array([], dtype=np.float32)
 
-        n, im = render.render_hist_numba(
+        n, im = render.render_hist(
             x, y, oversampling=1.0, t_min=0.0, t_max=3.0
         )
 
@@ -463,14 +477,13 @@ class TestRenderHist3D:
             locs_3d["x"].to_numpy(),
             locs_3d["y"].to_numpy(),
             locs_3d["z"].to_numpy(),
-            oversampling=2,
+            oversampling=2 / PIXELSIZE,
             y_min=0,
             x_min=0,
-            y_max=32,
-            x_max=32,
+            y_max=FOV_NM,
+            x_max=FOV_NM,
             z_min=-100,
             z_max=100,
-            pixelsize=PIXELSIZE,
         )
         assert im.ndim == 3
         assert im.dtype == np.float32
@@ -484,47 +497,46 @@ class TestRenderHist3D:
         y = locs_3d["y"].to_numpy()
         in_view = (
             (x > 0)
-            & (x < 32)
+            & (x < FOV_NM)
             & (y > 0)
-            & (y < 32)
-            & (z / PIXELSIZE > z_min / PIXELSIZE)
-            & (z / PIXELSIZE < z_max / PIXELSIZE)
+            & (y < FOV_NM)
+            & (z > z_min)
+            & (z < z_max)
         )
         expected = int(in_view.sum())
         n, _ = render.render_hist3d(
             x,
             y,
             z,
-            oversampling=2,
+            oversampling=2 / PIXELSIZE,
             y_min=0,
             x_min=0,
-            y_max=32,
-            x_max=32,
+            y_max=FOV_NM,
+            x_max=FOV_NM,
             z_min=z_min,
             z_max=z_max,
-            pixelsize=PIXELSIZE,
         )
         assert n == expected
 
     def test_anisotropic_axes(self, locs_3d):
-        """Different oversampling per axis produces matching axis sizes."""
+        """Different pixel sizes per axis produce matching axis sizes."""
         n, im = render.render_hist3d_anisotropic(
             locs_3d["x"].to_numpy(),
             locs_3d["y"].to_numpy(),
             locs_3d["z"].to_numpy(),
-            oversampling_x=2.0,
-            oversampling_y=4.0,
-            oversampling_z=1.0,
+            oversampling_x=2.0 / PIXELSIZE,
+            oversampling_y=4.0 / PIXELSIZE,
+            oversampling_z=1.0 / PIXELSIZE,
             y_min=0,
             x_min=0,
-            y_max=32,
-            x_max=32,
+            y_max=FOV_NM,
+            x_max=FOV_NM,
             z_min=-100,
             z_max=100,
-            pixelsize=PIXELSIZE,
         )
+        # rendered pixels of 130 / 2, 130 / 4 and 130 nm:
         # n_pixel_y = ceil(4 * 32) = 128, n_pixel_x = ceil(2 * 32) = 64
-        # n_pixel_z = ceil(1 * (100/130 - (-100/130))) = ceil(1.539) = 2
+        # n_pixel_z = ceil(200 / 130) = ceil(1.539) = 2
         assert im.shape == (128, 64, 2)
         assert im.sum() == n
 
@@ -648,8 +660,8 @@ class TestRotation:
         assert np.allclose(out, [0.0, 1.0, 0.0], atol=1e-6)
 
     def test_locs_rotation_zero_angle_preserves_coords(self, locs_3d):
-        x_min, x_max, y_min, y_max = 0.0, 32.0, 0.0, 32.0
-        oversampling = 5.0
+        x_min, x_max, y_min, y_max = 0.0, FOV_NM, 0.0, FOV_NM
+        oversampling = 5.0 / PIXELSIZE  # rendered pixels per nm
         x_in = locs_3d["x"].to_numpy()
         y_in = locs_3d["y"].to_numpy()
         in_view_expected = (
@@ -666,7 +678,7 @@ class TestRotation:
 
     def test_locs_rotation_in_view_consistency(self, locs_3d):
         x_out, y_out, in_view, z_out = render.locs_rotation(
-            locs_3d, 5.0, 0.0, 32.0, 0.0, 32.0, (0.1, 0.2, 0.3)
+            locs_3d, 5.0 / PIXELSIZE, 0.0, FOV_NM, 0.0, FOV_NM, (0.1, 0.2, 0.3)
         )
         n_in_view = int(in_view.sum())
         assert len(x_out) == n_in_view
@@ -688,11 +700,10 @@ class TestRotation:
 
     def test_locs_rotation_accepts_rotation_object(self, locs_3d):
         ang = (0.1, 0.2, 0.3)
-        out_tuple = render.locs_rotation(
-            locs_3d, 5.0, 0.0, 32.0, 0.0, 32.0, ang
-        )
+        args = (locs_3d, 5.0 / PIXELSIZE, 0.0, FOV_NM, 0.0, FOV_NM)
+        out_tuple = render.locs_rotation(*args, ang)
         out_rotation = render.locs_rotation(
-            locs_3d, 5.0, 0.0, 32.0, 0.0, 32.0, render.rotation_matrix(*ang)
+            *args, render.rotation_matrix(*ang)
         )
         for a, b in zip(out_tuple, out_rotation):
             assert np.allclose(a, b)
@@ -883,6 +894,15 @@ class TestImageProcessing:
         assert len(limits) == 2
         assert limits[0] == 1.0 and limits[1] == 4.0
 
+    def test_scale_contrast_autoscale_all_channels_empty(self):
+        # e.g., the group-color planes of a file without localizations
+        im = np.zeros((8, 4, 4), dtype=np.float32)
+        out, limits = render.scale_contrast(
+            im, autoscale=True, return_contrast_limits=True
+        )
+        assert np.isfinite(out).all()
+        assert limits[0] < limits[1]
+
     def test_scale_contrast_constant_image(self):
         """Exercises the vmin == vmax + 1e-6 branch."""
         im = np.full((4, 4), 5.0, dtype=np.float32)
@@ -896,6 +916,13 @@ class TestImageProcessing:
         assert out.dtype == np.uint8
         assert out.max() == 255
         assert out.min() >= 0
+
+    def test_to_8bit_does_not_stretch(self):
+        """A dim image stays dim; values outside [0, 1] are clipped."""
+        im = np.array([[0.0, 0.5], [-0.2, 1.5]], dtype=np.float32)
+        out = render.to_8bit(im)
+        np.testing.assert_array_equal(out, [[0, 128], [0, 255]])
+        assert render.to_8bit(np.full((2, 2), 0.25)).max() == 64
 
     def test_to_8bit_zero_image(self):
         """No div-by-zero on all-zero input."""
@@ -920,20 +947,6 @@ class TestImageProcessing:
         assert out.shape == (16, 16, 3)
         assert out.dtype == np.uint8
 
-    def test_scale_intensities_default_no_op(self):
-        images = np.ones((3, 5, 5), dtype=np.float32)
-        out = render.scale_intensities(images.copy())
-        assert np.array_equal(out, images)
-
-    def test_scale_intensities_relative(self):
-        images = np.ones((3, 5, 5), dtype=np.float32)
-        out = render.scale_intensities(
-            images.copy(), relative_intensities=[0.5, 1.0, 2.0]
-        )
-        assert np.allclose(out[0], 0.5)
-        assert np.allclose(out[1], 1.0)
-        assert np.allclose(out[2], 2.0)
-
 
 # ---------------------------------------------------------------------------
 # Color helpers
@@ -954,6 +967,14 @@ class TestColors:
         df = pd.DataFrame({"group": np.arange(20)})
         out = render.get_group_color(df)
         assert (out == np.arange(20) % render.N_GROUP_COLORS).all()
+
+    def test_get_group_color_empty(self):
+        # a file with a group column but no localizations, e.g., after
+        # filtering everything out
+        df = pd.DataFrame({"group": np.zeros(0, dtype=np.int32)})
+        for shuffle in (False, True):
+            out = render.get_group_color(df, shuffle=shuffle)
+            assert isinstance(out, np.ndarray) and out.size == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1266,6 +1287,14 @@ class TestSplitLocs:
         assert len(groups) == n_colors
         assert sum(len(g) for g in groups) == len(locs)
 
+    def test_by_group_empty_list(self, locs):
+        # a list (as Render held before any group colors were set) used
+        # to compare to a single False, i.e., index a column "False"
+        empty = locs.iloc[:0].assign(group=np.zeros(0, dtype=np.int32))
+        groups = render.split_locs_by_group(empty, group_color=[])
+        assert len(groups) == render.N_GROUP_COLORS
+        assert all(len(g) == 0 for g in groups)
+
 
 # ---------------------------------------------------------------------------
 # Scalebar
@@ -1274,17 +1303,25 @@ class TestSplitLocs:
 
 class TestOptimalScalebar:
     @pytest.mark.parametrize(
-        "pixelsize, width, expected",
+        "width_nm, expected",
         [
-            (130, 32, 500),  # 130*32/8 = 520 → nearest 100 = 500
-            (130, 320, 5000),  # 130*320/8 = 5200 → nearest 1000 = 5000
-            (130, 8000, 10000),  # > 10_000
-            (1, 240, 30),  # 240/8 = 30 → nearest 10 = 30
-            (1, 50, 6),  # 50/8 = 6.25 → 6
+            (130 * 32, 500),  # 4160/8 = 520 → nearest 100 = 500
+            (130 * 320, 5000),  # 41600/8 = 5200 → nearest 1000 = 5000
+            (130 * 8000, 10000),  # > 10_000
+            (240, 30),  # 240/8 = 30 → nearest 10 = 30
+            (50, 6),  # 50/8 = 6.25 → 6
         ],
     )
-    def test_known_answers(self, pixelsize, width, expected):
-        assert render.optimal_scalebar_length(pixelsize, width) == expected
+    def test_known_answers(self, width_nm, expected):
+        assert render.optimal_scalebar_length(width_nm) == expected
+
+    def test_fraction(self):
+        # a tenth of the width, as the automatic grid spacing uses it
+        assert render.optimal_scalebar_length(4160, fraction=0.1) == 400
+        # the camera pixel size is gone: the old (pixelsize, width)
+        # call is rejected instead of being misread
+        with pytest.raises(TypeError):
+            render.optimal_scalebar_length(130, 32)
 
 
 # ---------------------------------------------------------------------------
@@ -1338,6 +1375,33 @@ class TestRenderScene:
         )
         assert isinstance(qimage, QtGui.QImage)
         assert n_locs == 2 * len(locs)
+
+    @pytest.mark.parametrize("multi", [False, True])
+    def test_vmax_above_brightest_pixel_dims(self, locs, info, multi):
+        """Raising the maximum contrast limit past the brightest pixel
+        must keep dimming the image (it used to be stretched back to
+        full brightness, so the view froze there)."""
+        kwargs = dict(disp_px_size=PIXELSIZE, viewport=FULL_VIEWPORT)
+        if multi:
+            # one channel through the multi-channel (LUT) path; two
+            # overlapping channels would saturate
+            data = ([locs], [info])
+            kwargs["colors"] = [render.solid_to_lut((0.0, 1.0, 1.0))]
+        else:
+            data = (locs, info)
+        raw = render.render_scene(*data, return_raw_image=True, **kwargs)[2]
+        top = float(raw.max())
+        images = [
+            _qimage_to_array(
+                render.render_scene(*data, contrast=(0.0, vmax), **kwargs)[0]
+            )[..., :3].astype(np.int64)
+            for vmax in (top, 2 * top, 4 * top)
+        ]
+        sums = [image.sum() for image in images]
+        assert sums[0] > sums[1] > sums[2]
+        # the brightest pixel is not stretched back to full brightness
+        brightest = [image.max() for image in images]
+        assert brightest[0] > brightest[1] > brightest[2]
 
     def test_multi_channel_color_isolation(self, locs, info):
         """Pure-red channel must leave G and B at zero in the output."""
@@ -1635,6 +1699,53 @@ class TestDrawing:
         )
         assert np.array_equal(before, _qimage_to_array(out))
 
+    def test_draw_picks_of_different_shapes_and_sizes(self):
+        # each pick is drawn as it would be on its own, with its size
+        viewport = ((0, 0), (32, 32))
+        picks = [(8, 16), (24, 16), ((4, 26), (12, 30))]
+        shapes = ["Circle", "Circle", "Box"]
+        sizes = [2, 8, None]
+        mixed = render.draw_picks(
+            _fresh_canvas(), viewport, shapes, picks, pick_size=sizes
+        )
+        one_by_one = _fresh_canvas()
+        for pick, shape, size in zip(picks, shapes, sizes):
+            one_by_one = render.draw_picks(
+                one_by_one, viewport, shape, [pick], pick_size=size
+            )
+        assert np.array_equal(
+            _qimage_to_array(mixed), _qimage_to_array(one_by_one)
+        )
+        same_size = render.draw_picks(
+            _fresh_canvas(), viewport, shapes, picks, pick_size=[2, 2, None]
+        )
+        assert not np.array_equal(
+            _qimage_to_array(mixed), _qimage_to_array(same_size)
+        )
+
+    def test_draw_picks_annotates_mixed_picks_by_their_index(
+        self, monkeypatch
+    ):
+        # picks are drawn shape by shape, but each is labeled with its
+        # index in the whole list
+        texts = []
+        draw_text = QtGui.QPainter.drawText
+
+        def record(painter, *args):
+            texts.append(args[-1])
+            return draw_text(painter, *args)
+
+        monkeypatch.setattr(QtGui.QPainter, "drawText", record)
+        render.draw_picks(
+            _fresh_canvas(),
+            ((0, 0), (32, 32)),
+            ["Box", "Circle", "Box"],
+            [((1, 1), (4, 4)), (16, 16), ((20, 20), (24, 24))],
+            pick_size=[None, 4, None],
+            annotate_picks=True,
+        )
+        assert sorted(texts) == ["0", "1", "2"]
+
     def test_draw_picks_brush_fills_overlaps_once(self):
         # the strokes of a merged pick always overlap, so filling them
         # one by one would leave a darker seam where they cross
@@ -1652,9 +1763,9 @@ class TestDrawing:
             pick_size=None,
         )
         pixels = _qimage_to_array(out)
-        centre = pixels[60, 60, :3]  # where the two strokes cross
+        center = pixels[60, 60, :3]  # where the two strokes cross
         arm = pixels[60, 30, :3]  # only the horizontal stroke
-        np.testing.assert_array_equal(centre, arm)
+        np.testing.assert_array_equal(center, arm)
 
     def test_draw_picks_unknown_shape_raises(self):
         with pytest.raises(ValueError):
@@ -1670,7 +1781,7 @@ class TestDrawing:
         canvas = _fresh_canvas()
         before = _qimage_to_array(canvas)
         out = render.draw_points(
-            canvas, ((0, 0), (32, 32)), [(8, 8), (24, 24)], pixelsize=PIXELSIZE
+            canvas, ((0, 0), (32, 32)), [(8, 8), (24, 24)]
         )
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
@@ -1679,13 +1790,139 @@ class TestDrawing:
         canvas = _fresh_canvas()
         before = _qimage_to_array(canvas)
         out = render.draw_scalebar(
-            canvas,
-            ((0, 0), (32, 32)),
-            scalebar_length_nm=500,
-            pixelsize=PIXELSIZE,
+            canvas, FULL_VIEWPORT, scalebar_length_nm=500
         )
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
+
+    def test_draw_scalebar_length_follows_the_viewport(self):
+        # 120 display pixels show FOV_NM = 4160 nm, so a bar of 1040 nm
+        # is 30 display pixels long, whatever the camera pixel size
+        out = render.draw_scalebar(
+            _fresh_canvas(),
+            FULL_VIEWPORT,
+            scalebar_length_nm=1040,
+            display_length=False,
+        )
+        lit = _qimage_to_array(out)[..., :3].any(axis=-1)
+        assert lit[95].sum() == 30  # a row through the bar
+        assert lit.any(axis=1).sum() == 10  # the bar's thickness
+
+    @pytest.mark.parametrize(
+        "position, rows, columns",
+        [
+            # 120 x 120 pixels, a bar of 30 x 4 pixels, margins (10, 6)
+            ("bottom right", (110, 114), (80, 110)),
+            ("bottom center", (110, 114), (45, 75)),
+            ("bottom left", (110, 114), (10, 40)),
+            ("top right", (6, 10), (80, 110)),
+            ("top center", (6, 10), (45, 75)),
+            ("top left", (6, 10), (10, 40)),
+        ],
+    )
+    def test_draw_scalebar_positions(self, position, rows, columns):
+        out = render.draw_scalebar(
+            _fresh_canvas(),
+            FULL_VIEWPORT,
+            scalebar_length_nm=1040,
+            display_length=False,
+            display_height=4,
+            margin=(10, 6),
+            position=position,
+        )
+        lit = _qimage_to_array(out)[..., :3].any(axis=-1)
+        assert list(np.flatnonzero(lit.any(axis=1))) == list(range(*rows))
+        assert list(np.flatnonzero(lit.any(axis=0))) == list(range(*columns))
+
+    @pytest.mark.parametrize("position", ["bottom right", "top left"])
+    @pytest.mark.parametrize("label_position", ["above", "below"])
+    def test_draw_scalebar_label_position(self, position, label_position):
+        """The length is printed above or below the bar, and the bar
+        with its length keeps the vertical margin."""
+        out = render.draw_scalebar(
+            _fresh_canvas(),
+            FULL_VIEWPORT,
+            scalebar_length_nm=1040,
+            display_height=4,
+            margin=(10, 6),
+            position=position,
+            label_position=label_position,
+        )
+        rgb = _qimage_to_array(out)[..., :3]
+        both = rgb.any(axis=-1)
+        # the bar's rows are white along its whole length of 30 pixels,
+        # unlike the antialiased text
+        full = (rgb == 255).all(axis=-1).sum(axis=1) >= 30
+        bar_rows = np.flatnonzero(full)
+        text_rows = np.flatnonzero(both.any(axis=1) & ~full)
+        assert len(bar_rows) == 4 and len(text_rows)
+        if label_position == "above":
+            assert text_rows.max() < bar_rows.min()
+        else:
+            assert text_rows.min() > bar_rows.max()
+        lit_rows = np.flatnonzero(both.any(axis=1))
+        if position.startswith("top"):
+            assert lit_rows.min() >= 6
+        else:
+            assert lit_rows.max() <= 120 - 6 - 1
+
+    def test_draw_scalebar_bold_and_italic_change_the_text(self):
+        def draw(**kwargs):
+            return _qimage_to_array(
+                render.draw_scalebar(
+                    _fresh_canvas(), FULL_VIEWPORT, 1040, **kwargs
+                )
+            )
+
+        plain = draw()
+        assert not np.array_equal(plain, draw(bold=True))
+        assert not np.array_equal(plain, draw(italic=True))
+        assert not np.array_equal(draw(bold=True), draw(italic=True))
+
+    def test_draw_scalebar_background(self):
+        kwargs = dict(
+            scalebar_length_nm=1040,
+            display_length=False,
+            color=QtGui.QColor("black"),
+        )
+        canvas = _fresh_canvas()
+        canvas.fill(QtGui.QColor(128, 128, 128))
+        out = _qimage_to_array(
+            render.draw_scalebar(
+                canvas, FULL_VIEWPORT, background_opacity=1.0, **kwargs
+            )
+        )
+        # a white box around the black bar, gray elsewhere
+        assert (out[95, 60, :3] == 0).all()  # the bar
+        assert (out[95, 120 - 35 - 30 - 2, :3] == 255).all()  # the box
+        assert (out[5, 5, :3] == 128).all()
+
+    @pytest.mark.parametrize(
+        "length, units, expected",
+        [
+            (500, "nm", "500 nm"),
+            (1500, "nm", "1500 nm"),
+            (1500, "um", "1.5 µm"),
+            (250, "um", "0.25 µm"),
+            (500, "auto", "500 nm"),
+            (1000, "auto", "1 µm"),
+            (12.5, "nm", "12.5 nm"),
+        ],
+    )
+    def test_scalebar_length_text(self, length, units, expected):
+        assert render._format_scalebar_length(length, units) == expected
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"position": "middle"},
+            {"label_position": "left"},
+            {"units": "mm"},
+        ],
+    )
+    def test_draw_scalebar_rejects_unknown_options(self, kwargs):
+        with pytest.raises(ValueError):
+            render.draw_scalebar(_fresh_canvas(), FULL_VIEWPORT, 500, **kwargs)
 
     def test_draw_legend(self):
         canvas = _fresh_canvas()
@@ -1701,8 +1938,12 @@ class TestDrawing:
     def test_draw_minimap(self):
         canvas = _fresh_canvas()
         before = _qimage_to_array(canvas)
+        zoomed = (
+            (10 * PIXELSIZE, 10 * PIXELSIZE),
+            (20 * PIXELSIZE, 20 * PIXELSIZE),
+        )
         out = render.draw_minimap(
-            canvas, ((10, 10), (20, 20)), max_viewport_size=(32, 32)
+            canvas, zoomed, max_viewport_size=(FOV_NM, FOV_NM)
         )
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
@@ -1714,12 +1955,216 @@ class TestDrawing:
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
 
+    @pytest.mark.parametrize("y_up", [False, True])
+    def test_draw_rotation_y_direction(self, y_up):
+        """The y axis (cyan) of the unrotated icon points down, as in
+        Render, or up with ``y_up``, as in SPINNA's preview."""
+        out = render.draw_rotation(
+            _fresh_canvas(),
+            ang=Rotation.identity(),
+            axis_center=(60, 60),
+            y_up=y_up,
+        )
+        pixels = _qimage_to_array(out)  # BGRA
+        cyan = np.array([255, 255, 0])
+        above = np.array_equal(pixels[45, 60, :3], cyan)
+        below = np.array_equal(pixels[75, 60, :3], cyan)
+        assert (above, below) == ((True, False) if y_up else (False, True))
+
     def test_draw_rotation_angles(self):
         canvas = _fresh_canvas()
         before = _qimage_to_array(canvas)
         out = render.draw_rotation_angles(canvas, ang=(0.4, 0.3, 0.2))
         assert isinstance(out, QtGui.QImage)
         assert not np.array_equal(before, _qimage_to_array(out))
+
+
+# ---------------------------------------------------------------------------
+# Appearance of the tool overlays (OverlayStyle)
+# ---------------------------------------------------------------------------
+
+# a field of view of 32 nm drawn onto the 120 display pixels of
+# ``_fresh_canvas``, 3.75 display pixels per nm (the overlays depend on
+# the ratio only)
+FOV_32 = ((0, 0), (32, 32))
+
+
+def _lit(image) -> np.ndarray:
+    """Mask of the pixels drawn onto the black canvas."""
+    return (_qimage_to_array(image)[..., :3] > 0).any(axis=-1)
+
+
+def _circle(style=None, **kwargs):
+    # a circle of diameter 60 display pixels, centered at (60, 60)
+    return render.draw_picks(
+        _fresh_canvas(),
+        FOV_32,
+        "Circle",
+        [(16, 16)],
+        pick_size=16,
+        style=style,
+        **kwargs,
+    )
+
+
+class TestOverlayStyle:
+    def test_default_style_draws_as_before(self):
+        # no style and the default style draw the same yellow outline
+        np.testing.assert_array_equal(
+            _qimage_to_array(_circle()),
+            _qimage_to_array(_circle(render.OverlayStyle())),
+        )
+        red = _qimage_to_array(_circle(color=QtGui.QColor("red")))
+        assert red[..., 2].max() == 255  # BGRA: red channel
+        assert red[..., 1].max() == 0
+
+    def test_color_argument_overrides_style_color(self):
+        style = render.OverlayStyle(color="blue", line_width=3)
+        np.testing.assert_array_equal(
+            _qimage_to_array(_circle(style, color="red")),
+            _qimage_to_array(_circle(render.OverlayStyle("red", "Solid", 3))),
+        )
+
+    def test_wider_lines_cover_more_pixels(self):
+        thin = _lit(_circle()).sum()
+        wide = _lit(_circle(render.OverlayStyle(line_width=4))).sum()
+        assert wide > 2.5 * thin
+
+    @pytest.mark.parametrize("line_style", ["Dashed", "Dotted", "Dash-dot"])
+    def test_patterned_lines_leave_gaps(self, line_style):
+        solid = _lit(_circle()).sum()
+        patterned = _lit(_circle(render.OverlayStyle(line_style=line_style)))
+        assert 0 < patterned.sum() < 0.9 * solid
+
+    def test_opacity_blends_lines_with_the_image(self):
+        pixels = _qimage_to_array(_circle(render.OverlayStyle(opacity=0.5)))
+        assert pixels[..., 2].max() == pytest.approx(128, abs=2)
+
+    @pytest.mark.parametrize("shape", ["Circle", "Square"])
+    def test_fill_opacity_fills_closed_shapes(self, shape):
+        def center(style):
+            out = render.draw_picks(
+                _fresh_canvas(),
+                FOV_32,
+                shape,
+                [(16, 16)],
+                pick_size=16,
+                style=style,
+            )
+            return _qimage_to_array(out)[60, 60, :3]
+
+        assert not center(None).any()  # hollow by default
+        filled = center(render.OverlayStyle(fill_opacity=0.5))
+        assert filled[2] == pytest.approx(128, abs=2)  # half-bright red
+        assert filled[0] == 0  # yellow has no blue
+
+    def test_fill_of_rectangle_and_box(self):
+        style = render.OverlayStyle(fill_opacity=0.5)
+        for shape, pick, size in (
+            ("Rectangle", ((4, 16), (28, 16)), 8),
+            ("Box", ((8, 8), (24, 24)), None),
+        ):
+            out = render.draw_picks(
+                _fresh_canvas(), FOV_32, shape, [pick], size, style=style
+            )
+            # a point inside, off the rectangle's center line
+            assert _lit(out)[50, 45], shape
+
+    def test_rectangle_center_line_is_optional(self):
+        def center(style):
+            out = render.draw_picks(
+                _fresh_canvas(),
+                FOV_32,
+                "Rectangle",
+                [((4, 16), (28, 16))],
+                8,
+                style=style,
+            )
+            return _lit(out)[60, 60]  # on the center line
+
+        assert center(None)  # shown by default
+        assert not center(render.OverlayStyle(center_line=False))
+
+    def test_only_closed_polygons_are_filled(self):
+        style = render.OverlayStyle(fill_opacity=0.5)
+        triangle = [(4, 4), (28, 4), (16, 28)]
+
+        def inside(pick):
+            out = render.draw_picks(
+                _fresh_canvas(), FOV_32, "Polygon", [pick], 1, style=style
+            )
+            return _lit(out)[45, 60]  # the centroid (16, 12)
+
+        assert not inside(triangle)  # still being drawn
+        assert inside(triangle + [triangle[0]])
+
+    def test_brush_is_filled_by_default_and_can_be_hollow(self):
+        pick = [[(8.0, [(4.0, 16.0), (28.0, 16.0)])]]
+
+        def center(style):
+            out = render.draw_picks(
+                _fresh_canvas(), FOV_32, "Brush", pick, None, style=style
+            )
+            return _qimage_to_array(out)[60, 60, 2]
+
+        assert center(None) == pytest.approx(render.BRUSH_FILL_ALPHA, abs=2)
+        assert center(render.OverlayStyle(fill_opacity=0)) == 0
+        assert center(render.OverlayStyle(fill_opacity=1)) == 255
+
+    def test_font_size_scales_the_annotations(self):
+        def lit(font_size):
+            style = render.OverlayStyle(font_size=font_size)
+            return _lit(_circle(style, annotate_picks=True)).sum()
+
+        outline = _lit(_circle()).sum()
+        assert lit(40) - outline > 4 * (lit(10) - outline)
+
+    def test_draw_points_patterns_lines_but_not_crosses(self):
+        points = [(4, 16), (28, 16)]  # crosses at x = 15 and 105
+
+        def draw(style):
+            out = render.draw_points(
+                _fresh_canvas(),
+                FOV_32,
+                points,
+                style=style,
+            )
+            return _lit(out)
+
+        solid = draw(None)
+        dashed = draw(render.OverlayStyle(line_style="Dashed"))
+        assert solid[60, 30:90].all()
+        assert 0 < dashed[60, 30:90].sum() < 60
+        # the vertical arm of a cross stays solid
+        assert dashed[51:70, 15].all()
+
+    def test_draw_points_font_size(self):
+        def lit(font_size):
+            out = render.draw_points(
+                _fresh_canvas(),
+                FOV_32,
+                [(4, 4), (8, 4)],
+                style=render.OverlayStyle(font_size=font_size),
+            )
+            return _lit(out).sum()
+
+        assert lit(30) > lit(10)
+        default = render.draw_points(_fresh_canvas(), FOV_32, [(4, 4), (8, 4)])
+        assert _lit(default).sum() == lit(20)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"line_style": "Wavy"},
+            {"line_width": 0},
+            {"opacity": 1.5},
+            {"fill_opacity": -0.1},
+            {"font_size": 0},
+        ],
+    )
+    def test_invalid_values_raise(self, kwargs):
+        with pytest.raises(ValueError):
+            render.OverlayStyle(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -2079,16 +2524,114 @@ class TestAnimationSequence:
         assert np.allclose(viewports[1], ((4.0, 4.0), (28.0, 28.0)))
         assert np.allclose(viewports[-1], vp2)
 
-    def test_normalize_legacy_positions(self):
-        """Legacy Euler positions are converted with a deprecation
-        warning and match rotation_matrix."""
+    @staticmethod
+    def _velocities(rotations, fps):
+        """World-frame angular velocity (rad/s) between frames."""
+        return (
+            np.array(
+                [
+                    (rotations[i + 1] * rotations[i].inv()).as_rotvec()
+                    for i in range(len(rotations) - 1)
+                ]
+            )
+            * fps
+        )
+
+    def _turning_sequence(self, fps, transition):
+        """Three segments whose directions change at each checkpoint,
+        the last one spinning more than a full turn."""
+        segments = [
+            np.radians([0.0, 0.0, 90.0]),
+            np.radians([0.0, 50.0, 80.0]),
+            np.radians([60.0, 20.0, 420.0]),
+        ]
+        checkpoints = [Rotation.identity()]
+        for segment in segments:
+            checkpoints.append(Rotation.from_rotvec(segment) * checkpoints[-1])
+        rotations, _ = render._animation_sequence(
+            [(R, FULL_VIEWPORT) for R in checkpoints],
+            [1.0, 1.0, 2.0],
+            fps,
+            segment_rotations=segments,
+            transition=transition,
+        )
+        return rotations, checkpoints
+
+    @pytest.mark.parametrize("transition", ["smooth", "ease"])
+    def test_eased_transitions_hit_checkpoints(self, transition):
+        """Eased paths pass exactly through every checkpoint, start and
+        end at rest and keep the requested full turn."""
+        fps = 120
+        rotations, checkpoints = self._turning_sequence(fps, transition)
+        for frame, R in zip((0, fps, 2 * fps, -1), checkpoints):
+            assert (rotations[frame] * R.inv()).magnitude() == pytest.approx(
+                0.0, abs=1e-9
+            )
+        speeds = np.linalg.norm(self._velocities(rotations, fps), axis=1)
+        assert speeds[0] < 0.05 * speeds.max()
+        assert speeds[-1] < 0.05 * speeds.max()
+        assert np.degrees(speeds.sum() / fps) > 560
+
+    def test_smooth_velocity_is_continuous(self):
+        """Unlike constant speed, the smooth path has no velocity jump
+        at the intermediate checkpoints: the largest frame-to-frame
+        change in velocity shrinks with the frame rate."""
+
+        def max_jump(fps, transition):
+            rotations, _ = self._turning_sequence(fps, transition)
+            velocities = self._velocities(rotations, fps)
+            return np.linalg.norm(np.diff(velocities, axis=0), axis=1).max()
+
+        assert max_jump(960, "smooth") < 0.3 * max_jump(240, "smooth")
+        # the constant-speed path jumps by the same amount at any rate
+        assert max_jump(960, "linear") == pytest.approx(
+            max_jump(240, "linear"), rel=0.05
+        )
+        assert max_jump(960, "smooth") < 0.05 * max_jump(960, "linear")
+
+    def test_ease_rests_at_every_checkpoint(self):
+        fps = 120
+        rotations, _ = self._turning_sequence(fps, "ease")
+        speeds = np.linalg.norm(self._velocities(rotations, fps), axis=1)
+        for frame in (fps, 2 * fps):
+            assert speeds[frame] < 0.05 * speeds.max()
+
+    def test_smooth_rests_before_a_stay(self):
+        """The motion comes to rest at a checkpoint followed by a stay
+        segment instead of overshooting and coming back."""
+        R1 = Rotation.identity()
+        R2 = Rotation.from_rotvec([0.0, 0.0, np.pi / 2])
+        fps = 100
+        rotations, _ = render._animation_sequence(
+            [(R1, FULL_VIEWPORT), (R2, FULL_VIEWPORT), (R2, FULL_VIEWPORT)],
+            [1.0, 1.0],
+            fps,
+            transition="smooth",
+        )
+        for R in rotations[fps:]:
+            assert (R * R2.inv()).magnitude() == pytest.approx(0.0, abs=1e-9)
+        angles = [R.magnitude() for R in rotations[: fps + 1]]
+        assert np.all(np.diff(angles) >= -1e-12)
+
+    def test_smooth_viewport_zooms_geometrically(self):
+        """Eased viewports interpolate the size logarithmically: halfway
+        through a 4x zoom the view is 2x zoomed, centered in between."""
+        R = Rotation.identity()
+        vp1 = ((0.0, 0.0), (32.0, 32.0))
+        vp2 = ((8.0, 8.0), (16.0, 16.0))
+        _, viewports = render._animation_sequence(
+            [(R, vp1), (R, vp2)], [1.0], fps=3, transition="smooth"
+        )
+        assert np.allclose(viewports[0], vp1)
+        assert np.allclose(viewports[1], ((6.0, 6.0), (22.0, 22.0)))
+        assert np.allclose(viewports[-1], vp2)
+
+    def test_normalize_legacy_positions_raise(self):
+        """Legacy Euler positions were removed in v1.0.0; the error
+        names the replacement."""
         legacy = [(0.1, 0.2, 0.3, FULL_VIEWPORT)]
-        with pytest.warns(DeprecationWarning):
-            normalized = render._normalize_animation_positions(legacy)
-        R, vp = normalized[0]
-        expected = render.rotation_matrix(0.1, 0.2, 0.3)
-        assert (R * expected.inv()).magnitude() == pytest.approx(0.0, abs=1e-9)
-        assert vp == FULL_VIEWPORT
+        with pytest.raises(ValueError, match="rotation_matrix"):
+            render._normalize_animation_positions(legacy)
 
     def test_normalize_invalid_position_raises(self):
         with pytest.raises(ValueError):
@@ -2096,31 +2639,6 @@ class TestAnimationSequence:
 
 
 class TestBuildAnimation:
-    def test_smoke_two_frames_legacy_euler(self, locs_3d, info, tmp_path):
-        """A 2-frame animation from legacy Euler positions writes both
-        an .mp4 and the sidecar .yaml (deprecated input format)."""
-        out_path = tmp_path / "anim.mp4"
-        positions = [
-            (0.0, 0.0, 0.0, FULL_VIEWPORT),
-            (0.1, 0.0, 0.0, FULL_VIEWPORT),
-        ]
-        with pytest.warns(DeprecationWarning):
-            render.build_animation(
-                str(out_path),
-                locs_3d,
-                info,
-                positions=positions,
-                durations=[1.0],
-                disp_px_size=PIXELSIZE,
-                image_size=(64, 64),
-                fps=2,
-            )
-        assert out_path.exists()
-        assert out_path.stat().st_size > 0
-        yaml_path = out_path.with_suffix(".yaml")
-        assert yaml_path.exists()
-        assert yaml_path.stat().st_size > 0
-
     def test_smoke_quaternions_with_turns(self, locs_3d, info, tmp_path):
         """An animation from scipy Rotations with a multi-turn segment
         writes both an .mp4 and the sidecar .yaml."""
@@ -2146,6 +2664,127 @@ class TestBuildAnimation:
         assert yaml_path.exists()
         assert yaml_path.stat().st_size > 0
 
+    def test_reports_progress_and_completion(self, locs_3d, info, tmp_path):
+        out_path = tmp_path / "anim.mp4"
+        positions = [
+            (Rotation.identity(), FULL_VIEWPORT),
+            (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+        ]
+        # regression: a tracker object (e.g. a ProgressDialog) used to fail
+        # an assertion that demanded a callable
+        tracker = RecordingProgress()
+        completed = render.build_animation(
+            str(out_path),
+            locs_3d,
+            info,
+            positions=positions,
+            durations=[1.0],
+            disp_px_size=PIXELSIZE,
+            image_size=(64, 64),
+            fps=3,
+            progress=tracker,
+        )
+        assert completed is True
+        assert_phases_complete(tracker, ["Building animation"])
+        # the frames rendered so far, counted after each frame
+        assert tracker.phases[0]["maximum"] == 3
+        assert tracker.phases[0]["values"] == [0, 1, 2, 3]
+        assert tracker.phases[0]["unit"] == "frame"
+
+    def test_progress_none_is_silent_and_console_works(
+        self, locs_3d, info, tmp_path, capsys
+    ):
+        kwargs = dict(
+            positions=[
+                (Rotation.identity(), FULL_VIEWPORT),
+                (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+            ],
+            durations=[1.0],
+            disp_px_size=PIXELSIZE,
+            image_size=(64, 64),
+            fps=2,
+        )
+        out_path = str(tmp_path / "anim.mp4")
+        render.build_animation(out_path, locs_3d, info, **kwargs)
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
+        render.build_animation(
+            out_path, locs_3d, info, progress="console", **kwargs
+        )
+        assert "Building animation" in capsys.readouterr().err
+
+    def test_canceled_tracker_leaves_no_partial_output(
+        self, locs_3d, info, tmp_path
+    ):
+        """A GUI tracker raising ``OperationCanceled`` part-way removes the
+        incomplete video, and the cancellation propagates."""
+        out_path = tmp_path / "anim.mp4"
+        with pytest.raises(lib.OperationCanceled):
+            render.build_animation(
+                str(out_path),
+                locs_3d,
+                info,
+                positions=[
+                    (Rotation.identity(), FULL_VIEWPORT),
+                    (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+                ],
+                durations=[2.0],
+                disp_px_size=PIXELSIZE,
+                image_size=(64, 64),
+                fps=5,
+                progress=CancelingProgress(after=3),
+            )
+        assert not out_path.exists()
+        assert not out_path.with_suffix(".yaml").exists()
+
+    def test_cancel_leaves_no_partial_output(self, locs_3d, info, tmp_path):
+        """A build canceled part-way removes the incomplete video and
+        never writes the sidecar, and reports that it did not finish."""
+        out_path = tmp_path / "anim.mp4"
+        positions = [
+            (Rotation.identity(), FULL_VIEWPORT),
+            (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+        ]
+        tracker = RecordingProgress()
+        completed = render.build_animation(
+            str(out_path),
+            locs_3d,
+            info,
+            positions=positions,
+            durations=[2.0],
+            disp_px_size=PIXELSIZE,
+            image_size=(64, 64),
+            fps=5,
+            progress=tracker,
+            cancel=lambda: len(tracker.phases[0]["values"]) >= 3,
+        )
+        assert completed is False
+        assert tracker.phases[0]["values"][-1] < 10  # stopped early
+        assert not out_path.exists()
+        assert not out_path.with_suffix(".yaml").exists()
+
+    def test_transition_saved_and_validated(self, locs_3d, info, tmp_path):
+        out_path = tmp_path / "anim.mp4"
+        kwargs = dict(
+            positions=[
+                (Rotation.identity(), FULL_VIEWPORT),
+                (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+            ],
+            durations=[1.0],
+            disp_px_size=PIXELSIZE,
+            image_size=(64, 64),
+            fps=2,
+        )
+        with pytest.raises(AssertionError, match="transition"):
+            render.build_animation(
+                str(out_path), locs_3d, info, transition="cubic", **kwargs
+            )
+        render.build_animation(
+            str(out_path), locs_3d, info, transition="smooth", **kwargs
+        )
+        settings = io.load_info(str(out_path.with_suffix(".yaml")))[0]
+        assert settings["Transition"] == "smooth"
+
 
 # ---------------------------------------------------------------------------
 # Masking
@@ -2158,16 +2797,1530 @@ class TestMasking:
         mask, _ = masking.mask_image(image, method=method)
         assert mask.shape == image.shape
         assert mask.dtype == bool
-        assert (
-            mask.sum() > 0
-        ), f"Method {method!r} produced an empty mask on the test image"
+        assert mask.sum() > 0, (
+            f"Method {method!r} produced an empty mask on the test image"
+        )
 
     def test_mask_locs_partitions_input(self, locs, info, image):
         mask, _ = masking.mask_image(image, method="otsu")
-        locs_in, locs_out = masking.mask_locs(locs, info, mask)
+        locs_in, _, locs_out, _ = masking.mask_locs(locs, info, mask=mask)
         assert len(locs_in) + len(locs_out) == len(locs)
         # in / out are disjoint
         assert set(locs_in.index).isdisjoint(set(locs_out.index))
         # both partitions only contain valid loc indices
         all_idx = set(locs_in.index) | set(locs_out.index)
         assert all_idx == set(locs.index)
+
+    def test_mask_locs_records_the_areas(self):
+        # the left half of a 10 x 4 um field of view
+        info = [{"Width": 100, "Height": 40, "Pixelsize": 100.0}]
+        locs = pd.DataFrame(
+            {
+                "frame": np.arange(2, dtype=np.uint32),
+                "x": np.array([1000.0, 9000.0], dtype=np.float32),
+                "y": np.array([2000.0, 2000.0], dtype=np.float32),
+            }
+        )
+        mask = np.zeros((4, 10), dtype=bool)
+        mask[:, :5] = True
+        locs_in, info_in, locs_out, info_out = masking.mask_locs(
+            locs, info, mask=mask, mask_info={"Blur (nm)": 50.0}
+        )
+        assert locs_in["x"].tolist() == [1000.0]
+        assert locs_out["x"].tolist() == [9000.0]
+        assert info_in[:-1] == info and info_out[:-1] == info
+        assert info_in[-1]["Step"] == "Mask in"
+        assert info_out[-1]["Step"] == "Mask out"
+        assert info_in[-1]["Blur (nm)"] == info_out[-1]["Blur (nm)"] == 50.0
+        assert info_in[-1]["Area (um^2)"] == pytest.approx(20.0)
+        assert info_out[-1]["Area (um^2)"] == pytest.approx(20.0)
+        # the area of picked localizations is the total
+        picked = info + [{"Area (um^2)": 30.0}]
+        *_, info_out = masking.mask_locs(locs, picked, mask=mask)
+        assert info_out[-1]["Area (um^2)"] == pytest.approx(10.0)
+
+    def test_mask_locs_beyond_the_mask_are_outside(self):
+        """Localizations of a larger field of view (e.g., another
+        channel) than the mask spans are outside it rather than
+        indexing past the mask."""
+        info = [{"Width": 200, "Height": 40, "Pixelsize": 100.0}]
+        locs = pd.DataFrame(
+            {
+                "frame": np.arange(2, dtype=np.uint32),
+                "x": np.array([1000.0, 15000.0], dtype=np.float32),
+                "y": np.array([2000.0, 2000.0], dtype=np.float32),
+            }
+        )
+        mask = np.ones((4, 10), dtype=bool)
+        locs_in, _, locs_out, _ = masking.mask_locs(
+            locs, info, mask=mask, field_of_view=(10000.0, 4000.0)
+        )
+        assert locs_in["x"].tolist() == [1000.0]
+        assert locs_out["x"].tolist() == [15000.0]
+
+
+def _cells() -> np.ndarray:
+    """A mask of a 6 x 6 cell with a 2 x 2 hole, a 2 x 2 cell and a
+    speck of two pixels touching at a corner."""
+    mask = np.zeros((20, 20), dtype=bool)
+    mask[2:8, 2:8] = True
+    mask[4:6, 4:6] = False
+    mask[12:14, 12:14] = True
+    mask[15, 15] = mask[16, 16] = True
+    return mask
+
+
+class TestMaskMorphology:
+    def test_components_are_labeled_largest_first(self):
+        labels, sizes = masking.label_components(_cells())
+        np.testing.assert_array_equal(sizes, [32, 4, 2])
+        assert labels[2, 2] == 1 and labels[12, 12] == 2
+        # touching at a corner is one region
+        assert labels[15, 15] == labels[16, 16] == 3
+        assert labels[0, 0] == 0
+        labels, sizes = masking.label_components(np.zeros((3, 3)))
+        assert not labels.any() and not len(sizes)
+
+    def test_keep_components(self):
+        mask = _cells()
+        largest = masking.keep_components(mask, n_largest=1)
+        assert largest.sum() == 32 and largest[2, 2]
+        # 4 pixels of 100 nm: 40,000 nm^2
+        no_specks = masking.keep_components(
+            mask, min_area=40_000.0, pixel_size=100.0
+        )
+        assert no_specks.sum() == 36 and not no_specks[15, 15]
+        np.testing.assert_array_equal(masking.keep_components(mask), mask)
+        assert not masking.keep_components(mask, n_largest=0).any()
+        with pytest.raises(ValueError, match="min_area"):
+            masking.keep_components(mask, min_area=-1)
+
+    def test_fill_holes(self):
+        filled = masking.fill_holes(_cells())
+        assert filled.sum() == 36 + 4 + 2 and filled[4, 4]
+
+    def test_dilate_and_erode_alike_in_all_directions(self):
+        point = np.zeros((41, 41), dtype=bool)
+        point[20, 20] = True
+        # a disk of radius 10 pixels = 500 nm
+        disk = masking.dilate(point, 500.0, pixel_size=50.0)
+        assert disk.sum() == pytest.approx(np.pi * 10**2, rel=0.03)
+        assert disk[20, 30] and not disk[27, 28]  # 9.9 px
+        smaller = masking.erode(disk, 250.0, pixel_size=50.0)
+        assert smaller.sum() == pytest.approx(np.pi * 5**2, rel=0.1)
+        np.testing.assert_array_equal(masking.dilate(disk, 0.0), disk)
+        np.testing.assert_array_equal(masking.erode(disk, 0.0), disk)
+
+    def test_the_image_border_is_not_an_edge(self):
+        full = np.ones((5, 5), dtype=bool)
+        np.testing.assert_array_equal(masking.erode(full, 2.0), full)
+        assert not masking.dilate(np.zeros((5, 5)), 2.0).any()
+
+    @pytest.mark.parametrize("function", ["erode", "dilate"])
+    def test_invalid_distance(self, function):
+        with pytest.raises(ValueError, match="distance"):
+            getattr(masking, function)(_cells(), -1.0)
+        with pytest.raises(ValueError, match="pixel_size"):
+            getattr(masking, function)(_cells(), 1.0, pixel_size=0)
+
+
+def _polygon_area(pick) -> float:
+    """Area of a polygon pick."""
+    X, Y = lib.get_pick_polygon_corners(pick)
+    return lib.polygon_area(X, Y)
+
+
+def _annulus(n: int = 200) -> np.ndarray:
+    """A mask (n x n) of an annulus, radii 0.15 n and 0.4 n pixels."""
+    y, x = np.mgrid[0:n, 0:n] + 0.5 - n / 2
+    r2 = x**2 + y**2
+    return (r2 < (0.4 * n) ** 2) & (r2 > (0.15 * n) ** 2)
+
+
+class TestMaskToPolygons:
+    FOV = (2000.0, 2000.0)  # 100 nm pixels for _cells()
+
+    def test_rectangle(self):
+        mask = np.zeros((10, 10), dtype=bool)
+        mask[2:4, 1:4] = True
+        corners = [
+            (100.0, 200.0),
+            (400.0, 200.0),
+            (400.0, 400.0),
+            (100.0, 400.0),
+            (100.0, 200.0),
+        ]
+        for tolerance in (0.0, None):
+            picks = masking.mask_to_polygons(
+                mask, field_of_view=(1000.0, 1000.0), tolerance=tolerance
+            )
+            assert picks == [corners]
+
+    def test_regions_largest_first_with_holes_as_keyholes(self):
+        picks = masking.mask_to_polygons(
+            _cells(), field_of_view=self.FOV, tolerance=0
+        )
+        assert len(picks) == 3
+        areas = [_polygon_area(pick) for pick in picks]
+        np.testing.assert_allclose(areas, np.array([32, 4, 2]) * 100.0**2)
+        # the cell is one closed outline that runs around its hole
+        cell = picks[0]
+        assert cell[0] == cell[-1]
+        assert {(400.0, 400.0), (600.0, 600.0)} <= set(cell)
+        X, Y = lib.get_pick_polygon_corners(cell)
+        inside = lib.check_if_in_polygon(
+            np.array([300.0, 500.0, 750.0]),
+            np.array([300.0, 500.0, 500.0]),
+            np.array(X),
+            np.array(Y),
+        )
+        np.testing.assert_array_equal(inside, [True, False, True])
+        # pixels touching at a corner share one outline
+        assert len(picks[2]) == 9
+
+    def test_exact_outline_holds_the_masked_localizations(self):
+        mask = _annulus()
+        mask[[10, 11, 12], [10, 11, 12]] = True  # a diagonal speck
+        mask[95:105, 30:32] = False  # a gap: a second hole
+        fov = (10_000.0, 10_000.0)
+        info = [{"Pixelsize": 100.0, "Width": 100, "Height": 100}]
+        rng = np.random.default_rng(0)
+        x, y = rng.uniform(0, 1e4, size=(2, 50_000))
+        locs = pd.DataFrame({"frame": 0, "x": x, "y": y})
+        masked = masking.mask_locs(locs, info, mask=mask, field_of_view=fov)
+        picks = masking.mask_to_polygons(mask, field_of_view=fov, tolerance=0)
+        picked = postprocess.picked_locs(
+            locs, info, picks=picks, pick_shape="Polygon", add_group=False
+        )
+        np.testing.assert_array_equal(
+            np.sort(pd.concat(picked)["x"]), np.sort(masked[0]["x"])
+        )
+        np.testing.assert_allclose(
+            sum(_polygon_area(pick) for pick in picks), mask.sum() * 50.0**2
+        )
+
+    def test_simplified_outline(self):
+        mask = _annulus()
+        (exact,) = masking.mask_to_polygons(
+            mask, field_of_view=(10_000.0, 10_000.0), tolerance=0
+        )
+        (smooth,) = masking.mask_to_polygons(
+            mask, field_of_view=(10_000.0, 10_000.0)
+        )
+        assert len(smooth) < len(exact) / 4
+        assert _polygon_area(smooth) == pytest.approx(
+            _polygon_area(exact), rel=0.01
+        )
+        # the removed corners lie within a pixel (50 nm) of the outline
+        X, Y = (np.array(c) for c in lib.get_pick_polygon_corners(smooth))
+        corners = np.array(exact)
+        distances = np.full(len(corners), np.inf)
+        for k in range(len(X) - 1):
+            distances = np.minimum(
+                distances,
+                np.sqrt(
+                    [
+                        lib._point_segment_distance_sq(
+                            x, y, X[k], Y[k], X[k + 1], Y[k + 1]
+                        )
+                        for x, y in corners
+                    ]
+                ),
+            )
+        assert distances.max() <= 50.0 + 1e-9
+
+    def test_holes_joined_to_holes(self):
+        mask = np.ones((60, 60), dtype=bool)
+        mask[5:55:4, 5:55:4] = False  # 169 holes of one pixel
+        picks = masking.mask_to_polygons(
+            mask, field_of_view=(60.0, 60.0), tolerance=0
+        )
+        assert len(picks) == 1
+        assert _polygon_area(picks[0]) == pytest.approx(60 * 60 - 169)
+        X, Y = lib.get_pick_polygon_corners(picks[0])
+        y, x = np.mgrid[0:60, 0:60] + 0.5
+        inside = lib.check_if_in_polygon(
+            x.ravel(), y.ravel(), np.array(X), np.array(Y)
+        )
+        np.testing.assert_array_equal(inside, mask.ravel())
+
+    def test_spatial_statistics_in_a_mask_with_a_hole(self):
+        mask = _annulus()
+        fov = (10_000.0, 10_000.0)
+        info = [{"Pixelsize": 100.0, "Width": 100, "Height": 100}]
+        rng = np.random.default_rng(1)
+        rows, columns = np.nonzero(mask)
+        k = rng.integers(len(rows), size=8000)
+        molecules = pd.DataFrame(
+            {
+                "frame": 0,
+                "x": (columns[k] + rng.uniform(size=8000)) * 50.0,
+                "y": (rows[k] + rng.uniform(size=8000)) * 50.0,
+                "n_events": 1,
+            }
+        )
+        picks = masking.mask_to_polygons(mask, field_of_view=fov)
+        kwargs = dict(picks=picks, pick_shape="Polygon", r_max=600, steps=6)
+        corrected = postprocess.ripley_h(
+            molecules, info, n_simulations=0, **kwargs
+        )
+        raw = postprocess.ripley_h(
+            molecules, info, n_simulations=0, edge_correction=False, **kwargs
+        )
+        assert np.abs(corrected["h_mean"]).max() < 5  # nm
+        assert raw["h_mean"][-1] < -20
+
+    def test_empty_and_invalid(self):
+        empty = np.zeros((5, 5), dtype=bool)
+        assert masking.mask_to_polygons(empty, field_of_view=(5, 5)) == []
+        with pytest.raises(ValueError, match="2D"):
+            masking.mask_to_polygons(np.ones((2, 2, 2)), field_of_view=(5, 5))
+        with pytest.raises(ValueError, match="field_of_view"):
+            masking.mask_to_polygons(_cells(), field_of_view=(0, 5))
+        with pytest.raises(ValueError, match="tolerance"):
+            masking.mask_to_polygons(
+                _cells(), field_of_view=(5, 5), tolerance=-1
+            )
+
+
+# ---------------------------------------------------------------------------
+# Rendering purity: inputs are never mutated, repeat calls are identical
+# ---------------------------------------------------------------------------
+
+
+PURITY_ANG = (0.35, -0.6, 0.8)
+
+
+def _column_snapshot(df):
+    return {name: df[name].to_numpy().copy() for name in df.columns}
+
+
+def _assert_columns_unchanged(df, snapshot):
+    for name, before in snapshot.items():
+        np.testing.assert_array_equal(
+            df[name].to_numpy(),
+            before,
+            err_msg=f"rendering mutated input column {name!r}",
+        )
+
+
+class TestRenderPurity:
+    """Rendering must never mutate its inputs, so calling it twice with
+    the same data gives bit-identical images.
+
+    Before Picasso 1.0, ``_render_setup3d(_anisotropic)`` divided z by
+    the camera pixel size in place, so this held for the 3D histogram
+    renderers only if every caller defensively copied its z array.
+    """
+
+    @pytest.mark.parametrize("blur_method", [None] + BLUR_METHODS)
+    def test_render_2d(self, locs, info, blur_method):
+        snapshot = _column_snapshot(locs)
+        kwargs = dict(
+            disp_px_size=PIXELSIZE / 10,
+            viewport=FULL_VIEWPORT,
+            blur_method=blur_method,
+        )
+        n1, image1 = render.render(locs, info, **kwargs)
+        n2, image2 = render.render(locs, info, **kwargs)
+        _assert_columns_unchanged(locs, snapshot)
+        assert n1 == n2
+        np.testing.assert_array_equal(image1, image2)
+
+    @pytest.mark.parametrize("blur_method", [None] + BLUR_METHODS)
+    def test_render_rotated(self, locs_3d, info, blur_method):
+        snapshot = _column_snapshot(locs_3d)
+        kwargs = dict(
+            disp_px_size=PIXELSIZE / 10,
+            viewport=FULL_VIEWPORT,
+            blur_method=blur_method,
+            ang=PURITY_ANG,
+        )
+        n1, image1 = render.render(locs_3d, info, **kwargs)
+        n2, image2 = render.render(locs_3d, info, **kwargs)
+        _assert_columns_unchanged(locs_3d, snapshot)
+        assert n1 == n2
+        np.testing.assert_array_equal(image1, image2)
+
+    def test_render_hist3d(self, locs_3d):
+        x = locs_3d["x"].to_numpy()
+        y = locs_3d["y"].to_numpy()
+        z = locs_3d["z"].to_numpy()
+        before = (x.copy(), y.copy(), z.copy())
+        args = (10 / PIXELSIZE, 0, 0, FOV_NM, FOV_NM, -100.0, 100.0)
+        n1, image1 = render.render_hist3d(x, y, z, *args)
+        n2, image2 = render.render_hist3d(x, y, z, *args)
+        for arr, orig in zip((x, y, z), before):
+            np.testing.assert_array_equal(arr, orig)
+        assert n1 == n2
+        np.testing.assert_array_equal(image1, image2)
+
+    def test_render_hist3d_anisotropic(self, locs_3d):
+        x = locs_3d["x"].to_numpy()
+        y = locs_3d["y"].to_numpy()
+        z = locs_3d["z"].to_numpy()
+        before = (x.copy(), y.copy(), z.copy())
+        oversampling = (10 / PIXELSIZE, 10 / PIXELSIZE, 5 / PIXELSIZE)
+        args = (*oversampling, 0, 0, FOV_NM, FOV_NM, -100.0, 100.0)
+        n1, image1 = render.render_hist3d_anisotropic(x, y, z, *args)
+        n2, image2 = render.render_hist3d_anisotropic(x, y, z, *args)
+        for arr, orig in zip((x, y, z), before):
+            np.testing.assert_array_equal(arr, orig)
+        assert n1 == n2
+        np.testing.assert_array_equal(image1, image2)
+
+
+# ---------------------------------------------------------------------------
+# Parallel channel rendering
+# ---------------------------------------------------------------------------
+
+
+class TestParallelChannels:
+    """Chunked parallel rendering must match the sequential result,
+    stay deterministic, and respect the user's render CPU budget."""
+
+    CHANNEL_COLORS = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+
+    def _force_budget(self, monkeypatch, n):
+        monkeypatch.setattr(
+            lib.io,
+            "load_user_settings",
+            lambda: {"Render": {"cpu_utilization": 0.9, "max_workers": n}},
+        )
+
+    def _scene_kwargs(self, rotated, blur="gaussian"):
+        return dict(
+            disp_px_size=PIXELSIZE / 10,
+            colors=self.CHANNEL_COLORS,
+            viewport=FULL_VIEWPORT,
+            blur_method=blur,
+            min_blur_width=0.0,
+            ang=PURITY_ANG if rotated else None,
+            contrast=(0.0, 5.0),
+        )
+
+    @pytest.mark.parametrize("blur", ["gaussian", "smooth"])
+    @pytest.mark.parametrize("rotated", [False, True])
+    def test_parallel_matches_sequential(
+        self, locs, locs_3d, info, monkeypatch, rotated, blur
+    ):
+        # tiny chunk floor so the small fixture actually chunks
+        monkeypatch.setattr(render.splat, "_MIN_CHUNK_LOCS", 50)
+        source = locs_3d if rotated else locs
+        channels = [source.iloc[i::3] for i in range(3)]
+        kwargs = self._scene_kwargs(rotated, blur)
+        self._force_budget(monkeypatch, 1)
+        n_seq, rgb_seq, _, raw_seq = render._render_multi_channel(
+            channels, [info] * 3, **kwargs
+        )
+        self._force_budget(monkeypatch, 3)
+        n_par, rgb_par, _, raw_par = render._render_multi_channel(
+            channels, [info] * 3, **kwargs
+        )
+        assert n_seq == n_par
+        # chunk summing reorders float additions: equal to tolerance,
+        # not bit-exact
+        np.testing.assert_allclose(raw_par, raw_seq, rtol=1e-5, atol=1e-6)
+        diff = np.abs(rgb_par.astype(np.int16) - rgb_seq.astype(np.int16))
+        assert diff.max() <= 1
+
+    def test_parallel_is_deterministic(self, locs, info, monkeypatch):
+        monkeypatch.setattr(render.splat, "_MIN_CHUNK_LOCS", 50)
+        self._force_budget(monkeypatch, 3)
+        channels = [locs.iloc[i::3] for i in range(3)]
+
+        def run():
+            return render._render_multi_channel(
+                channels, [info] * 3, **self._scene_kwargs(rotated=False)
+            )
+
+        _, rgb1, _, raw1 = run()
+        _, rgb2, _, raw2 = run()
+        np.testing.assert_array_equal(raw1, raw2)
+        np.testing.assert_array_equal(rgb1, rgb2)
+
+    def test_small_single_channel_parses_settings_at_most_once(
+        self, locs, info, monkeypatch
+    ):
+        # backend selection reads the settings through an mtime cache;
+        # the CPU pool itself is not consulted for a small channel
+        calls = []
+
+        def counting():
+            calls.append(1)
+            return {"Render": {"gpu": {"enabled": "off"}}}
+
+        monkeypatch.setattr(lib.io, "load_user_settings", counting)
+        for _ in range(3):
+            ((n, image),) = render._render_channels(
+                [locs],
+                [info],
+                disp_px_size=PIXELSIZE / 10,
+                viewport=FULL_VIEWPORT,
+                blur_method="gaussian",
+                min_blur_width=0.0,
+                ang=None,
+            )
+            assert n > 0
+        assert len(calls) <= 1
+
+    def test_convolve_never_chunks_but_gaussian_does(
+        self, locs, info, monkeypatch
+    ):
+        monkeypatch.setattr(render.splat, "_MIN_CHUNK_LOCS", 10)
+        self._force_budget(monkeypatch, 4)
+        calls = []
+        original = render._render_arrays
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        # patch where CpuBackend looks the name up (splat's global)
+        monkeypatch.setattr(render.splat, "_render_arrays", counting)
+        channels = [locs.iloc[i::2] for i in range(2)]
+        common = dict(
+            disp_px_size=PIXELSIZE / 10,
+            viewport=FULL_VIEWPORT,
+            min_blur_width=0.0,
+            ang=None,
+        )
+        render._render_channels(
+            channels, [info] * 2, blur_method="convolve", **common
+        )
+        assert len(calls) == 2  # one render per channel, no chunking
+        calls.clear()
+        render._render_channels(
+            channels, [info] * 2, blur_method="gaussian", **common
+        )
+        assert len(calls) > 2  # per-loc blur chunks
+
+    def test_worker_budget_caps(self, monkeypatch):
+        self._force_budget(monkeypatch, 2)
+        assert render._render_worker_budget() == 2
+
+    def test_chunk_tasks_plan(self):
+        sizes = [1_000_000, 100_000]
+        tasks = render._chunk_tasks(sizes, budget=4)
+        by_channel = {}
+        for i, start, stop in tasks:
+            by_channel.setdefault(i, []).append((start, stop))
+        # the big channel splits, the small one stays whole
+        assert len(by_channel[0]) > 1
+        assert by_channel[1] == [(0, 100_000)]
+        # the chunks of each channel tile it exactly, in row order
+        for i, n in enumerate(sizes):
+            spans = by_channel[i]
+            assert spans[0][0] == 0 and spans[-1][1] == n
+            for (_, stop), (start, _) in zip(spans, spans[1:]):
+                assert stop == start
+        # every *split* chunk respects the minimum size; only a whole
+        # small channel may fall below it
+        assert all(
+            stop - start >= render._MIN_CHUNK_LOCS
+            or (start, stop) == (0, sizes[i])
+            for i, start, stop in tasks
+        )
+
+
+# ---------------------------------------------------------------------------
+# Splat backend seam
+# ---------------------------------------------------------------------------
+
+
+class TestSplatBackend:
+    """_render_channels extracts columns once and routes them through
+    the backend selected by backend._get_backend(); a failing non-CPU
+    backend falls back to the CPU reference without crashing."""
+
+    KWARGS = dict(
+        disp_px_size=PIXELSIZE / 10,
+        viewport=FULL_VIEWPORT,
+        blur_method="gaussian",
+        min_blur_width=0.0,
+        ang=None,
+    )
+
+    def _settings(self, monkeypatch, gpu):
+        monkeypatch.setattr(
+            lib.io, "load_user_settings", lambda: {"Render": {"gpu": gpu}}
+        )
+
+    def test_cpu_backend_when_gpu_is_off(self, monkeypatch):
+        self._settings(monkeypatch, {"enabled": "off"})
+        chosen = render.backend._get_backend()
+        assert isinstance(chosen, render.CpuBackend)
+        assert isinstance(chosen, render.SplatBackend)
+        assert chosen is render.backend._cpu_backend()
+        assert chosen is render.backend._get_backend()
+
+    def test_render_channels_routes_through_selected_backend(
+        self, locs, info, monkeypatch
+    ):
+        received = {}
+
+        class Fake(render.SplatBackend):
+            name = "fake"
+
+            def render_channels(self, columns, info_arg, **kwargs):
+                received["columns"] = columns
+                received["kwargs"] = kwargs
+                return render.backend._cpu_backend().render_channels(
+                    columns, info_arg, **kwargs
+                )
+
+        fake = Fake()
+        monkeypatch.setattr(render.scene, "_get_backend", lambda **kw: fake)
+        renderings = render._render_channels([locs], [info], **self.KWARGS)
+        assert len(renderings) == 1
+        # the seam passes extracted column arrays, not DataFrames
+        assert all(
+            isinstance(c, render._RenderColumns) for c in received["columns"]
+        )
+        assert received["kwargs"]["blur_method"] == "gaussian"
+
+    def test_failing_backend_falls_back_to_cpu(
+        self, locs, info, monkeypatch, caplog
+    ):
+        class Failing(render.SplatBackend):
+            name = "failing"
+
+            def render_channels(self, columns, info_arg, **kwargs):
+                raise render.SplatBackendError("no device")
+
+        failing = Failing()
+        monkeypatch.setattr(render.scene, "_get_backend", lambda **kw: failing)
+        with caplog.at_level(logging.WARNING, logger="picasso.render.scene"):
+            renderings = render._render_channels([locs], [info], **self.KWARGS)
+        ((n, image),) = renderings
+        n_ref, image_ref = render.render(locs, info, **self.KWARGS)
+        assert n == n_ref
+        np.testing.assert_array_equal(image, image_ref)
+        assert any("failing" in record.message for record in caplog.records)
+
+    def test_cpu_backend_has_no_resident_uploads(self, monkeypatch):
+        assert render.CpuBackend.persistent_uploads is False
+        assert render.backend._cpu_backend().persistent_uploads is False
+        # releasing is always safe, GPU backend or not
+        monkeypatch.setattr(render.backend, "_gpu_singleton", None)
+        render.backend.release_uploads()
+
+    def test_vram_budget_setting(self, monkeypatch):
+        default = lib.RENDER_VRAM_BUDGET_MB_DEFAULT * 2**20
+
+        def with_value(value):
+            settings = {"Render": {"gpu": {"vram_budget_mb": value}}}
+            monkeypatch.setattr(lib.io, "load_user_settings", lambda: settings)
+            return render.backend.vram_budget_bytes()
+
+        assert with_value(512) == 512 * 2**20
+        assert with_value(1.5) == int(1.5 * 2**20)
+        assert with_value(0) is None  # unlimited
+        assert with_value(-1) == default
+        assert with_value(True) == default
+        assert with_value("lots") == default
+        monkeypatch.setattr(lib.io, "load_user_settings", lambda: {})
+        assert render.backend.vram_budget_bytes() == default
+
+    def test_gpu_settings_parsing(self, monkeypatch):
+        default_budget = lib.RENDER_VRAM_BUDGET_MB_DEFAULT * 2**20
+
+        def parsed(gpu):
+            self._settings(monkeypatch, gpu)
+            return render.backend.gpu_settings()
+
+        assert parsed({}) == {
+            "enabled": "auto",
+            "adapter": "high-performance",
+            "vram_budget_bytes": default_budget,
+        }
+        assert parsed({"enabled": "ON"})["enabled"] == "on"
+        # YAML's bare on/off parse as booleans
+        assert parsed({"enabled": True})["enabled"] == "on"
+        assert parsed({"enabled": False})["enabled"] == "off"
+        assert parsed({"enabled": "maybe"})["enabled"] == "auto"
+        assert parsed({"adapter": " NVIDIA "})["adapter"] == "NVIDIA"
+        assert parsed({"adapter": ""})["adapter"] == "high-performance"
+        assert parsed({"vram_budget_mb": 0})["vram_budget_bytes"] is None
+        assert parsed("nonsense")["enabled"] == "auto"
+        monkeypatch.setattr(lib.io, "load_user_settings", lambda: {})
+        assert render.backend.gpu_settings()["enabled"] == "auto"
+
+    def test_selection_honors_enabled_and_size(self, monkeypatch):
+        class FakeGpu(render.SplatBackend):
+            name = "fake-gpu"
+            persistent_uploads = True
+
+            def render_channels(self, *args, **kwargs):
+                raise NotImplementedError
+
+        fake = FakeGpu()
+        requested = []
+
+        def fake_gpu_backend(adapter, warn):
+            requested.append((adapter, warn))
+            return fake
+
+        monkeypatch.setattr(render.backend, "_gpu_backend", fake_gpu_backend)
+        cpu = render.backend._cpu_backend()
+        # off: the GPU is never even probed
+        self._settings(monkeypatch, {"enabled": "off"})
+        assert render.backend._get_backend() is cpu
+        assert render.backend._get_backend(n_locs=10**7) is cpu
+        assert requested == []
+        # auto / on: the GPU for large requests, the CPU for tiny ones
+        self._settings(monkeypatch, {"enabled": "auto", "adapter": "Intel"})
+        assert render.backend._get_backend() is fake
+        assert render.backend._get_backend(n_locs=10**7) is fake
+        assert requested[-1] == ("Intel", False)
+        assert (
+            render.backend._get_backend(n_locs=lib.RENDER_GPU_MIN_LOCS - 1)
+            is cpu
+        )
+        self._settings(monkeypatch, {"enabled": "on"})
+        assert render.backend._get_backend() is fake
+        assert requested[-1] == ("high-performance", True)
+        # an unavailable GPU means the CPU
+        monkeypatch.setattr(
+            render.backend, "_gpu_backend", lambda adapter, warn: None
+        )
+        assert render.backend._get_backend() is cpu
+        assert render.backend.describe_active().startswith("CPU (")
+
+    def test_convolve_blur_is_the_global_precision(self, locs, info):
+        """'convolve' blurs with the caller's global precision, else with
+        the median precision of the rows rendered (not of those in
+        view), so the blur is the same at every zoom and rotation."""
+        zoomed = (
+            (8.0 * PIXELSIZE, 8.0 * PIXELSIZE),
+            (20.0 * PIXELSIZE, 20.0 * PIXELSIZE),
+        )
+        kwargs = dict(disp_px_size=PIXELSIZE / 4, blur_method="convolve")
+        n, default = render.render(locs, info, viewport=zoomed, **kwargs)
+        medians = (
+            float(np.median(locs["lpx"])),
+            float(np.median(locs["lpy"])),
+        )
+        _, explicit = render.render(
+            locs, info, viewport=zoomed, global_precision=medians, **kwargs
+        )
+        np.testing.assert_array_equal(default, explicit)
+        # an explicit blur (nm, far wider than the data's precision) is
+        # honored: wider blurs are flatter, and the intensity is
+        # conserved
+        half_px = (0.5 * PIXELSIZE, 0.5 * PIXELSIZE)
+        two_px = (2.0 * PIXELSIZE, 2.0 * PIXELSIZE)
+        _, narrow = render.render(
+            locs, info, viewport=zoomed, global_precision=half_px, **kwargs
+        )
+        _, wide = render.render(
+            locs, info, viewport=zoomed, global_precision=two_px, **kwargs
+        )
+        assert wide.max() < narrow.max() < default.max()
+        # a wider blur spills a little more intensity over the border
+        assert 0.9 * narrow.sum() < wide.sum() <= narrow.sum()
+        # the scene entry point takes one pair per channel
+        _, _, raw = render.render_scene(
+            [locs, locs],
+            [info, info],
+            viewport=zoomed,
+            global_precision=[half_px, two_px],
+            return_raw_image=True,
+            **kwargs,
+        )
+        np.testing.assert_array_equal(raw[0], narrow)
+        np.testing.assert_array_equal(raw[1], wide)
+
+    def test_rotated_renders_reach_the_gpu_sooner(
+        self, locs_3d, info, monkeypatch
+    ):
+        # a rotated 3D localization costs the CPU ~20x a 2D one, so the
+        # small-render cutoff counts it that many times
+        cpu = render.backend._cpu_backend()
+        served = []
+
+        class FakeGpu(render.SplatBackend):
+            name = "fake-gpu"
+
+            def render_channels(self, columns, info_arg, **kwargs):
+                served.append(sum(len(c) for c in columns))
+                return cpu.render_channels(columns, info_arg, **kwargs)
+
+        fake = FakeGpu()
+        monkeypatch.setattr(
+            render.backend, "_gpu_backend", lambda adapter, warn: fake
+        )
+        self._settings(monkeypatch, {"enabled": "auto"})
+        n = lib.RENDER_GPU_MIN_LOCS // lib.RENDER_ROTATED_COST_FACTOR + 1
+        repeats = -(-n // len(locs_3d))  # the fixture is smaller than n
+        small = pd.concat([locs_3d] * repeats).iloc[:n].reset_index(drop=True)
+        assert len(small) == n < lib.RENDER_GPU_MIN_LOCS
+        assert n * lib.RENDER_ROTATED_COST_FACTOR >= lib.RENDER_GPU_MIN_LOCS
+        kwargs = dict(
+            disp_px_size=PIXELSIZE / 4,
+            viewport=FULL_VIEWPORT,
+            blur_method="gaussian",
+            min_blur_width=0.0,
+        )
+        render.scene._render_channels([small], [info], ang=None, **kwargs)
+        assert served == []  # 2D: below the cutoff, the CPU
+        render.scene._render_channels(
+            [small], [info], ang=(0.3, 0.2, 0.1), **kwargs
+        )
+        assert served == [n]  # rotated: weighted past the cutoff
+
+    @pytest.mark.gpu_backend
+    def test_unavailable_gpu_logs_once_per_preference(
+        self, monkeypatch, caplog
+    ):
+        import builtins
+
+        real_import = builtins.__import__
+
+        def no_wgpu(name, *args, **kwargs):
+            if name.startswith("picasso.render.gpu") or name == "wgpu":
+                raise ImportError("no wgpu here")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_wgpu)
+        # Once another test imported the GPU backend, the import above is
+        # served from the module cache and never sees the hook; a None entry
+        # makes a cached module raise ImportError as well.
+        for name in ("picasso.render.gpu", "wgpu"):
+            monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.setattr(render.backend, "_gpu_singleton", None)
+        monkeypatch.setattr(render.backend, "_gpu_unavailable", False)
+        monkeypatch.setattr(render.backend, "_gpu_adapter", None)
+        with caplog.at_level(logging.INFO, logger="picasso.render.backend"):
+            assert (
+                render.backend._gpu_backend("high-performance", warn=True)
+                is None
+            )
+            assert (
+                render.backend._gpu_backend("high-performance", warn=True)
+                is None
+            )
+        unavailable = [r for r in caplog.records if "unavailable" in r.message]
+        assert len(unavailable) == 1
+        assert unavailable[0].levelno == logging.WARNING
+
+    def test_concurrent_renders_are_correct(self, locs, info):
+        # contract: render_channels may be called from several threads
+        # at once (async worker + a synchronous render)
+        from concurrent import futures
+
+        cpu = render.backend._cpu_backend()
+        channels = [locs.iloc[i::2] for i in range(2)]
+        columns = [
+            render._extract_render_columns(channel, "gaussian", None)
+            for channel in channels
+        ]
+        reference = cpu.render_channels(columns, [info] * 2, **self.KWARGS)
+        with futures.ThreadPoolExecutor(2) as pool:
+            results = list(
+                pool.map(
+                    lambda _: cpu.render_channels(
+                        columns, [info] * 2, **self.KWARGS
+                    ),
+                    range(2),
+                )
+            )
+        for renderings in results:
+            for (n, image), (n_ref, image_ref) in zip(renderings, reference):
+                assert n == n_ref
+                np.testing.assert_array_equal(image, image_ref)
+
+
+# ---------------------------------------------------------------------------
+# Row selections (indices) through the render API
+# ---------------------------------------------------------------------------
+
+
+class TestIndexedRender:
+    """``indices`` render a selection of rows, equivalently to slicing
+    the DataFrame first, without copying the columns up front."""
+
+    KWARGS = dict(
+        disp_px_size=PIXELSIZE / 10,
+        viewport=FULL_VIEWPORT,
+        min_blur_width=0.0,
+        ang=None,
+    )
+
+    @pytest.fixture
+    def selection(self, locs):
+        rng = np.random.default_rng(11)
+        return np.sort(
+            rng.choice(len(locs), size=len(locs) // 3, replace=False)
+        ).astype(np.uint32)
+
+    @pytest.mark.parametrize("blur", [None, "gaussian", "smooth"])
+    def test_render_matches_sliced_locs(self, locs, info, selection, blur):
+        n_ref, image_ref = render.render(
+            locs.iloc[selection], info, blur_method=blur, **self.KWARGS
+        )
+        n, image = render.render(
+            locs, info, blur_method=blur, indices=selection, **self.KWARGS
+        )
+        assert n == n_ref
+        np.testing.assert_array_equal(image, image_ref)
+
+    def test_columns_keep_the_full_arrays(self, locs, selection):
+        columns = render._extract_render_columns(
+            locs, "gaussian", None, indices=selection
+        )
+        assert len(columns) == len(selection)
+        assert len(columns.x) == len(locs)  # no copy of the columns
+        assert columns.indices.dtype == np.uint32
+        part = columns.slice(5, 50)
+        assert len(part) == 45 and part.x is columns.x
+        dense = columns.materialize()
+        assert dense.indices is None and len(dense.x) == len(selection)
+        np.testing.assert_array_equal(dense.x, locs["x"].to_numpy()[selection])
+
+    def test_max_blur_width_applies_to_the_selection(self, locs, selection):
+        whaled = locs.copy()
+        whaled.loc[whaled.index[selection[:10]], "lpx"] = 500.0  # nm
+        columns = render._extract_render_columns(
+            whaled, "gaussian", None, max_blur_width=50.0, indices=selection
+        )
+        assert len(columns) == len(selection) - 10
+        assert columns.lpx.max() > 50.0  # the columns stay whole...
+        assert columns.materialize().lpx.max() <= 50.0  # ...the rows do not
+
+    def test_render_scene_takes_per_channel_indices(
+        self, locs, info, selection
+    ):
+        _, n = render.render_scene(
+            [locs, locs],
+            [info, info],
+            blur_method="gaussian",
+            indices=[selection, None],
+            **self.KWARGS,
+        )
+        _, n_ref = render.render_scene(
+            [locs.iloc[selection], locs],
+            [info, info],
+            blur_method="gaussian",
+            **self.KWARGS,
+        )
+        assert n == n_ref
+        _, n_single = render.render_scene(
+            locs,
+            info,
+            blur_method="gaussian",
+            indices=selection,
+            **self.KWARGS,
+        )
+        assert (
+            n_single
+            == render.render(
+                locs,
+                info,
+                blur_method="gaussian",
+                indices=selection,
+                **self.KWARGS,
+            )[0]
+        )
+
+
+# ---------------------------------------------------------------------------
+# Maximum blur width (useless precisions are not rendered)
+# ---------------------------------------------------------------------------
+
+
+class TestMaxBlurWidth:
+    """``max_blur_width`` drops localizations with unphysical
+    precisions from the per-localization blur methods, consistently
+    for every entry point, count included."""
+
+    KWARGS = dict(
+        disp_px_size=PIXELSIZE / 10,
+        viewport=FULL_VIEWPORT,
+        min_blur_width=0.0,
+        ang=None,
+    )
+    LIMIT = 50.0  # nm, far above the data's precision
+    N_WHALES = 8
+
+    @pytest.fixture
+    def whaled(self, locs):
+        whaled = locs.copy()
+        whaled.loc[whaled.index[:5], "lpx"] = 500.0
+        whaled.loc[whaled.index[5:8], "lpy"] = 500.0
+        return whaled
+
+    @pytest.mark.parametrize("blur", ["gaussian", "gaussian_iso"])
+    def test_extraction_drops_wide_precisions(self, whaled, blur):
+        columns = render._extract_render_columns(
+            whaled, blur, None, max_blur_width=self.LIMIT
+        )
+        assert len(columns) == len(whaled) - self.N_WHALES
+        assert columns.lpx.max() <= self.LIMIT
+        assert columns.lpy.max() <= self.LIMIT
+
+    @pytest.mark.parametrize("blur", [None, "smooth", "convolve"])
+    def test_other_methods_render_everything(self, whaled, blur):
+        columns = render._extract_render_columns(
+            whaled, blur, None, max_blur_width=self.LIMIT
+        )
+        assert len(columns) == len(whaled)
+
+    def test_no_limit_keeps_everything(self, whaled):
+        columns = render._extract_render_columns(whaled, "gaussian", None)
+        assert len(columns) == len(whaled)
+
+    def test_render_matches_prefiltered_locs(self, whaled, info):
+        keep = (whaled["lpx"] <= self.LIMIT) & (whaled["lpy"] <= self.LIMIT)
+        n_ref, image_ref = render.render(
+            whaled[keep], info, blur_method="gaussian", **self.KWARGS
+        )
+        n, image = render.render(
+            whaled,
+            info,
+            blur_method="gaussian",
+            max_blur_width=self.LIMIT,
+            **self.KWARGS,
+        )
+        assert n == n_ref
+        np.testing.assert_array_equal(image, image_ref)
+        # without the limit the whales are drawn (and counted)
+        n_all, image_all = render.render(
+            whaled, info, blur_method="gaussian", **self.KWARGS
+        )
+        assert n_all > n
+        assert not np.array_equal(image_all, image)
+
+    def test_render_scene_plumbs_the_limit(self, whaled, info):
+        _, n = render.render_scene(
+            whaled,
+            info,
+            blur_method="gaussian",
+            max_blur_width=self.LIMIT,
+            **self.KWARGS,
+        )
+        _, n_all = render.render_scene(
+            whaled, info, blur_method="gaussian", **self.KWARGS
+        )
+        assert n < n_all
+        _, n_multi = render.render_scene(
+            [whaled, whaled],
+            [info, info],
+            blur_method="gaussian",
+            max_blur_width=self.LIMIT,
+            **self.KWARGS,
+        )
+        assert n_multi == 2 * n
+
+
+# ---------------------------------------------------------------------------
+# Fused post-processing vs the legacy numpy chain
+# ---------------------------------------------------------------------------
+
+
+def _legacy_multi_lut(
+    raw, luts, contrast, channel_contrast, background_color, invert
+):
+    """The pre-fusion numpy post-processing chain, kept as the reference
+    the fused kernels are compared against (built from the public
+    helpers plus the removed inline steps)."""
+    vmin, vmax = contrast if contrast is not None else (None, None)
+    _, (vmin, vmax) = render.scale_contrast(
+        raw.copy(),
+        vmin,
+        vmax,
+        autoscale=contrast is None,
+        return_contrast_limits=True,
+    )
+    # each channel's window placed on the global contrast limits
+    if channel_contrast is None:
+        channel_contrast = [(0.0, 1.0)] * raw.shape[0]
+    span = vmax - vmin
+    images = np.array(
+        [
+            render.scale_contrast(
+                image.copy(), vmin + low * span, vmin + high * span
+            )
+            for image, (low, high) in zip(raw, channel_contrast)
+        ]
+    )
+    colors_arr = np.asarray(luts, dtype=np.float32)
+    images_f32 = np.ascontiguousarray(images, dtype=np.float32)
+    idx = np.clip((images_f32 * 255.0).astype(np.int32), 0, 255)
+    rgb = np.zeros(
+        (images_f32.shape[1], images_f32.shape[2], 3), dtype=np.float32
+    )
+    for c in range(images_f32.shape[0]):
+        rgb += colors_arr[c][idx[c]]
+    np.minimum(rgb, 1.0, out=rgb)
+    if background_color is not None and any(c > 0 for c in background_color):
+        bg = np.asarray(background_color, dtype=np.float32)
+        alpha = np.clip(images_f32.sum(axis=0), 0.0, 1.0)[..., None]
+        rgb = rgb + bg * (1.0 - alpha)
+        np.minimum(rgb, 1.0, out=rgb)
+    rgb = render.to_8bit(rgb)
+    if invert:
+        rgb = 255 - rgb
+    return rgb
+
+
+def _legacy_single(raw, colormap, contrast, invert):
+    vmin, vmax = contrast if contrast is not None else (None, None)
+    image = render.scale_contrast(
+        raw.copy(), vmin, vmax, autoscale=contrast is None
+    )
+    image = render.to_8bit(image)
+    rgb = render.apply_colormap(image, colormap)
+    if invert:
+        rgb = 255 - rgb
+    return rgb
+
+
+class TestFusedCompose:
+    """The fused post-processing kernels must reproduce the legacy
+    numpy chain to within uint8 rounding (<= 1 count per pixel)."""
+
+    @pytest.fixture(scope="class")
+    def raw_stack(self):
+        rng = np.random.default_rng(7)
+        raw = rng.exponential(2.0, size=(3, 80, 90)).astype(np.float32)
+        raw[:, ::7, ::5] = 0.0  # empty pixels
+        raw[0, 3, 4] = np.nan  # non-finite must map to 0
+        raw[1, 10, 11] = 500.0  # fiducial-grade hot pixel
+        return raw
+
+    @pytest.fixture(scope="class")
+    def luts(self):
+        return [render.solid_to_lut(rgb) for rgb in lib.get_colors(3)]
+
+    @pytest.mark.parametrize(
+        "contrast,windows,bg,invert",
+        [
+            ((0.0, 5.0), None, None, False),
+            ((0.0, 5.0), [(0.0, 1.0), (0.1, 1.4), (0.0, 0.8)], None, False),
+            ((0.0, 5.0), None, (0.08, 0.08, 0.12), False),
+            (
+                (0.5, 3.0),
+                [(0.0, 1.0), (0.1, 1.4), (0.0, 0.8)],
+                (0.1, 0.0, 0.2),
+                True,
+            ),
+            (None, None, None, False),  # autoscale
+            (None, [(0.2, 0.5), (0.0, 1.0), (0.0, 3.0)], None, False),
+        ],
+    )
+    def test_multi_lut_matches_legacy(
+        self, raw_stack, luts, info, contrast, windows, bg, invert
+    ):
+        expected = _legacy_multi_lut(
+            raw_stack, luts, contrast, windows, bg, invert
+        )
+        _, rgb, _, _ = render._render_multi_channel(
+            [None] * 3,
+            [info] * 3,
+            disp_px_size=10.0,
+            colors=luts,
+            contrast=contrast,
+            channel_contrast=windows,
+            invert_colors=invert,
+            background_color=bg,
+            raw_image_cache=raw_stack,
+        )
+        diff = np.abs(rgb.astype(np.int16) - expected.astype(np.int16))
+        assert diff.max() <= 1
+
+    @pytest.mark.parametrize("contrast", [(0.0, 5.0), None])
+    @pytest.mark.parametrize("invert", [False, True])
+    def test_single_matches_legacy(self, raw_stack, info, contrast, invert):
+        raw = raw_stack[0]
+        for colormap in ["magma", np.linspace(0, 1, 256 * 4).reshape(256, 4)]:
+            expected = _legacy_single(raw, colormap, contrast, invert)
+            _, rgb, _, _ = render._render_single_channel(
+                None,
+                info,
+                disp_px_size=10.0,
+                contrast=contrast,
+                invert_colors=invert,
+                single_channel_colormap=colormap,
+                raw_image_cache=raw,
+            )
+            diff = np.abs(rgb.astype(np.int16) - expected.astype(np.int16))
+            assert diff.max() <= 1
+
+    def test_contrast_limits_match_scale_contrast(self, raw_stack):
+        for args in [
+            (None, None, True),
+            (0.5, 4.0, False),
+            (None, 2.0, False),
+        ]:
+            _, expected = render.scale_contrast(
+                raw_stack.copy(),
+                args[0],
+                args[1],
+                autoscale=args[2],
+                return_contrast_limits=True,
+            )
+            result = render._contrast_limits(raw_stack, *args)
+            # NaN-aware comparison: with NaN pixels and vmin=None both
+            # implementations agree on vmin=NaN, but NaN != NaN
+            np.testing.assert_array_equal(
+                np.asarray(result, dtype=np.float64),
+                np.asarray(expected, dtype=np.float64),
+            )
+
+
+class TestChannelContrast:
+    """Per-channel contrast windows relative to the global contrast."""
+
+    @pytest.fixture(scope="class")
+    def raw_stack(self):
+        rng = np.random.default_rng(11)
+        raw = rng.exponential(2.0, size=(3, 40, 50)).astype(np.float32)
+        raw[:, ::7, ::5] = 0.0
+        return raw
+
+    def _render(self, raw, info, colors, **kwargs):
+        _, rgb, limits, _ = render._render_multi_channel(
+            [None] * raw.shape[0],
+            [info] * raw.shape[0],
+            disp_px_size=10.0,
+            colors=colors,
+            raw_image_cache=raw,
+            **kwargs,
+        )
+        return rgb, limits
+
+    @pytest.mark.parametrize("lut", [True, False])
+    @pytest.mark.parametrize("contrast", [(0.5, 5.0), None])
+    def test_global_window_is_unchanged(self, raw_stack, info, lut, contrast):
+        colors = lib.get_colors(3)
+        if lut:
+            colors = [render.solid_to_lut(c) for c in colors]
+        expected, expected_limits = self._render(
+            raw_stack, info, colors, contrast=contrast
+        )
+        rgb, limits = self._render(
+            raw_stack,
+            info,
+            colors,
+            contrast=contrast,
+            channel_contrast=[(0.0, 1.0)] * 3,
+        )
+        np.testing.assert_array_equal(rgb, expected)
+        # the global limits are returned, not the per-channel ones
+        assert limits == expected_limits
+
+    @pytest.mark.parametrize("lut", [True, False])
+    def test_window_maps_onto_global_limits(self, raw_stack, info, lut):
+        """A channel's window equals rendering it alone with the
+        absolute limits vmin + (low, high) * (vmax - vmin)."""
+        colors = lib.get_colors(3)
+        black = (0.0, 0.0, 0.0)
+        if lut:
+            colors = [render.solid_to_lut(c) for c in colors]
+            black = np.zeros((256, 3), dtype=np.float32)
+        vmin, vmax = 1.0, 5.0
+        low, high = 0.25, 1.5
+        only_first = [colors[0], black, black]
+        rgb, _ = self._render(
+            raw_stack,
+            info,
+            only_first,
+            contrast=(vmin, vmax),
+            channel_contrast=[(low, high), (0.0, 1.0), (0.0, 1.0)],
+        )
+        span = vmax - vmin
+        expected, _ = self._render(
+            raw_stack,
+            info,
+            only_first,
+            contrast=(vmin + low * span, vmin + high * span),
+        )
+        diff = np.abs(rgb.astype(np.int16) - expected.astype(np.int16))
+        assert diff.max() <= 1
+        # low > 0 hides the channel's faintest pixels
+        faint = raw_stack[0] < vmin + low * span
+        assert not rgb[faint].any()
+
+    def test_follows_autoscale(self, raw_stack, info):
+        colors = [render.solid_to_lut(c) for c in lib.get_colors(3)]
+        auto, limits = self._render(raw_stack, info, colors, contrast=None)
+        rgb, auto_limits = self._render(
+            raw_stack,
+            info,
+            colors,
+            contrast=None,
+            channel_contrast=[(0.0, 0.5)] * 3,
+        )
+        assert auto_limits == limits
+        halved, _ = self._render(
+            raw_stack,
+            info,
+            colors,
+            contrast=(limits[0], limits[0] + 0.5 * (limits[1] - limits[0])),
+        )
+        diff = np.abs(rgb.astype(np.int16) - halved.astype(np.int16))
+        assert diff.max() <= 1
+        assert not np.array_equal(rgb, auto)
+
+    @pytest.mark.parametrize(
+        "channel_contrast",
+        [
+            [(0.0, 1.0)] * 2,  # wrong number of channels
+            [(0.5, 0.5)] * 3,  # empty window
+            [(-0.1, 1.0)] * 3,  # negative lower limit
+        ],
+    )
+    def test_invalid_windows_raise(self, raw_stack, info, channel_contrast):
+        colors = [render.solid_to_lut(c) for c in lib.get_colors(3)]
+        with pytest.raises(AssertionError):
+            self._render(
+                raw_stack,
+                info,
+                colors,
+                contrast=(0.0, 1.0),
+                channel_contrast=channel_contrast,
+            )
+
+    def test_render_scene_and_color_range(self, locs, info):
+        colors = [render.solid_to_lut(c) for c in lib.get_colors(2)]
+        kwargs = dict(
+            disp_px_size=PIXELSIZE / 4,
+            colors=colors,
+            return_raw_image=True,
+        )
+        raw = render.render_scene([locs, locs], [info, info], **kwargs)[2]
+        # unsaturated, so that brightening a channel shows
+        kwargs["contrast"] = (0.0, float(raw.max()))
+        default = render.render_scene([locs, locs], [info, info], **kwargs)
+        brighter = render.render_scene(
+            [locs, locs],
+            [info, info],
+            channel_contrast=[(0.0, 0.2), (0.0, 1.0)],
+            **kwargs,
+        )
+        np.testing.assert_array_equal(default[2], brighter[2])
+        assert default[0] != brighter[0]
+        # the full color is renormalized by its maximum, so dim only
+        # the first channel (red), next to the second one (cyan)
+        empty, full = render.color_range(
+            2, colors=colors, channel_contrast=[(0.0, 2.0), (0.0, 1.0)]
+        )
+        empty_ref, full_ref = render.color_range(2, colors=colors)
+        np.testing.assert_array_equal(empty, empty_ref)
+        assert full[0] < full_ref[0]
+        np.testing.assert_array_equal(full[1:], full_ref[1:])
+        # a single channel ignores it
+        single = render.render_scene(
+            locs, info, **kwargs, channel_contrast=[(0.0, 0.2)]
+        )
+        reference = render.render_scene(locs, info, **kwargs)
+        assert single[0] == reference[0]
+
+    def test_build_animation_validates(self, locs_3d, info, tmp_path):
+        positions = [
+            (Rotation.identity(), FULL_VIEWPORT),
+            (Rotation.from_rotvec([0.1, 0.0, 0.0]), FULL_VIEWPORT),
+        ]
+        kwargs = dict(
+            positions=positions,
+            durations=[1.0],
+            disp_px_size=PIXELSIZE,
+            image_size=(32, 32),
+            fps=2,
+            contrast=(0.0, 1.0),
+        )
+        out_path = tmp_path / "anim.mp4"
+        assert render.build_animation(
+            str(out_path),
+            [locs_3d, locs_3d],
+            [info, info],
+            channel_contrast=[(0.0, 0.5), (0.1, 2.0)],
+            **kwargs,
+        )
+        assert out_path.exists()
+        with pytest.raises(AssertionError):
+            render.build_animation(
+                str(tmp_path / "bad.mp4"),
+                [locs_3d, locs_3d],
+                [info, info],
+                channel_contrast=[(0.0, 0.5)],
+                **kwargs,
+            )
+
+
+class TestChunkMemory:
+    """The chunked CPU path bounds its memory: chunk images are summed
+    as they arrive (at most one per worker plus one alive) and the
+    worker count shrinks with the memory available."""
+
+    def _locs(self, n=400_000, seed=0):
+        rng = np.random.default_rng(seed)
+        # 64 x 64 camera pixels, coordinates and precisions in nm
+        return pd.DataFrame(
+            {
+                "x": rng.uniform(0, 64 * PIXELSIZE, n),
+                "y": rng.uniform(0, 64 * PIXELSIZE, n),
+                "lpx": rng.uniform(0.05 * PIXELSIZE, 0.2 * PIXELSIZE, n),
+                "lpy": rng.uniform(0.05 * PIXELSIZE, 0.2 * PIXELSIZE, n),
+            }
+        )
+
+    FOV = ((0, 0), (64 * PIXELSIZE, 64 * PIXELSIZE))
+
+    def _info(self):
+        return [
+            {"Width": 64, "Height": 64, "Frames": 1, "Pixelsize": PIXELSIZE}
+        ]
+
+    def test_streamed_sum_equals_the_sequential_render(self, monkeypatch):
+        from picasso.render import splat
+
+        locs = self._locs()
+        info = self._info()
+        kwargs = dict(
+            disp_px_size=PIXELSIZE / 4,
+            viewport=self.FOV,
+            blur_method="gaussian",
+        )
+        monkeypatch.setattr(splat, "_render_worker_budget", lambda: 1)
+        n1, sequential = render.render_scene(
+            locs, info, return_raw_image=True, **kwargs
+        )[1:]
+        monkeypatch.setattr(splat, "_render_worker_budget", lambda: 4)
+        n4, chunked = render.render_scene(
+            locs, info, return_raw_image=True, **kwargs
+        )[1:]
+        assert n1 == n4 == len(locs)
+        np.testing.assert_allclose(chunked, sequential, rtol=1e-5, atol=1e-6)
+        # and twice the same, whatever the completion order of the pool
+        again = render.render_scene(
+            locs, info, return_raw_image=True, **kwargs
+        )[2]
+        np.testing.assert_array_equal(chunked, again)
+
+    def test_at_most_one_image_per_worker_plus_one_is_alive(self, monkeypatch):
+        import threading
+        import weakref
+
+        from picasso.render import splat
+
+        original = splat._render_arrays
+        lock = threading.Lock()
+        live = [0]
+        peak = [0]
+        created = [0]
+
+        def freed():
+            with lock:
+                live[0] -= 1
+
+        def tracked(*args, **kwargs):
+            n, image = original(*args, **kwargs)
+            with lock:
+                live[0] += 1
+                created[0] += 1
+                peak[0] = max(peak[0], live[0])
+            weakref.finalize(image, freed)  # runs when the chunk is dropped
+            return n, image
+
+        monkeypatch.setattr(splat, "_render_arrays", tracked)
+        monkeypatch.setattr(splat, "_render_worker_budget", lambda: 3)
+        monkeypatch.setattr(splat, "_MIN_CHUNK_LOCS", 10_000)
+        render.render_scene(
+            self._locs(300_000),  # 6 chunks for 3 workers
+            self._info(),
+            disp_px_size=PIXELSIZE / 4,
+            viewport=self.FOV,
+            blur_method="gaussian",
+        )
+        # never all kept: two in flight per worker, one being summed,
+        # the accumulator (six chunks here, so the bound is the window)
+        assert created[0] >= 6
+        assert peak[0] <= 2 * 3 + 2
+
+    def test_workers_shrink_with_available_memory(self, monkeypatch):
+        from picasso.render import splat
+
+        class _Memory:
+            def __init__(self, available):
+                self.available = available
+
+        image = 4 * 256 * 256
+        monkeypatch.setattr(
+            splat.psutil, "virtual_memory", lambda: _Memory(100 * image)
+        )
+        # room for (0.5 * 100 - 1) images, two per task: ~24 tasks,
+        # two of them in flight per worker
+        assert splat._memory_bounded_workers(32, 1, image, 0) == 11
+        monkeypatch.setattr(
+            splat.psutil, "virtual_memory", lambda: _Memory(3 * image)
+        )
+        assert splat._memory_bounded_workers(32, 1, image, 0) == 1  # never 0
+        monkeypatch.setattr(
+            splat.psutil, "virtual_memory", lambda: _Memory(10**12)
+        )
+        assert splat._memory_bounded_workers(8, 12, image, 100_000) == 8
+        # the render still runs, on one worker, when memory is tight
+        monkeypatch.setattr(
+            splat.psutil, "virtual_memory", lambda: _Memory(3 * image)
+        )
+        monkeypatch.setattr(splat, "_render_worker_budget", lambda: 4)
+        n, raw = render.render_scene(
+            self._locs(),
+            self._info(),
+            disp_px_size=PIXELSIZE / 4,
+            viewport=self.FOV,
+            blur_method="gaussian",
+            return_raw_image=True,
+        )[1:]
+        assert n == 400_000 and raw.sum() > 0
+
+
+class TestFallbackNote:
+    """The reason of a CPU fallback reaches the info dialog's renderer
+    line (the log warning is invisible in the windowed application)."""
+
+    def test_reason_is_recorded_and_cleared(self, monkeypatch):
+        from picasso.render import backend, scene, splat
+
+        class _Flaky(backend.SplatBackend):
+            name = "fake"
+            persistent_uploads = True
+            fail = True
+
+            def describe(self):
+                return "Fake GPU"
+
+            def render_channels(self, columns, info, **kwargs):
+                if self.fail:
+                    raise backend.SplatBackendError(
+                        "channel exceeds the limit"
+                    )
+                return splat.CpuBackend().render_channels(
+                    columns, info, **kwargs
+                )
+
+        fake = _Flaky()
+        monkeypatch.setattr(scene, "_get_backend", lambda *a, **k: fake)
+        monkeypatch.setattr(backend, "_get_backend", lambda *a, **k: fake)
+        backend.note_fallback(None)
+        rng = np.random.default_rng(0)
+        fov = 8 * PIXELSIZE  # 8 x 8 camera pixels, in nm
+        locs = pd.DataFrame(
+            {"x": rng.uniform(0, fov, 500), "y": rng.uniform(0, fov, 500)}
+        )
+        info = [{"Width": 8, "Height": 8, "Frames": 1, "Pixelsize": PIXELSIZE}]
+        render.render_scene(
+            locs, info, disp_px_size=65, viewport=((0, 0), (fov, fov))
+        )
+        assert backend.last_fallback() == "channel exceeds the limit"
+        assert backend.describe_active() == (
+            "GPU (Fake GPU) - last render on the CPU: channel exceeds the limit"
+        )
+        fake.fail = False
+        render.render_scene(
+            locs, info, disp_px_size=65, viewport=((0, 0), (fov, fov))
+        )
+        assert backend.last_fallback() is None
+        assert backend.describe_active() == "GPU (Fake GPU)"

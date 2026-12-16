@@ -11,6 +11,7 @@ stoichiometries of oligomerization states.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 import warnings
@@ -33,7 +34,27 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import Matern
 from sklearn.exceptions import ConvergenceWarning
 
-from . import io, lib, masking, render, __version__
+from . import io, lib, masking, render
+
+_log = logging.getLogger(__name__)
+
+__all__ = [
+    "Structure",
+    "StructureMixer",
+    "SPINNA",
+    "MaskGenerator",
+    "generate_N_structures",
+    "get_NN_dist",
+    "get_NN_dist_experimental",
+    "get_NN_dist_simulated",
+    "NND_score",
+    "plot_NN",
+    "targets_from_structures",
+    "fit_label_uncertainty",
+    "compare_models",
+    "fit_le",
+    "batch_analysis",
+]
 
 
 NN_COLORS = ["#2880C4", "#97D8C4", "#F4B942", "#363636"]
@@ -41,6 +62,21 @@ N_TASKS = 100
 N_BOOTSTRAPS = 20
 BOOTSTRAP_DISTANCE = 30.0
 BOOTSTRAP_DISTANCE_METRIC = 1.0
+
+
+def _task_sizes(n_candidates: int) -> list[int]:
+    """Number of candidates scored by each of the ``N_TASKS`` tasks of
+    a parallel fit (see ``SPINNA.fit_stoichiometry_async``)."""
+    return [
+        n_candidates // N_TASKS + (1 if i < n_candidates % N_TASKS else 0)
+        for i in range(N_TASKS)
+    ]
+
+
+def _phase_label(title: str, step: str) -> str:
+    """Progress phase label of a fitting ``step`` (e.g. "Coarse pass"),
+    prefixed with the ``progress_title`` of the fit if there is one."""
+    return f"{title} | {step}" if title else step
 
 
 def rref(M: lib.FloatArray2D | lib.IntArray2D) -> lib.FloatArray2D:
@@ -138,6 +174,12 @@ def _get_structures_permutation(t_counts: lib.FloatArray2D) -> lib.IntArray1D:
     -------
     perm : lib.IntArray1D
         The permutation array, shape (S,).
+
+    References
+    ----------
+    Polyanin, A. D. & Manzhirov, A. V. Handbook of Mathematics for
+    Engineers and Scientists (Chapman & Hall/CRC, 2007).
+    https://doi.org/10.1201/9781420010510
     """
     n_t, n_s = t_counts.shape
     perm = np.arange(n_s)  # initiate the permutation array
@@ -158,14 +200,173 @@ def _get_structures_permutation(t_counts: lib.FloatArray2D) -> lib.IntArray1D:
     return perm
 
 
-def _targets_from_structures(structures: list[Structure]) -> list[str]:
-    """Extract the unique names of molecular targets in structures."""
+def targets_from_structures(structures: list[Structure]) -> list[str]:
+    """Return the names of the molecular targets in structures.
+
+    Parameters
+    ----------
+    structures : list of Structure
+        Structures, e.g., a SPINNA model.
+
+    Returns
+    -------
+    targets : list of str
+        Unique names of the molecular targets, in the order in which
+        they first appear in ``structures``.
+    """
     targets = []
     for structure in structures:
         for target in structure.targets:
             if target not in targets:
                 targets.append(target)
     return targets
+
+
+def _solve_unique_structure_counts(
+    structures: list[Structure],
+    targets: list[str],
+    t_counts: lib.FloatArray2D,
+    N_total: dict,
+    save: str,
+) -> dict:
+    """Solve for structure counts when the number of structures equals
+    the number of unique molecular targets, see ``generate_N_structures``.
+
+    In this special case, the linear system ``t_counts @ counts =
+    N_total`` has zero degrees of freedom, so the structure counts are
+    uniquely determined and no search space needs to be sampled.
+
+    Parameters
+    ----------
+    structures : list of Structure
+        Structures that are to be simulated.
+    targets : list of str
+        Unique names of the molecular targets in ``structures``.
+    t_counts : lib.FloatArray2D
+        Number of each target (rows) in each structure (columns),
+        shape ``(n_targets, n_structures)``.
+    N_total : dict
+        Total number of molecules to be simulated for each target
+        (corrected for labeling efficiency), keyed by target name.
+    save : str
+        Path to save a .csv file with the structure counts. If '' is
+        given, no file is saved.
+
+    Returns
+    -------
+    structure_counts : dict
+        Specifies the (single) structure counts to be simulated. Keys
+        are the names of the structures and values are one-element
+        arrays of integers.
+
+    Raises
+    ------
+    ValueError
+        If ``t_counts`` is singular.
+    """
+    N_total_arr = np.asarray(
+        [N_total[target] for target in targets], dtype=np.float64
+    )
+    try:
+        counts = np.linalg.solve(t_counts.astype(np.float64), N_total_arr)
+    except np.linalg.LinAlgError as err:
+        raise ValueError(
+            "Cannot generate a search space: t_counts is singular."
+        ) from err
+    counts = np.maximum(np.round(counts), 0).astype(np.int32)
+    structure_counts = {
+        s.title: np.array([counts[i]]) for i, s in enumerate(structures)
+    }
+    if save:
+        df = pd.DataFrame(structure_counts)
+        df.to_csv(save, index=False)
+    return structure_counts
+
+
+def _compute_dependent_structure_counts(
+    eqs: lib.FloatArray2D,
+    N_structures: lib.FloatArray2D,
+    n_t: int,
+) -> lib.FloatArray2D:
+    """Fill in the counts of the dependent structures in ``N_structures``,
+    see ``generate_N_structures``.
+
+    Based on the numbers of free structures, the numbers of dependent
+    structures are found using the set of linear equations found via
+    Gaussian elimination, see ``eqs``. By taking the last row of eqs,
+    the counts of the first of the dependent structures can be found,
+    see documentation. Once this is done, the next dependent structure
+    can be found by repeating the process with the second to last row
+    of eqs, and so on.
+
+    Parameters
+    ----------
+    eqs : lib.FloatArray2D
+        Reduced row echelon form of the augmented matrix of the linear
+        system linking structure counts to the target totals.
+    N_structures : lib.FloatArray2D
+        Structure counts, one combination per row; the first ``n_t``
+        (dependent) columns are overwritten in place, the remaining
+        (free) columns are read.
+    n_t : int
+        Number of unique molecular targets, i.e., the number of
+        dependent structures.
+
+    Returns
+    -------
+    N_structures : lib.FloatArray2D
+        The input array with the dependent structure counts filled in.
+    """
+    for i in range(n_t):  # iterate over each dependent structure
+        # take the coefficients from eqs; we start from the last row
+        # and take only the coefficients that are to the right side of
+        # the leading one
+        formula = eqs[n_t - i - 1][(n_t - i) :]
+        # the last element in the formula is the constant coefficient;
+        # to get the value of the dependent structure count, subtract
+        # the term taken from the dot product of the coefficients from the
+        # the constant coefficient (all taken from formula and the
+        # structure counts)
+        N_structures[:, n_t - i - 1] = formula[-1] - (
+            N_structures[:, (n_t - i) :] @ formula[:-1]
+        )
+    return N_structures
+
+
+def _save_structure_counts_csv(
+    structures: list[Structure],
+    N_structures: lib.FloatArray2D,
+    N_total: lib.FloatArray1D,
+    targets: list[str],
+    save: str,
+) -> None:
+    """Save the generated structure counts and their proportions to a
+    .csv file, see ``generate_N_structures``."""
+    # find proportions first, just like in
+    # StructureMixer.convert_counts_to_props
+    props = np.zeros(N_structures.shape, dtype=np.float32)
+    for i, structure in enumerate(structures):
+        N_str_total = np.zeros(N_structures.shape[0], dtype=np.float32)
+        N_per_target = structure.get_ind_target_count(targets)
+        for N_mol in N_per_target:
+            N_str_total = N_str_total + N_mol * N_structures[:, i]
+        prop = np.round(100 * N_str_total / N_total.sum(), 2)
+        props[:, i] = prop
+    # if rounding error occurs, delete from the first non-zero element
+    rows_to_correct = np.where(np.sum(props, axis=1) != 100)[0]
+    for row in rows_to_correct:
+        first_non_zero_idx = next(
+            i for i, prop in enumerate(props[row, :]) if prop > 0
+        )
+        props[row, first_non_zero_idx] -= np.sum(props[row, :]) - 100
+
+    # save as a .csv file
+    df = pd.DataFrame(
+        np.hstack((N_structures, props)),
+        columns=[f"N_{_.title}" for _ in structures]
+        + [f"Prop_{_.title}" for _ in structures],
+    )
+    df.to_csv(save, header=True, index=False)
 
 
 def generate_N_structures(
@@ -203,7 +404,7 @@ def generate_N_structures(
         iteration. Keys are the names of the structures and values
         are lists of integers.
     """
-    targets = _targets_from_structures(structures)
+    targets = targets_from_structures(structures)
 
     # number of molecular targets in each structure; each row gives one
     # target species and each column gives one structure
@@ -222,23 +423,9 @@ def generate_N_structures(
     # uniquely determined. Return a single-row search space without
     # invoking the sampler.
     if n_s == n_t:
-        N_total_arr = np.asarray(
-            [N_total[target] for target in targets], dtype=np.float64
+        return _solve_unique_structure_counts(
+            structures, targets, t_counts, N_total, save
         )
-        try:
-            counts = np.linalg.solve(t_counts.astype(np.float64), N_total_arr)
-        except np.linalg.LinAlgError as err:
-            raise ValueError(
-                "Cannot generate a search space: t_counts is singular."
-            ) from err
-        counts = np.maximum(np.round(counts), 0).astype(np.int32)
-        structure_counts = {
-            s.title: np.array([counts[i]]) for i, s in enumerate(structures)
-        }
-        if save:
-            df = pd.DataFrame(structure_counts)
-            df.to_csv(save, index=False)
-        return structure_counts
 
     # ensure that the order of structures is correct, i.e., the free
     # paramters in the system of linear equations are on the right side
@@ -305,19 +492,7 @@ def generate_N_structures(
     # this is done, the next dependent structure can be found by
     # repeating the process with the second to last row of eqs, and so
     # on.
-    for i in range(n_t):  # iterate over each dependent structure
-        # take the coefficients from eqs; we start from the last row
-        # and take only the coefficients that are to the right side of
-        # the leading one
-        formula = eqs[n_t - i - 1][(n_t - i) :]
-        # the last element in the formula is the constant coefficient;
-        # to get the value of the dependent structure count, subtract
-        # the term taken from the dot product of the coefficients from the
-        # the constant coefficient (all taken from formula and the
-        # structure counts)
-        N_structures[:, n_t - i - 1] = formula[-1] - (
-            N_structures[:, (n_t - i) :] @ formula[:-1]
-        )
+    N_structures = _compute_dependent_structure_counts(eqs, N_structures, n_t)
 
     # the last step is to delete the unphysical values, i.e., the
     # rows where the structure counts are negative; rows with repeating
@@ -333,31 +508,9 @@ def generate_N_structures(
         structure_counts[structure.title] = N_structures[:, i]
 
     if save:  # if path for saving was provided
-        # find proportions first, just like in
-        # StructureMixer.convert_counts_to_props
-        props = np.zeros(N_structures.shape, dtype=np.float32)
-        for i, structure in enumerate(structures):
-            N_str_total = np.zeros(N_structures.shape[0], dtype=np.float32)
-            N_per_target = structure.get_ind_target_count(targets)
-            for N_mol in N_per_target:
-                N_str_total = N_str_total + N_mol * N_structures[:, i]
-            prop = np.round(100 * N_str_total / N_total.sum(), 2)
-            props[:, i] = prop
-        # if rounding error occurs, delete from the first non-zero element
-        rows_to_correct = np.where(np.sum(props, axis=1) != 100)[0]
-        for row in rows_to_correct:
-            first_non_zero_idx = next(
-                i for i, prop in enumerate(props[row, :]) if prop > 0
-            )
-            props[row, first_non_zero_idx] -= np.sum(props[row, :]) - 100
-
-        # save as a .csv file
-        df = pd.DataFrame(
-            np.hstack((N_structures, props)),
-            columns=[f"N_{_.title}" for _ in structures]
-            + [f"Prop_{_.title}" for _ in structures],
+        _save_structure_counts_csv(
+            structures, N_structures, N_total, targets, save
         )
-        df.to_csv(save, header=True, index=False)
 
     return structure_counts
 
@@ -409,7 +562,6 @@ def random_rotation_matrices(
 def coords_to_locs(
     coords: lib.FloatArray2D,
     lp: float = 1.0,
-    pixelsize: int = 130,
 ) -> pd.DataFrame:
     """Convert ``coords`` array into localization list in a form of a
     data frame.
@@ -421,21 +573,16 @@ def coords_to_locs(
         are in nm. Shape (N, 2) or (N, 3), where N is the number of
         localizations.
     lp : float (default=1)
-        Localization precision to be added to the localizations.
-    pixelsize : int (default=130)
-        Camera pixelsize in nm. Lateral coordinates are expressed in
-        units of camera pixelsize but axial coordinates are
-        expressed in nm (picasso).
+        Localization precision (nm) to be added to the localizations.
 
     Returns
     -------
     locs : pd.DataFrame
         Localizations.
     """
-    # x, y and localization precision in Picasso are in camera pixels
-    x = (coords[:, 0] / pixelsize).astype(np.float32)
-    y = (coords[:, 1] / pixelsize).astype(np.float32)
-    lpx = (lp * np.ones(len(x)) / pixelsize).astype(np.float32)
+    x = coords[:, 0].astype(np.float32)
+    y = coords[:, 1].astype(np.float32)
+    lpx = (lp * np.ones(len(x))).astype(np.float32)
     lpy = lpx
     # dummy value to avoid errors in Picasso Render
     frame = np.ones(len(x), dtype=np.uint32)
@@ -499,67 +646,75 @@ def plot_NN(  # noqa: C901
 
     Parameters
     ----------
-    data1, data2 : lib.FloatArray2D
+    data1, data2 : lib.FloatArray2D or None, optional
         Coordinates of two datasets to be compared and whose NND
         (nearest neighbor distribution) is plotted. If None, dist must
-        be provided.
-    dist : lib.FloatArray2D
-        Contains the NN distances (obtained with get_NN_dist). If None,
-        the distances are calculated from data1 and data2. Otherwise,
-        the NND calculation is skipped.
-    n_neighbors : int
+        be provided. Default is None.
+    n_neighbors : int, optional
         Number of neighbors to consider. Only used if dist and
         hist_data are None. Default is 1.
-    hist_data : dict (default=None)
+    dist : lib.FloatArray2D or None, optional
+        Contains the NN distances (obtained with get_NN_dist). If None,
+        the distances are calculated from data1 and data2. Otherwise,
+        the NND calculation is skipped. Default is None.
+    hist_data : dict or None, optional
         Dictionary containing precomputed histogram data with keys
         "bins" and "counts". If provided, dist, data1 and data2 are
         ignored. Default is None.
-    mode : {'hist', 'plot'}
+    mode : {'hist', 'plot'}, optional
         Mode of plotting. If 'hist', histogram is plotted. If 'plot'
-        NNDs are histogramed and a line is plotted. Default is 'hist'.
-    fig, ax : plt.Figure, plt.Axes
-        Figure and Axes to be used for plotting. If None, new figure
-        and axes are created. Default is None.
-    figsize : tuple of ints
+        NNDs are histogrammed and a line is plotted. Default is 'hist'.
+    fig : plt.Figure or None, optional
+        Figure to be used for plotting. If None (or ``ax`` is None), a
+        new figure and axes are created. Default is None.
+    ax : plt.Axes or None, optional
+        Axes to be used for plotting. If None (or ``fig`` is None), a
+        new figure and axes are created. Default is None.
+    figsize : tuple of floats, optional
         Figure size, used when new fig and ax are created. Default is
         (6, 6).
-    dpi : int
+    dpi : int, optional
         Resolution of the figure, used when a new fig and ax are created.
         Default is 300.
-    binsize : float
+    binsize : float, optional
         Binsize used for histograming NNDs. Only used when hist_data is
         None. Default is 4.0.
-    colors : list
+    xlim : tuple of floats or None, optional
+        Limits in which the x axis is plotted. If None, the automatic
+        limits are used. Default is (0, 200).
+    ylim : tuple of floats or None, optional
+        Limits in which the y axis is plotted. If None, the automatic
+        limits are used. Default is None.
+    colors : list, optional
         List specifying the colors of the histogram bins or plotted
         lines. If the number of neighbors is larger than the number of
         colors, the colors are repeated. Each element must be specified
         as in:
         https://matplotlib.org/stable/tutorials/colors/colors.html.
-    title, xlabel, ylabel : strs
+        Default is ``NN_COLORS``.
+    title, xlabel, ylabel : str, optional
         Title and label of x and y axes, respectively.
-    fontsize_ticks, fontsize_labels, fontsize_title : int
+    fontsize_ticks, fontsize_labels, fontsize_title : int, optional
         Font sizes of the tick labels, axis labels and title,
-        respectively.
-    fontname_ticks, fontname_labels, fontname_title : str or None
+        respectively. Defaults are 10, 12 and 12.
+    fontname_ticks, fontname_labels, fontname_title : str or None, optional
         Font family (e.g. "Arial") of the tick labels, axis labels and
         title, respectively. If None, the matplotlib default is used.
-    xlim, ylim : tuples of floats (default=None, None)
-        Limits in which x and y axes are plotted. If None, the
-        automatic limits are used.
-    alpha : float
+        Default is None.
+    show_legend : bool, optional
+        If True, legend is shown. Default is True.
+    alpha : float, optional
         Alpha (transparency) of histogram bins (not applied to
         lineplot). Default is 0.6.
-    edgecolor : str
+    edgecolor : str, optional
         Histogram bin edgecolor (not applied to lineplot). Default is
         'black'.
-    show : bool
+    show : bool, optional
         If True, the plot is shown using plt.show(). Default is False.
-    show_legend : bool
-        If True, legend is shown. Default is True.
-    return_fig : bool
+    return_fig : bool, optional
         If True, fig and ax are returned and can be used for further
         processing. Default is False.
-    savefig : str or list of strs
+    savefig : str or list of strs, optional
         Path to save the plot. If '', the plot is not saved. If a list
         of strings is given, several paths can be specified (with
         different extensions). Default is ''.
@@ -596,7 +751,7 @@ def plot_NN(  # noqa: C901
             " 'counts' keys."
         )
         assert len(hist_data["bins"]) == len(hist_data["counts"]), (
-            "'bins' and 'counts' in hist_data must have the same" " length."
+            "'bins' and 'counts' in hist_data must have the same length."
         )
         n_neighbors = len(hist_data["bins"])
 
@@ -628,7 +783,7 @@ def plot_NN(  # noqa: C901
         elif i == 2:
             label = "3rd NN"
         else:
-            label = f"{i+1}th NN"
+            label = f"{i + 1}th NN"
         if mode == "hist":
             ax.bar(
                 (bins_[:-1] + bins_[1:]) / 2,
@@ -680,10 +835,10 @@ def plot_NN(  # noqa: C901
     # save figure(s)
     if savefig:
         if isinstance(savefig, str):
-            plt.savefig(savefig)
+            fig.savefig(savefig)
         elif isinstance(savefig, list) or isinstance(savefig, tuple):
             for name in savefig:
-                plt.savefig(name)
+                fig.savefig(name)
 
     # display and/or return figure
     if show:
@@ -696,6 +851,8 @@ def get_NN_dist(
     data1: lib.FloatArray2D,
     data2: lib.FloatArray2D,
     n_neighbors: int,
+    *,
+    exclude_self: bool | None = None,
 ) -> lib.FloatArray2D:
     """Find nearest neighbors distances between data1 and data2 for
     n_neighbors closest neighbors.
@@ -711,6 +868,13 @@ def get_NN_dist(
         different number of points but of the same dimensionality.
     n_neighbors : int
         Number of neighbors to consider.
+    exclude_self : bool or None, optional
+        If True, data1 and data2 hold the same molecular target and each
+        point's zero distance to itself is not counted. Two different
+        targets with identical coordinates (e.g., the same file loaded
+        twice) must pass False so that their 0 nm matches are kept. If
+        None (default), self-counting is excluded only when data1 is
+        data2 (the same array object).
 
     Returns
     -------
@@ -728,8 +892,10 @@ def get_NN_dist(
             "data1 and data2 must have the same number of dimensions."
         )
 
-    # avoid self-counting if data1 and data2 are the same
-    reduce = 1 if np.array_equal(data1, data2) else 0
+    # avoid self-counting if data1 and data2 are the same target
+    if exclude_self is None:
+        exclude_self = data1 is data2
+    reduce = 1 if exclude_self else 0
 
     # find distances
     tree = KDTree(data2)
@@ -739,7 +905,7 @@ def get_NN_dist(
     if n_neighbors + reduce == 1:
         dist = np.expand_dims(dist, 1)
 
-    # avoid self-counting if data1 and data2 are the same
+    # avoid self-counting if data1 and data2 are the same target
     if reduce:
         dist = dist[:, 1:]
 
@@ -780,7 +946,9 @@ def get_NN_dist_experimental(
     current_idx = 0
     for t1, t2, n in neighbor_idx:
         if n:
-            dist = get_NN_dist(coords[t1], coords[t2], n)
+            dist = get_NN_dist(
+                coords[t1], coords[t2], n, exclude_self=t1 == t2
+            )
             dists[current_idx].append(dist)
             current_idx += 1
     # for consistency with get_NN_dist_simulated:
@@ -833,7 +1001,9 @@ def get_NN_dist_simulated(
         current_idx = 0
         for t1, t2, n in neighbor_idx:
             if n:
-                dist = get_NN_dist(coords[t1], coords[t2], n)
+                dist = get_NN_dist(
+                    coords[t1], coords[t2], n, exclude_self=t1 == t2
+                )
                 dists[current_idx].append(dist)
                 current_idx += 1
 
@@ -880,50 +1050,6 @@ def NND_score(
     return score
 
 
-def load_structures(path: str) -> tuple[list[Structure], list[str]]:
-    """Load structures (``Structure``'s) saved in a .yaml file.
-
-    Parameters
-    ----------
-    path : str
-        Path to the .yaml file with structures.
-
-    Returns
-    -------
-    structures : list of Structure's
-        List of structures loaded from the file.
-    targets : list of strs
-        List of all unique molecular targets in the structures.
-    """
-    with open(path, "r") as file:
-        try:
-            info = list(yaml.load_all(file, Loader=yaml.FullLoader))
-        except TypeError:
-            raise TypeError(
-                "Incorrect file. Please choose a file that was created"
-                " that was created with Picasso SPINNA."
-            )
-        if "Structure title" not in info[0]:
-            raise TypeError(
-                "Incorrect file. Please choose a file that was created"
-                " that was created with Picasso SPINNA."
-            )
-        # continue if the correct file is loaded
-        structures = []
-        targets = []
-        for m_info in info:
-            structure = Structure(m_info["Structure title"])
-            for target in m_info["Molecular targets"]:
-                x = m_info[f"{target}_x"]
-                y = m_info[f"{target}_y"]
-                z = m_info[f"{target}_z"]
-                structure.define_coordinates(target, x, y, z)
-                if target not in targets:
-                    targets.append(target)
-            structures.append(structure)
-    return structures, targets
-
-
 class MaskGenerator:
     """Interface for mask generation based on a Picasso .hdf5 file.
 
@@ -955,10 +1081,11 @@ class MaskGenerator:
         localizations (if z given, 3D mask is created). Otherwise,
         it can be specified that 3D localizations are used for
         generating a 2D mask.
-    pixelsize : float (default=130)
-        Camera pixel size (nm).
-    roi : float
-        ROI width/height (nm). Calculated from localizations' metadata.
+    pixelsize : float
+        Camera pixel size (nm), from the localizations' metadata.
+    roi : list of floats
+        ROI width/height (nm), i.e., the field of view of the
+        localizations (``lib.field_of_view``).
     sigma : float or tuple of floats
         Sigma used in gaussian filtering in nm, one value for each
         dimension (x and y are always equal, z can be different).
@@ -966,15 +1093,17 @@ class MaskGenerator:
         Otsu threshold (see, scikit-image) used for masking and
         area/volume calculation.
     x_min : float
-        Starting value of localizations' x coordinate in camera pixels.
+        Starting value of localizations' x coordinate in nm.
         (default=0.0)
     x_max : float
-        Highest value of localizations' x coordinate in camera pixels.
+        Highest value of localizations' x coordinate in nm (the width of
+        the field of view).
     y_min : float
-        Starting value of localizations' y coordinate in camera pixels .
+        Starting value of localizations' y coordinate in nm.
         (default=0.0)
     y_max : float
-        Highest value of localizations' y coordinate in camera pixels.
+        Highest value of localizations' y coordinate in nm (the height
+        of the field of view).
     z_min : float
         Starting value of localizations' z coordinate in nm.
     z_max : float
@@ -1001,6 +1130,10 @@ class MaskGenerator:
         Dimensionality of the mask (2 or 3). If None, the dimensionality
         is taken from the loaded localizations/molecules. Default is
         None.
+    pixelsize : float, optional
+        Camera pixel size in nm, used only to convert a localization
+        file written before Picasso 1.0 (camera pixels) whose metadata
+        lacks it, see ``io.load_locs``. Default is None.
     """
 
     def __init__(
@@ -1009,9 +1142,10 @@ class MaskGenerator:
         binsize: int | tuple = 130,
         sigma: int | tuple = 500,
         ndim: int | None = None,
+        pixelsize: float | None = None,
     ) -> None:
-        # open localizations
-        locs, info = io.load_locs(locs_path)
+        # open localizations (coordinates in nm)
+        locs, info = io.load_locs(locs_path, pixelsize=pixelsize)
         if "z" in locs.columns:
             self.locs = locs[["x", "y", "z"]]
         else:
@@ -1040,11 +1174,8 @@ class MaskGenerator:
             info, "Pixelsize", raise_error=True
         )
 
-        # deduce roi from localizations metadata
-        self.roi = [
-            info[0]["Width"] * self.pixelsize,
-            info[0]["Height"] * self.pixelsize,
-        ]
+        # deduce roi (nm) from localizations metadata
+        self.roi = list(lib.field_of_view(info))
 
     def set_binsize(self, binsize: int | tuple) -> None:
         """Convert the input binsize to a tuple of 2/3 values.
@@ -1062,9 +1193,9 @@ class MaskGenerator:
         if isinstance(binsize, (int, float)):
             binsize = (binsize,) * self.ndim
         elif isinstance(binsize, (tuple, list)):
-            assert (
-                len(binsize) == 2
-            ), "If binsize is a tuple/list, it must have 2 values."
+            assert len(binsize) == 2, (
+                "If binsize is a tuple/list, it must have 2 values."
+            )
             if self.ndim == 2:
                 binsize = (binsize[0], binsize[0])
             else:
@@ -1091,9 +1222,9 @@ class MaskGenerator:
         if isinstance(sigma, (int, float)):
             sigma = (sigma,) * self.ndim
         elif isinstance(sigma, (tuple, list)):
-            assert (
-                len(sigma) == 2
-            ), "If sigma is a tuple/list, it must have 2 values."
+            assert len(sigma) == 2, (
+                "If sigma is a tuple/list, it must have 2 values."
+            )
             if self.ndim == 2:
                 sigma = (sigma[0], sigma[0])
             else:
@@ -1114,12 +1245,13 @@ class MaskGenerator:
         image : lib.FloatArray2D
             The histogrammed localizations, at the mask's own bin size.
         """
-        # prepare inputs for picasso.render
-        oversampling = [self.pixelsize / _ for _ in self.binsize]
+        # prepare inputs for picasso.render: rendered pixels per nm, and
+        # the field of view in nm
+        oversampling = [1.0 / _ for _ in self.binsize]
         self.x_min = 0
-        self.x_max = self.roi[0] / self.pixelsize
+        self.x_max = self.roi[0]
         self.y_min = 0
-        self.y_max = self.roi[1] / self.pixelsize
+        self.y_max = self.roi[1]
 
         # 2D image
         if self.ndim == 2 or "z" not in self.locs.columns:
@@ -1138,7 +1270,7 @@ class MaskGenerator:
             _, image = render.render_hist3d_anisotropic(
                 self.locs["x"].to_numpy(),
                 self.locs["y"].to_numpy(),
-                self.locs["z"].to_numpy().copy(),  # do not remove the copy!
+                self.locs["z"].to_numpy(),
                 oversampling[0],
                 oversampling[1],
                 oversampling[2],
@@ -1148,7 +1280,6 @@ class MaskGenerator:
                 self.x_max,
                 self.z_min,
                 self.z_max,
-                self.pixelsize,
             )
         return image
 
@@ -1247,12 +1378,20 @@ class MaskGenerator:
             outpath = os.path.splitext(path)[0] + ".png"
             if self.mask.ndim == 3:
                 mask_ = np.sum(self.mask, axis=2)
-            mask_ /= mask_.max()  # normalize to save image
+            else:
+                mask_ = self.mask
+            mask_ = mask_ / mask_.max()  # normalized copy for the image
             im = Image.fromarray(np.uint8(mask_ * 255))
             im.save(outpath)
 
     def save_mask_info(self, path: str) -> None:
         """Save info about the mask in .yaml format.
+
+        The extent of the mask (``x_min``, ``x_max``, ``y_min``, ``y_max``,
+        ``z_min``, ``z_max``) is in nm and the file carries the format
+        marker (``io.FORMAT_VERSION_ATTR``); masks written before Picasso
+        1.0 stored the lateral extent in camera pixels (see
+        ``legacy.mask_info_to_nm``).
 
         Parameters
         ----------
@@ -1261,17 +1400,18 @@ class MaskGenerator:
         """
         # basic info (both 2D and 3D)
         info = {
-            "Generated by": f"Picasso v{__version__} SPINNA",
+            **lib.step_info("SPINNA"),
+            io.FORMAT_VERSION_ATTR: io.FORMAT_VERSION,
             "Size (GB)": self.mask.nbytes / (1024**3),
             "File": path,
             "Binsize (nm)": [float(_) for _ in self.binsize],
             "Generated from": self.locs_path,
             "Gaussian blur (nm)": [float(_) for _ in self.sigma],
             "Camera pixelsize (nm)": self.pixelsize,
-            "x_min": self.x_min,
-            "x_max": self.x_max,
-            "y_min": self.y_min,
-            "y_max": self.y_max,
+            "x_min": float(self.x_min),
+            "x_max": float(self.x_max),
+            "y_min": float(self.y_min),
+            "y_max": float(self.y_max),
             "Number of molecules": len(self.locs),
             "Dimensionality": f"{self.mask.ndim}D",
             "Threshold value": float(self.thresh),
@@ -1343,7 +1483,8 @@ class Structure:
 
     Parameters
     ----------
-    Same as attributes.
+    title : str
+        The name of the structure.
     """
 
     def __init__(self, title: str) -> None:
@@ -1633,7 +1774,7 @@ class StructureSimulator:
         Dimensions of the region of interest (ROI) for the simulation in
         nm. Depth is required only for 3D data. If ``mask`` is not
         specified, ROI must be provided. Default is None.
-    random_rot_data : {'3D', '2D'} or None, optional
+    random_rot_mode : {'3D', '2D'} or None, optional
         Random rotation mode for the simulation. If None, no rotations
         are applied. Default is '2D'.
     """
@@ -1714,12 +1855,19 @@ class StructureSimulator:
 
         # Mask is given #
         elif mask is not None and mask_info is not None:
-            # Load the ROI and mask attributes
-            pixelsize = mask_info["Camera pixelsize (nm)"]
-            self.x_min = mask_info["x_min"] * pixelsize
-            self.x_max = mask_info["x_max"] * pixelsize
-            self.y_min = mask_info["y_min"] * pixelsize
-            self.y_max = mask_info["y_max"] * pixelsize
+            # Load the ROI and mask attributes (nm; a mask written before
+            # Picasso 1.0 stored its lateral extent in camera pixels)
+            io.check_format_version(
+                mask_info.get(io.FORMAT_VERSION_ATTR), kind="mask"
+            )
+            if io.FORMAT_VERSION_ATTR not in mask_info:
+                from . import legacy
+
+                mask_info = legacy.mask_info_to_nm(mask_info)
+            self.x_min = mask_info["x_min"]
+            self.x_max = mask_info["x_max"]
+            self.y_min = mask_info["y_min"]
+            self.y_max = mask_info["y_max"]
 
             self.width = self.x_max - self.x_min  # width in nm
             self.height = self.y_max - self.y_min  # height in nm
@@ -2045,10 +2193,14 @@ class StructureSimulator:
         centers: bool = True,
         all_mol: bool = True,
         obs_mol: bool = True,
-        pixelsize: int = 130,
+        pixelsize: float | None = None,
     ) -> None:
         """Save center positions, all molecular targets and the observed
         ones in .hdf5 format compatible to read with Picasso: Render.
+
+        The coordinates are saved in nm, with the ROI as the field of
+        view: ``Width``/``Height`` are the number of camera pixels
+        covering it (``floor(extent / pixelsize) + 1``).
 
         Parameters
         ----------
@@ -2063,132 +2215,50 @@ class StructureSimulator:
         obs_mol : bool (default=True)
             Whether or not to save observed positions of molecular
             targets, i.e., after labeling efficiency correction.
-        pixelsize : int (default=130)
-            Camera pixel size to be used to save in Picasso format.
-            Should be specified if no mask is given. Otherwise, the
-            mask metadata should specify it.
+        pixelsize : float, optional
+            Camera pixel size (nm) recorded in the metadata. Required if
+            no mask is given; otherwise the mask metadata's ("Camera
+            pixelsize (nm)") is used. Default is None.
         """
         if self.mask_info is not None:
             pixelsize = self.mask_info["Camera pixelsize (nm)"]
+        if pixelsize is None:
+            raise ValueError(
+                "Pass the camera pixel size (pixelsize, nm) to record in "
+                "the metadata; without a mask there is none to take it "
+                "from."
+            )
+        pixelsize = float(pixelsize)
 
         # yaml metadata
         info = [
             {
-                "Height": int(self.height / pixelsize),
-                "Width": int(self.width / pixelsize),
+                "Height": int(self.height // pixelsize) + 1,
+                "Width": int(self.width // pixelsize) + 1,
                 "Frames": 1,  # some arbitrary number
             },
             {
+                **lib.step_info("SPINNA"),
                 "Pixelsize": pixelsize,
-                "Generated by": "Picasso Localize",
-            },  # Render requires the second element to read the file
+            },
         ]
 
         # centers
         if centers and self.c_pos is not None:
             path = f"{path_base}_centers.hdf5"
-            frame = np.ones(self.N, dtype=np.uint32)
-            lpx = (np.ones(self.N) / pixelsize).astype(np.float32)
-            lpy = lpx
-            x = (self.c_pos[:, 0] / pixelsize).astype(np.float32)
-            y = (self.c_pos[:, 1] / pixelsize).astype(np.float32)
-            if self.depth is not None:
-                # not scaled for picasso compatibility
-                z = self.c_pos[:, 2].astype(np.float32)
-                locs = pd.DataFrame(
-                    {
-                        "frame": frame,
-                        "x": x,
-                        "y": y,
-                        "z": z,
-                        "lpx": lpx,
-                        "lpy": lpy,
-                    }
-                )
-            else:
-                locs = pd.DataFrame(
-                    {
-                        "frame": frame,
-                        "x": x,
-                        "y": y,
-                        "lpx": lpx,
-                        "lpy": lpy,
-                    }
-                )
-            io.save_locs(path, locs, info)
+            io.save_locs(path, coords_to_locs(self.c_pos, lp=1.0), info)
 
         for i, name in enumerate(self.structure.targets):
             # all molecular targets
             if all_mol and self.pos is not None:
-                pos = self.pos[name]
                 path = f"{path_base}_{name}_all_mols.hdf5"
-                frame = np.ones(self.N, dtype=np.uint32)
-                lpx = (self.label_unc[i] * np.ones(self.N) / pixelsize).astype(
-                    np.float32
-                )
-                lpy = lpx
-                x = (pos[:, 0] / pixelsize).astype(np.float32)
-                y = (pos[:, 1] / pixelsize).astype(np.float32)
-                if pos.shape[1] == 3:
-                    # not scaled for picasso compatibility
-                    z = pos[:, 2].astype(np.float32)
-                    locs = pd.DataFrame(
-                        {
-                            "frame": frame,
-                            "x": x,
-                            "y": y,
-                            "z": z,
-                            "lpx": lpx,
-                            "lpy": lpy,
-                        }
-                    )
-                else:
-                    locs = pd.DataFrame(
-                        {
-                            "frame": frame,
-                            "x": x,
-                            "y": y,
-                            "lpx": lpx,
-                            "lpy": lpy,
-                        }
-                    )
+                locs = coords_to_locs(self.pos[name], lp=self.label_unc[i])
                 io.save_locs(path, locs, info)
 
             # observed molecular targets
             if obs_mol and self.pos_obs is not None:
-                pos_obs = self.pos_obs[name]
-                N = len(pos_obs)
                 path = f"{path_base}_{name}_obs_mols.hdf5"
-                frame = np.ones(N, dtype=np.uint32)
-                lpx = (self.label_unc[i] * np.ones(N) / pixelsize).astype(
-                    np.float32
-                )
-                lpy = lpx
-                x = (pos_obs[:, 0] / pixelsize).astype(np.float32)
-                y = (pos_obs[:, 1] / pixelsize).astype(np.float32)
-                if pos_obs.shape[1] == 3:
-                    # not scaled for picasso compatibility
-                    z = (pos_obs[:, 2]).astype(np.float32)
-                    locs = pd.DataFrame(
-                        {
-                            "frame": frame,
-                            "x": x,
-                            "y": y,
-                            "z": z,
-                            "lpx": lpx,
-                            "lpy": lpy,
-                        }
-                    )
-                else:
-                    locs = pd.DataFrame(
-                        {
-                            "frame": frame,
-                            "x": x,
-                            "y": y,
-                            "lpx": lpx,
-                            "lpy": lpy,
-                        }
-                    )
+                locs = coords_to_locs(self.pos_obs[name], lp=self.label_unc[i])
                 io.save_locs(path, locs, info)
 
 
@@ -2647,11 +2717,11 @@ class StructureMixer:
         path: str,
         all_locs: dict,
         lp: float = 1.0,
-        pixelsize: int | None = None,
+        pixelsize: float | None = None,
     ) -> None:
         """Save observed molecules. Each molecular target is saved in
         a separate .hdf5 file. The saved files can be read in Picasso
-        Render.
+        Render. Their coordinates are in nm (see :func:`coords_to_locs`).
 
         Parameters
         ----------
@@ -2667,9 +2737,11 @@ class StructureMixer:
         lp : float (default=1.0)
             Localization precision in nm to be assigned to saved
             molecules.
-        pixelsize : float (default=130.0)
-            Camera pixelsize in nm to be saved. Required for
-            compatibility with Picasso Render.
+        pixelsize : float, optional
+            Camera pixel size in nm recorded in the metadata (Picasso
+            Render needs it). Required if no mask is given; otherwise
+            the mask metadata's ("Camera pixelsize (nm)") is used.
+            Default is None.
         """
         # prepare path for saving
         if not path.endswith(".hdf5"):
@@ -2682,7 +2754,12 @@ class StructureMixer:
                     "Camera pixelsize (nm)"
                 ]
             else:
-                pixelsize = 130
+                raise ValueError(
+                    "Pass the camera pixel size (pixelsize, nm) to record "
+                    "in the metadata; without a mask there is none to take "
+                    "it from."
+                )
+        pixelsize = float(pixelsize)
 
         if self.mask is not None:
             binsize = list(self.mask_info.values())[0]["Binsize (nm)"]
@@ -2697,7 +2774,7 @@ class StructureMixer:
         for tname in self.targets:
             coords = all_locs[tname]
             if len(coords):
-                locs = coords_to_locs(coords, lp=lp, pixelsize=pixelsize)
+                locs = coords_to_locs(coords, lp=lp)
                 info = self.get_metadata(tname, width, height, pixelsize)
                 outpath = os.path.splitext(path)[0] + f"_{tname}.hdf5"
                 io.save_locs(outpath, locs, info)
@@ -2707,10 +2784,12 @@ class StructureMixer:
         target: str,
         width: float,
         height: float,
-        pixelsize: int,
+        pixelsize: float,
     ) -> list[dict]:
         """Return metadata for saving molecules in Picasso format, i.e.,
-        the data that will be saved in .yaml format.
+        the data that will be saved in .yaml format. ``Width``/``Height``
+        are the number of camera pixels covering the ROI
+        (``floor(extent / pixelsize) + 1``).
 
         Parameters
         ----------
@@ -2718,7 +2797,7 @@ class StructureMixer:
             Name of the molecular target to be saved.
         width, height : float
             Width/height of the ROI in nm.
-        pixelsize : int
+        pixelsize : float
             Camera pixel size (nm).
 
         Returns
@@ -2738,16 +2817,13 @@ class StructureMixer:
 
         info = [
             {
-                "Height": int(height / pixelsize),
-                "Width": int(width / pixelsize),
+                "Height": int(height // pixelsize) + 1,
+                "Width": int(width // pixelsize) + 1,
                 "Frames": 1,
             },  # necessary to use in Picasso Render
             {
+                **lib.step_info("SPINNA"),
                 "Pixelsize": pixelsize,
-                "Generated by": "Picasso Localize",
-            },  # necessary to use in Picasso Render
-            {
-                "Generated by": f"Picasso v{__version__} SPINNA",
                 "Label uncertainty (nm)": label_unc,
                 "labeling efficiency (%)": int(100 * le),
                 "Rotations mode": self.random_rot_mode,
@@ -2793,9 +2869,10 @@ class StructureMixer:
 
         For example, if target1 forms monomers and dimers and target2
         forms dimers with target1, the following list of tuples is
-        given:
-        [(target1, target2, 2),
-         (target1, target2, 1)]
+        given::
+
+            [(target1, target2, 2),
+             (target1, target2, 1)]
 
         Parameters
         ----------
@@ -3080,9 +3157,9 @@ class SPINNA:
     (NND) across different combinations of the numbers of the
     structures.
 
-    Provides support for multiprocessing (80% CPU cores used by
-    default). Uses 2-sample Kolmogorov-Smirnov test to compare the
-    fitting scores.
+    Scores the candidates in a pool of worker processes (75% of the
+    CPU cores by default, see ``lib.n_workers``). Uses 2-sample
+    Kolmogorov-Smirnov test to compare the fitting scores.
 
     ...
 
@@ -3108,8 +3185,8 @@ class SPINNA:
         Specifies how many times each simulation with the given
         structure count should be repeated. Default is 1.
     progress_title : str, optional
-        Title of the progress bar displayed during fitting simulations.
-        Default is "Spinning structures".
+        Title of the progress phases reported during fitting, see
+        :meth:`fit`. Default is "Spinning structures".
     """
 
     def __init__(
@@ -3143,10 +3220,10 @@ class SPINNA:
             "coarse-to-fine", "bayesian", "brute-force"
         ] = "coarse-to-fine",
         save: str = "",
-        asynch: bool = True,
+        parallel: bool = True,
         bootstrap: bool = False,
         return_scores: bool = False,
-        callback: lib.ProgressDialog | Literal["console"] | None = None,
+        progress: lib.Progress | Literal["console"] | None = None,
     ) -> (
         tuple[lib.IntArray1D, float]
         | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
@@ -3158,7 +3235,7 @@ class SPINNA:
         ]
     ):
         """Find fitting error for every combination of ``N_structures``
-        using NND comparison to ground truth. Applies multiprocessing
+        using NND comparison to ground truth. Runs in parallel
         and provides progress tracking. Outputs the optimal combination
         of structures and the correspodning score. Uses 2-sample
         Kolmogorov-Smirnov to compare the fitting scores.
@@ -3186,20 +3263,30 @@ class SPINNA:
             Path to save numbers of structures tested and their
             corresponding scores as a .csv file. If '' is given, the
             file is not saved. Default is ''.
-        asynch : bool, optional
-            If True, multiprocessing is used (80% of CPU cores are
-            used). Else, single thread is used for fitting. Default is
-            True.
+        parallel : bool, optional
+            If True, the candidates are scored in a pool of worker
+            processes (75% of the CPU cores, see ``lib.n_workers``); if
+            False, one after another in the calling process. The
+            "bayesian" fitting mode scores one candidate at a time either
+            way. Default is True.
         bootstrap : bool, optional
             If True, bootstrapping is used to estimate the fitting
             error. Default is False.
         return_scores : bool, optional
             If True, scores for all combinations of structures are also
             returned. Default is False.
-        callback : {lib.ProgressDialog, "console", None}, optional
-            Progress bar to track fitting progress. If "console", the
-            progress bar is displayed in the console. If None, no
-            progress bar is displayed. Default is None.
+        progress : lib.Progress, "console" or None, optional
+            Progress tracker, see ``picasso.lib.Progress``: e.g. a
+            ``lib.ProgressDialog``, "console" for a tqdm bar in the
+            console, or None for no reporting. Reports one phase per
+            pass over candidate structure counts, labeled with
+            ``progress_title``: brute force reports one phase over all
+            candidates, coarse-to-fine "<title> | Coarse pass" and
+            "<title> | Fine pass", Bayesian optimization "<title> |
+            Bayesian (initial sampling)" and "<title> | Bayesian
+            (GP-guided)" over the evaluations (shortened if it stops
+            early). Bootstrapping adds "<title> | Bootstrapping i/20"
+            over the candidates near the best fit. Default is None.
 
         Returns
         -------
@@ -3216,10 +3303,10 @@ class SPINNA:
             N_structures,
             fitting_mode=fitting_mode,
             save=save,
-            asynch=asynch,
+            parallel=parallel,
             bootstrap=bootstrap,
             return_scores=return_scores,
-            callback=callback,
+            progress=progress,
         )
 
     def fit_stoichiometry(
@@ -3230,10 +3317,10 @@ class SPINNA:
             "coarse-to-fine", "bayesian", "brute-force"
         ] = "coarse-to-fine",
         save: str = "",
-        asynch: bool = True,
+        parallel: bool = True,
         bootstrap: bool = False,
         return_scores: bool = False,
-        callback: lib.ProgressDialog | Literal["console"] | None = None,
+        progress: lib.Progress | Literal["console"] | None = None,
     ) -> (
         tuple[lib.IntArray1D, float]
         | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
@@ -3245,10 +3332,25 @@ class SPINNA:
 
         Parameters
         ----------
-        N_structures, fitting_mode, save, asynch, bootstrap, return_scores
-            As in :meth:`fit`.
-        callback
-            As in :meth:`fit`.
+        N_structures : lib.IntArray2D or dict
+            Combinations of structure counts to test, as in :meth:`fit`.
+        fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
+            Search strategy, as in :meth:`fit`. Default is
+            "coarse-to-fine".
+        save : str, optional
+            Path of a .csv file for the tested combinations and scores.
+            If '' is given, the file is not saved. Default is ''.
+        parallel : bool, optional
+            As in :meth:`fit`. Default is True.
+        bootstrap : bool, optional
+            If True, bootstrapping is used to estimate the fitting
+            error. Default is False.
+        return_scores : bool, optional
+            If True, scores for all combinations of structures are also
+            returned. Default is False.
+        progress : lib.Progress, "console" or None, optional
+            Progress tracker, see ``picasso.lib.Progress``; reports the
+            phases described in :meth:`fit`. Default is None.
 
         Returns
         -------
@@ -3260,7 +3362,6 @@ class SPINNA:
             KS2 scores of every combination tested. Only returned if
             ``return_scores``.
         """
-        callback = lib.normalize_progress(callback)
         assert fitting_mode in [
             "coarse-to-fine",
             "bayesian",
@@ -3280,24 +3381,53 @@ class SPINNA:
         if N_structures.shape[0] == 1:
             fitting_mode = "brute-force"
 
-        if fitting_mode == "coarse-to-fine":
-            return self.fit_coarse_to_fine(
+        with lib.tracked_progress(
+            progress, self.progress_title, unit="candidate"
+        ) as progress:
+            if fitting_mode == "coarse-to-fine":
+                return self.fit_coarse_to_fine(
+                    N_structures,
+                    save=save,
+                    parallel=parallel,
+                    bootstrap=bootstrap,
+                    progress=progress,
+                )
+            elif fitting_mode == "bayesian":
+                return self.fit_bayesian(
+                    N_structures,
+                    save=save,
+                    bootstrap=bootstrap,
+                    progress=progress,
+                )
+            return self._fit_brute_force(
                 N_structures,
                 save=save,
-                asynch=asynch,
+                parallel=parallel,
                 bootstrap=bootstrap,
-                callback=callback,
-            )
-        elif fitting_mode == "bayesian":
-            return self.fit_bayesian(
-                N_structures,
-                save=save,
-                bootstrap=bootstrap,
-                callback=callback,
+                return_scores=return_scores,
+                progress=progress,
+                label=self.progress_title,
             )
 
+    def _fit_brute_force(
+        self,
+        N_structures: lib.IntArray2D,
+        *,
+        save: str,
+        parallel: bool,
+        bootstrap: bool,
+        return_scores: bool,
+        progress: lib.Progress,
+        label: str,
+    ) -> (
+        tuple[lib.IntArray1D, float]
+        | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
+    ):
+        """Brute-force fit of :meth:`fit_stoichiometry`, reporting one
+        phase ``label`` over ``N_structures`` to the normalized tracker
+        ``progress`` (plus the bootstrap phases)."""
         N_structures, scores = self._run_brute_force(
-            N_structures, asynch, callback
+            N_structures, parallel, progress, label
         )
 
         if save:
@@ -3325,7 +3455,7 @@ class SPINNA:
                 opt_N_structures,
                 opt_proportions,
                 score,
-                callback,
+                progress,
             )
             if return_scores:
                 return result[0], result[1], scores
@@ -3334,9 +3464,13 @@ class SPINNA:
             return opt_proportions, score, scores
         return opt_proportions, score
 
-    def fit_stoichiometry_parallel(self, N_structures: lib.IntArray2D) -> list:
-        """Apply multiprocessing to find best fitting combination of
-        structures.
+    def fit_stoichiometry_async(
+        self,
+        N_structures: lib.IntArray2D,
+        executor: futures.Executor | None = None,
+    ) -> list:
+        """Start scoring combinations of structures in a pool of worker
+        processes and return without waiting for them.
 
         Parameters
         ----------
@@ -3345,25 +3479,27 @@ class SPINNA:
             simulated for each iteration. Shape (N, M), where N is the
             number of simulations to be tested and M is the number of
             structures in mixer.
+        executor : concurrent.futures.Executor, optional
+            Executor the tasks are submitted to; the caller shuts it
+            down. Default is None: a new ``ProcessPoolExecutor`` using
+            ``lib.n_workers()`` processes, which is shut down once its
+            tasks are done.
 
         Returns
         -------
         fs : list of Futures
-            Contain the scoring for each combination of structures
+            Contain the scoring for each combination of structures, one
+            per task of ``N_TASKS`` (equal parts of ``N_structures``);
+            pass them to :meth:`scores_from_futures` once all are done.
         """
-        # get number of threads and tasks
-        n_workers = lib.n_workers()
-
         # split N_structures into groups that are tested by each Process
         # separately
-        N = N_structures.shape[0]
-        structures_per_task = [
-            int(N / N_TASKS + 1) if _ < N % N_TASKS else int(N / N_TASKS)
-            for _ in range(N_TASKS)
-        ]
+        structures_per_task = _task_sizes(N_structures.shape[0])
         start_indices = np.cumsum([0] + structures_per_task[:-1])
         fs = []
-        executor = futures.ProcessPoolExecutor(n_workers)
+        own_executor = executor is None
+        if own_executor:
+            executor = futures.ProcessPoolExecutor(lib.n_workers())
         # call NN_scorer for each group of N_structures
         for i, n_neighbors_task in zip(start_indices, structures_per_task):
             fs.append(
@@ -3372,6 +3508,9 @@ class SPINNA:
                     N_structures[i : i + n_neighbors_task],
                 )
             )
+        if own_executor:
+            # the submitted tasks keep running; the processes exit after
+            executor.shutdown(wait=False)
         return fs
 
     def fit_coarse_to_fine(
@@ -3380,18 +3519,18 @@ class SPINNA:
         coarse_fraction: float = 0.1,
         radius: float = BOOTSTRAP_DISTANCE,
         save: str = "",
-        asynch: bool = True,
+        parallel: bool = True,
         bootstrap: bool = False,
-        callback: lib.ProgressDialog | Literal["console"] | None = None,
+        progress: lib.Progress | Literal["console"] | None = None,
     ) -> (
         tuple[lib.IntArray1D, float]
         | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
     ):
         """Two-pass coarse-to-fine fitting.
 
-        Pass 1: evaluate a random subsample of N_structures.
-        Pass 2: evaluate the full-resolution neighborhood around
-                the coarse-pass winner.
+        - Pass 1: evaluate a random subsample of N_structures.
+        - Pass 2: evaluate the full-resolution neighborhood around
+          the coarse-pass winner.
 
         Parameters
         ----------
@@ -3404,8 +3543,22 @@ class SPINNA:
             Radius (in %-proportion space) around the coarse winner
             used to select candidates for the fine pass. Default is
             BOOTSTRAP_DISTANCE.
-        save, asynch, bootstrap, callback
-            Same as in ``fit``.
+        save : str, optional
+            Path of a .csv file for the tested combinations and scores,
+            as in :meth:`fit`. Default is ''.
+        parallel : bool, optional
+            If True, the candidates are scored in a pool of worker
+            processes, see :meth:`fit`. Default is True.
+        bootstrap : bool, optional
+            If True, bootstrapping is used to estimate the fitting
+            error. Default is False.
+        progress : lib.Progress, "console" or None, optional
+            Progress tracker, see ``picasso.lib.Progress``: e.g. a
+            ``lib.ProgressDialog``, "console" for a tqdm bar in the
+            console, or None for no reporting. Reports "<title> |
+            Coarse pass" and "<title> | Fine pass" over the candidates
+            of each pass (``progress_title`` is the title), plus the
+            bootstrap phases (see :meth:`fit`). Default is None.
 
         Returns
         -------
@@ -3414,7 +3567,33 @@ class SPINNA:
         score : float or tuple of floats
             KS2 score of that fit.
         """
-        callback = lib.normalize_progress(callback)
+        with lib.tracked_progress(
+            progress, self.progress_title, unit="candidate"
+        ) as progress:
+            return self._fit_coarse_to_fine(
+                N_structures,
+                coarse_fraction,
+                radius,
+                save,
+                parallel,
+                bootstrap,
+                progress,
+            )
+
+    def _fit_coarse_to_fine(
+        self,
+        N_structures: lib.IntArray2D | dict,
+        coarse_fraction: float,
+        radius: float,
+        save: str,
+        parallel: bool,
+        bootstrap: bool,
+        progress: lib.Progress,
+    ) -> (
+        tuple[lib.IntArray1D, float]
+        | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
+    ):
+        """:meth:`fit_coarse_to_fine` with a normalized tracker."""
         if isinstance(N_structures, dict):
             N_structures = self.mixer.convert_N_structures_to_array(
                 N_structures
@@ -3429,19 +3608,13 @@ class SPINNA:
         N_coarse = N_structures[coarse_idx]
 
         # keep the caller-supplied title as a prefix so that phase
-        # labels still carry round/model context
-        base_title = self.progress_title
-        coarse_title = (
-            f"{base_title} | Coarse pass" if base_title else "Coarse pass"
-        )
-        fine_title = f"{base_title} | Fine pass" if base_title else "Fine pass"
+        # labels still carry round/model context (the title itself is
+        # left as it is, so repeated calls do not stack the suffixes)
+        coarse_title = _phase_label(self.progress_title, "Coarse pass")
+        fine_title = _phase_label(self.progress_title, "Fine pass")
 
-        # adjust the progress bar
-        callback.setMaximum(n_coarse)
-        callback.zero_progress(coarse_title)
-        self.progress_title = coarse_title
         N_coarse, scores_coarse = self._run_brute_force(
-            N_coarse, asynch, callback
+            N_coarse, parallel, progress, coarse_title
         )
 
         coarse_best = N_coarse[np.argmin(scores_coarse)]
@@ -3453,17 +3626,14 @@ class SPINNA:
             radius=radius,
         )
 
-        # adjust the progress bar again
-        callback.setMaximum(len(N_fine))
-        callback.zero_progress(fine_title)
-        self.progress_title = fine_title
-        spinna_results = self.fit_stoichiometry(
+        spinna_results = self._fit_brute_force(
             N_fine,
-            fitting_mode="brute-force",
-            asynch=asynch,
+            save="",
+            parallel=parallel,
             bootstrap=bootstrap,
             return_scores=True,
-            callback=callback,
+            progress=progress,
+            label=fine_title,
         )
         if save:
             # save the results of both the coarse and fine pass
@@ -3511,7 +3681,7 @@ class SPINNA:
         n_iterations: int = 80,
         save: str = "",
         bootstrap: bool = False,
-        callback: lib.ProgressDialog | Literal["console"] | None = None,
+        progress: lib.Progress | Literal["console"] | None = None,
     ) -> (
         tuple[lib.IntArray1D, float]
         | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
@@ -3539,8 +3709,16 @@ class SPINNA:
         bootstrap : bool, optional
             If True, bootstrapping is used to estimate the fitting
             error. Default is False.
-        callback : {lib.ProgressDialog, "console", None}, optional
-            Progress bar. Default is None.
+        progress : lib.Progress, "console" or None, optional
+            Progress tracker, see ``picasso.lib.Progress``: e.g. a
+            ``lib.ProgressDialog``, "console" for a tqdm bar in the
+            console, or None for no reporting. Reports "<title> |
+            Bayesian (initial sampling)" over the ``n_initial``
+            evaluations and "<title> | Bayesian (GP-guided)" over the
+            ``n_iterations`` evaluations, whose maximum shrinks to the
+            evaluations run if it stops early (``progress_title`` is the
+            title), plus the bootstrap phases (see :meth:`fit`). Default
+            is None.
 
         Returns
         -------
@@ -3549,8 +3727,31 @@ class SPINNA:
         score : float or tuple of floats
             KS2 score of the best fit.
         """
+        with lib.tracked_progress(
+            progress, self.progress_title, unit="candidate"
+        ) as progress:
+            return self._fit_bayesian(
+                N_structures,
+                n_initial,
+                n_iterations,
+                save,
+                bootstrap,
+                progress,
+            )
 
-        callback = lib.normalize_progress(callback)
+    def _fit_bayesian(
+        self,
+        N_structures: lib.IntArray2D | dict,
+        n_initial: int,
+        n_iterations: int,
+        save: str,
+        bootstrap: bool,
+        progress: lib.Progress,
+    ) -> (
+        tuple[lib.IntArray1D, float]
+        | tuple[tuple[lib.IntArray1D, ...], tuple[float, ...]]
+    ):
+        """:meth:`fit_bayesian` with a normalized tracker."""
         if isinstance(N_structures, dict):
             N_structures = self.mixer.convert_N_structures_to_array(
                 N_structures
@@ -3588,7 +3789,7 @@ class SPINNA:
             evaluated=evaluated,
             scores=scores,
             n_initial=n_initial,
-            callback=callback,
+            progress=progress,
             title=init_title,
         )
 
@@ -3596,19 +3797,18 @@ class SPINNA:
         # skipped when the initial design already covered the whole
         # search space (a zero range would show as a busy indicator)
         if n_iterations > 0:
-            callback.zero_progress(gp_title)
-            callback.setMaximum(n_iterations)
+            lib.start_phase(progress, gp_title, n_iterations)
             evaluated, scores, _ = self._bayesian_gp_phase(
                 proportions=proportions,
                 N_structures=N_structures,
                 evaluated=evaluated,
                 scores=scores,
                 n_iterations=n_iterations,
-                callback=callback,
+                progress=progress,
                 eval_count=0,
             )
             # fill the bar (the maximum was shrunk on early stopping)
-            callback.set_value(callback.maximum())
+            progress.set_value(progress.maximum())
 
         # collect results for evaluated candidates only
         N_evaluated = N_structures[evaluated]
@@ -3629,7 +3829,7 @@ class SPINNA:
                 opt_N_structures,
                 opt_proportions,
                 score,
-                callback,
+                progress,
             )
         return opt_proportions, score
 
@@ -3640,21 +3840,23 @@ class SPINNA:
         evaluated: np.ndarray,
         scores: np.ndarray,
         n_initial: int,
-        callback,
+        progress: lib.Progress,
         title: str,
     ) -> None:
-        """Run Phase 1 of Bayesian optimization: farthest-point sampling.
+        """Run Phase 1 of Bayesian optimization: farthest-point sampling,
+        reported as the phase ``title`` over the ``n_initial``
+        evaluations.
 
         Modifies ``evaluated`` and ``scores`` in place.
         """
-        callback.zero_progress(title)
-        callback.setMaximum(n_initial)
+        lib.start_phase(progress, title, n_initial)
 
         init_idx = self._farthest_point_sampling(proportions, n_initial)
         for eval_count, idx in enumerate(init_idx, start=1):
             scores[idx] = self._evaluate_single(N_structures[idx])
             evaluated[idx] = True
-            callback.set_value(eval_count)
+            progress.set_value(eval_count)
+        progress.set_value(n_initial)
 
     def _save_bayesian_csv(self, N_evaluated, scores_evaluated, path):
         """Write evaluated candidates and their scores to ``path``."""
@@ -3680,7 +3882,7 @@ class SPINNA:
         evaluated: np.ndarray,
         scores: np.ndarray,
         n_iterations: int,
-        callback,
+        progress: lib.Progress,
         eval_count: int,
     ) -> tuple[np.ndarray, np.ndarray, int]:
         """Run the GP-guided acquisition phase of Bayesian optimization.
@@ -3702,8 +3904,10 @@ class SPINNA:
             Scores array (modified in-place).
         n_iterations : int
             Maximum number of GP-guided iterations.
-        callback : lib.ProgressType
-            Progress tracker (see ``lib.normalize_progress``).
+        progress : lib.Progress
+            Normalized progress tracker (see ``lib.normalize_progress``)
+            whose current phase counts the evaluations; its maximum is
+            shrunk to the evaluations run on early stopping.
         eval_count : int
             Number of evaluations already completed (for progress display).
 
@@ -3750,7 +3954,7 @@ class SPINNA:
             evaluated[best_idx] = True
             eval_count += 1
 
-            callback.set_value(eval_count)
+            progress.set_value(eval_count)
 
             # early stopping
             current_best = scores[evaluated].min()
@@ -3762,7 +3966,7 @@ class SPINNA:
             if no_improvement_count >= patience:
                 # shrink the progress target so the bar reaches 100%
                 # naturally instead of jumping at the end
-                callback.setMaximum(eval_count)
+                progress.setMaximum(eval_count)
                 break
 
         return evaluated, scores, eval_count
@@ -3770,8 +3974,9 @@ class SPINNA:
     def _run_brute_force(
         self,
         N_structures: lib.IntArray2D,
-        asynch: bool,
-        callback: lib.ProgressType,
+        parallel: bool,
+        progress: lib.Progress,
+        label: str,
     ) -> tuple[lib.IntArray2D, lib.FloatArray1D]:
         """Score ``N_structures`` candidates, dispatching to parallel
         or single-thread mode.
@@ -3780,31 +3985,42 @@ class SPINNA:
         ----------
         N_structures : lib.IntArray2D
             Candidates to evaluate.
-        asynch : bool
-            If True, multiprocessing is used.
-        callback : lib.ProgressType
-            Progress tracker (see ``lib.normalize_progress``).
+        parallel : bool
+            If True, the candidates are scored in a pool of worker
+            processes; if False, in the calling process.
+        progress : lib.Progress
+            Normalized progress tracker (see ``lib.normalize_progress``).
+            Reports the phase ``label`` over the candidates scored.
+        label : str
+            Label of the progress phase.
 
         Returns
         -------
         N_structures : lib.IntArray2D
         scores : lib.FloatArray1D
         """
-        if not asynch:
-            return self.NN_scorer(N_structures, callback=callback)
-        fs = self.fit_stoichiometry_parallel(N_structures)
-        N = len(fs)
-        N_ = N_structures.shape[0]
-        callback.description_base = self.progress_title
-        callback.setMaximum(N_)
-        while self.n_futures_done(fs) < N:
-            fd = self.n_futures_done(fs)
-            fd_ = int(fd * N_ / N)
-            if fd > 0:
-                callback.set_value(fd_)
-            time.sleep(0.1)
-        callback.set_value(N_)
-        return self.scores_from_futures(fs)
+        if not parallel:
+            return self._score(N_structures, progress, label)
+        n_candidates = N_structures.shape[0]
+        lib.start_phase(progress, label, n_candidates, unit="candidate")
+        sizes = _task_sizes(n_candidates)
+        executor = futures.ProcessPoolExecutor(lib.n_workers())
+        try:
+            fs = self.fit_stoichiometry_async(N_structures, executor)
+            # report the candidates of the finished tasks from this
+            # (the calling) thread until all are done
+            while True:
+                n_done = sum(n for f, n in zip(fs, sizes) if f.done())
+                if n_done == n_candidates:
+                    break
+                progress.set_value(n_done)
+                time.sleep(0.1)
+            result = self.scores_from_futures(fs)
+        finally:
+            # also stops the workers if the user canceled
+            executor.shutdown(wait=False, cancel_futures=True)
+        progress.set_value(n_candidates)
+        return result
 
     def _run_bootstrap(
         self,
@@ -3812,7 +4028,7 @@ class SPINNA:
         opt_N_structures: lib.IntArray1D,
         opt_proportions: lib.FloatArray1D,
         score: float,
-        callback: lib.ProgressType,
+        progress: lib.Progress,
     ) -> tuple[tuple, tuple]:
         """Bootstrap the best-fit result to estimate uncertainty.
 
@@ -3829,13 +4045,40 @@ class SPINNA:
             Best-fit proportions.
         score : float
             Best-fit KS2 score.
-        callback : lib.ProgressType
-            Progress tracker (see ``lib.normalize_progress``).
+        progress : lib.Progress
+            Normalized progress tracker (see ``lib.normalize_progress``).
+            Reports "<title> | Bootstrapping i/N" over the candidates
+            near the best fit for each round, where the title is
+            ``progress_title``.
 
         Returns
         -------
         (opt_proportions, props_std) : tuple
         (score, score_std) : tuple
+        """
+        boot_props, bootstrap_scores = self._bootstrap_samples(
+            N_structures, opt_N_structures, progress
+        )
+        score_std = np.std(bootstrap_scores)
+        props_std = np.std(boot_props, axis=0)
+        return (opt_proportions, props_std), (score, score_std)
+
+    def _bootstrap_samples(
+        self,
+        N_structures: lib.IntArray2D,
+        opt_N_structures: lib.IntArray1D,
+        progress: lib.Progress,
+    ) -> tuple[lib.FloatArray2D, lib.FloatArray1D]:
+        """Refit the structure proportions to data simulated from the
+        best fit, ``N_BOOTSTRAPS`` times, see :meth:`_run_bootstrap`.
+
+        Returns
+        -------
+        boot_props : lib.FloatArray2D
+            Best-fitting proportions of each bootstrap round, shape
+            (N_BOOTSTRAPS, n_structures).
+        bootstrap_scores : lib.FloatArray1D
+            Best KS2 score of each bootstrap round.
         """
         exp_dists_gt = deepcopy(self.dists_gt)
         N_structures_subset = self.get_subset_N_structures(
@@ -3843,30 +4086,31 @@ class SPINNA:
         )
         bootstrap_scores = []
         boot_props = []
-        for i in range(N_BOOTSTRAPS):
-            # NN_scorer below re-arms the progress tracker (title, range
-            # and ETA baseline) for each bootstrap round
-            self.progress_title = (
-                f"Bootstrapping {i+1}/{N_BOOTSTRAPS}; spinning structures"
-            )
-            gt_coords_boot = self.mixer.run_simulation(opt_N_structures)
-            self.dists_gt = get_NN_dist_experimental(
-                gt_coords_boot, self.mixer
-            )
-            N_structures_boot, scores_boot = self.NN_scorer(
-                N_structures_subset, callback=callback
-            )
-            index_boot = np.argmin(scores_boot)
-            bootstrap_scores.append(scores_boot[index_boot])
-            boot_props.append(
-                self.mixer.convert_counts_to_props(
-                    N_structures_boot[index_boot]
+        try:
+            for i in range(N_BOOTSTRAPS):
+                # a new phase (title, range and ETA baseline) per round
+                label = _phase_label(
+                    self.progress_title,
+                    f"Bootstrapping {i + 1}/{N_BOOTSTRAPS}",
                 )
-            )
-        self.dists_gt = exp_dists_gt
-        score_std = np.std(bootstrap_scores)
-        props_std = np.std(boot_props, axis=0)
-        return (opt_proportions, props_std), (score, score_std)
+                gt_coords_boot = self.mixer.run_simulation(opt_N_structures)
+                self.dists_gt = get_NN_dist_experimental(
+                    gt_coords_boot, self.mixer
+                )
+                N_structures_boot, scores_boot = self._score(
+                    N_structures_subset, progress, label
+                )
+                index_boot = np.argmin(scores_boot)
+                bootstrap_scores.append(scores_boot[index_boot])
+                boot_props.append(
+                    self.mixer.convert_counts_to_props(
+                        N_structures_boot[index_boot]
+                    )
+                )
+        finally:
+            # also when canceled, so the instance keeps the real data
+            self.dists_gt = exp_dists_gt
+        return np.array(boot_props), np.array(bootstrap_scores)
 
     def _evaluate_single(self, N_row: lib.IntArray1D) -> float:
         """Evaluate a single candidate: simulate and score.
@@ -3937,7 +4181,7 @@ class SPINNA:
     def NN_scorer(
         self,
         N_structures: lib.IntArray2D,
-        callback: lib.ProgressType | Literal["console"] | None = None,
+        progress: lib.Progress | Literal["console"] | None = None,
     ) -> tuple[lib.IntArray2D, lib.FloatArray1D]:
         """Score the simulations similarity to the ground truth dataset
         based on their nearest neighbor distances distribution using
@@ -3953,10 +4197,12 @@ class SPINNA:
             simulated for each iteration. Shape (N, M), where N is the
             number of simulations to be tested and M is the number of
             structures in mixer.
-        callback : {lib.ProgressType, "console", None}, optional
-            Progress bar to track fitting progress. If "console", the
-            progress bar is displayed in the console. If None, no
-            progress bar is displayed. Default is None.
+        progress : lib.Progress, "console" or None, optional
+            Progress tracker, see ``picasso.lib.Progress``: e.g. a
+            ``lib.ProgressDialog``, "console" for a tqdm bar in the
+            console, or None for no reporting. Reports one phase,
+            labeled with ``progress_title``, over the candidates.
+            Default is None.
 
         Returns
         -------
@@ -3965,14 +4211,24 @@ class SPINNA:
         scores : lib.FloatArray1D
             1D array with fit scores for each combination of structures.
         """
-        # Run simulations for each structure count and score them #
-        callback = lib.normalize_progress(callback, self.progress_title)
-        callback.description_base = self.progress_title
-        callback.zero_progress(self.progress_title)
-        callback.setMaximum(N_structures.shape[0])
-        scores = np.zeros((N_structures.shape[0],))
+        with lib.tracked_progress(
+            progress, self.progress_title, unit="candidate"
+        ) as progress:
+            return self._score(N_structures, progress, self.progress_title)
 
-        for ii in range(N_structures.shape[0]):
+    def _score(
+        self,
+        N_structures: lib.IntArray2D,
+        progress: lib.Progress,
+        label: str,
+    ) -> tuple[lib.IntArray2D, lib.FloatArray1D]:
+        """:meth:`NN_scorer` in this process, reporting the phase
+        ``label`` over the candidates to the normalized tracker
+        ``progress``."""
+        n_candidates = N_structures.shape[0]
+        lib.start_phase(progress, label, n_candidates, unit="candidate")
+        scores = np.zeros((n_candidates,))
+        for ii in range(n_candidates):
             N = N_structures[ii]
             # calculate NNDs over self.N_sim repeated simulations
             dists_sim = get_NN_dist_simulated(
@@ -3980,7 +4236,8 @@ class SPINNA:
             )
             # score the simulation results
             scores[ii] = NND_score(dists_sim, self.dists_gt)
-            callback.set_value(ii)
+            progress.set_value(ii + 1)
+        progress.set_value(n_candidates)
         return N_structures, scores
 
     def get_subset_N_structures(
@@ -4085,9 +4342,9 @@ def _fit_label_unc_for_target(
     depth: float | None,
     random_rot_mode,
     N_sim: int,
-    asynch: bool,
+    parallel: bool,
     savedir: str,
-    callback,
+    progress: lib.Progress,
     fitting_mode: Literal[
         "coarse-to-fine", "bayesian", "brute-force"
     ] = "coarse-to-fine",
@@ -4112,16 +4369,58 @@ def _fit_label_unc_for_target(
         Starting-point values (first element of each list) for every target.
     nn_counts_keys : list of str
         Keys for the nn_counts dict (used to reset counts per trial).
-    ...remaining parameters forwarded to compare_models_given_label_unc.
+    exp_data : dict
+        Molecular targets' names as keys and spatial coordinates of the
+        observed molecules as values.
+    granularity : int
+        Granularity as in :func:`generate_N_structures`.
+    le : dict
+        Labeling efficiency for each molecular target species.
+    mask_dict : dict or None
+        Dictionary of the form {"mask": mask, "info": mask_info}, or
+        None if no mask is used.
+    width, height, depth : float or None
+        Width, height and depth of the simulated ROI in nm, see
+        :func:`compare_models_given_label_unc`.
+    random_rot_mode : {"2D", "3D", None}
+        Mode of random rotation of structures.
+    N_sim : int
+        Number of times each simulation is repeated.
+    parallel : bool
+        Whether the candidates are scored in a pool of worker
+        processes, see ``SPINNA.fit``.
+    savedir : str
+        Directory where the fitting scores are saved as .csv files. If
+        "" is given, the files are not saved.
+    progress : lib.Progress
+        Normalized progress tracker (see ``lib.normalize_progress``),
+        passed to :func:`compare_models_given_label_unc`.
+    fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
+        How the stoichiometry search space is explored; see
+        :meth:`SPINNA.fit`. Default is "coarse-to-fine".
+    round_counter : list, optional
+        One-element list counting the rounds run so far, see
+        :func:`compare_models_given_label_unc`. Default is None.
+    total_rounds : int, optional
+        Total number of rounds, shown alongside ``round_counter``.
+        Default is None.
+
+    Notes
+    -----
+    The parameters from ``exp_data`` on are forwarded to
+    :func:`compare_models_given_label_unc`.
 
     Returns
     -------
     best_l_unc : float
         The label-uncertainty value that produced the lowest KS2 score.
+    scores : list of float or None
+        KS2 score of each candidate value, or None if only one value
+        was given (and nothing was fitted).
     """
     l_unc = label_unc[target]
     if len(l_unc) == 1:
-        return l_unc[0]
+        return float(l_unc[0]), None
 
     # build models containing only the target's monomers
     target_models = [
@@ -4134,6 +4433,7 @@ def _fit_label_unc_for_target(
 
     best_score = np.inf
     best_l_unc = 5.0
+    scores = []
     for k, l_unc_ in enumerate(l_unc):
         progress_title = (
             f"Fitting label uncertainty for {target}: "
@@ -4154,18 +4454,206 @@ def _fit_label_unc_for_target(
             random_rot_mode=random_rot_mode,
             nn_counts=nn_counts,
             N_sim=N_sim,
-            asynch=asynch,
+            parallel=parallel,
             savedir=savedir,
-            callback=callback,
+            progress=progress,
             progress_title=progress_title,
             fitting_mode=fitting_mode,
             round_counter=round_counter,
             total_rounds=total_rounds,
         )[0]
+        scores.append(float(score))
         if score < best_score:
             best_score = score
             best_l_unc = l_unc_
-    return float(best_l_unc)
+    return float(best_l_unc), scores
+
+
+def _fit_label_uncertainties(
+    targets: list[str],
+    models: list[list[Structure]],
+    label_unc: dict,
+    nn_counts_keys: list,
+    progress: lib.Progress,
+    round_counter: list,
+    total_rounds: int,
+    **fit_kwargs,
+) -> tuple[dict, dict]:
+    """Fit the label uncertainty of each target in turn, see
+    :func:`fit_label_uncertainty`, with a normalized tracker and the
+    round counting of :func:`compare_models`.
+
+    While one target is fitted, the other targets take the first of
+    their candidate values. ``fit_kwargs`` are the remaining arguments
+    of :func:`_fit_label_unc_for_target`.
+
+    Returns
+    -------
+    fitted : dict
+        Best-fitting label uncertainty (nm) of each target in
+        ``targets``.
+    scores : dict
+        For each target with more than one candidate value, a dict
+        with "candidates" (nm) and "scores" (KS2 score of each).
+    """
+    # used for the fitting of label uncertainties, each target must be
+    # specified
+    label_unc_start = {
+        target: float(lunc[0]) for target, lunc in label_unc.items()
+    }
+    fitted = {}
+    scores = {}
+    for target in targets:
+        fitted[target], target_scores = _fit_label_unc_for_target(
+            target=target,
+            models=models,
+            label_unc=label_unc,
+            label_unc_input_=label_unc_start,
+            nn_counts_keys=nn_counts_keys,
+            progress=progress,
+            round_counter=round_counter,
+            total_rounds=total_rounds,
+            **fit_kwargs,
+        )
+        if target_scores is not None:
+            scores[target] = {
+                "candidates": [float(c) for c in label_unc[target]],
+                "scores": target_scores,
+            }
+    return fitted, scores
+
+
+def _nn_counts_keys(targets: list[str]) -> list[str]:
+    """Keys "target1-target2" of the NN counts of all pairs of
+    targets."""
+    return [
+        f"{target1}-{target2}"
+        for ii, target1 in enumerate(targets)
+        for target2 in targets[ii:]
+    ]
+
+
+def fit_label_uncertainty(
+    models: list[list[Structure]],
+    exp_data: dict,
+    granularity: int,
+    label_unc: dict,
+    le: dict,
+    N_sim: int = 1,
+    mask_dict: dict | None = None,
+    width: float | None = None,
+    height: float | None = None,
+    depth: float | None = None,
+    random_rot_mode: Literal["2D", "3D"] | None = "2D",
+    parallel: bool = True,
+    savedir: str = "",
+    progress: lib.Progress | Literal["console"] | None = None,
+    fitting_mode: Literal[
+        "coarse-to-fine", "bayesian", "brute-force"
+    ] = "coarse-to-fine",
+) -> tuple[dict, dict]:
+    """Fit the label uncertainty of each molecular target species.
+
+    For each target with more than one candidate value in
+    ``label_unc``, every candidate is scored by fitting the monomers of
+    that target (in each model) to the nearest neighbor distances of
+    the target to itself; the candidate with the lowest
+    Kolmogorov-Smirnov two-sample statistic (KS2) wins. While one
+    target is fitted, the other targets take the first of their
+    candidate values. This is the first step of
+    :func:`compare_models`, which then compares the models with the
+    fitted label uncertainties.
+
+    Parameters
+    ----------
+    models : list of lists of Structure
+        Each element contains the list of structures that form a SPINNA
+        model. Only the monomers (structures with a single molecule of
+        one target) are used.
+    exp_data : dict
+        Dictionary with molecular targets' names as keys and spatial
+        coordinates of the observed molecules as values.
+    granularity : int
+        Granularity as in ``generate_N_structures``.
+    label_unc : dict
+        Candidate label uncertainties (nm) of each molecular target
+        species, a list of floats per target. A list with one value
+        fixes the label uncertainty of that target. Not modified.
+    le : dict
+        Labeling efficiency of each molecular target species.
+    N_sim : int, optional
+        Number of times each simulation is repeated to obtain smoother
+        NND histograms. Default is 1.
+    mask_dict : dict or None, optional
+        Dictionary of the form {"mask": mask, "info": mask_info}, see
+        :func:`compare_models`. Default is None.
+    width, height, depth : float or None, optional
+        Width, height and depth of the simulated ROI in nm, see
+        :func:`compare_models`. Default is None.
+    random_rot_mode : {"2D", "3D"} or None, optional
+        Mode of random rotation of structures, see
+        :func:`compare_models`. Default is "2D".
+    parallel : bool, optional
+        If True, the candidates are scored in a pool of worker
+        processes (75% of the CPU cores, see ``lib.n_workers``); if
+        False, one after another in the calling process. Default is
+        True.
+    savedir : str, optional
+        Path to the directory where the fitting scores are saved as
+        .csv files. If "" is given, the files are not saved. Default
+        is "".
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Every stoichiometry fit (one per model
+        and candidate value) reports the phases of :meth:`SPINNA.fit`,
+        titled "[Round r/R] Fitting label uncertainty for <target>:
+        <value> nm (k/K) | model m/M". Default is None.
+    fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
+        How the stoichiometry search space is explored, see
+        :func:`compare_models`. Default is "coarse-to-fine".
+
+    Returns
+    -------
+    label_unc : dict
+        Best-fitting label uncertainty (nm) of each molecular target
+        species of the models, a float per target.
+    scores : dict
+        For each target with more than one candidate value, a dict with
+        "candidates" (the candidate label uncertainties, nm) and
+        "scores" (the KS2 score of each candidate; lower is better).
+    """
+    targets = targets_from_structures(models[0])
+    n_models = len(models)
+    total_rounds = sum(
+        len(label_unc[target]) * n_models
+        for target in targets
+        if len(label_unc[target]) > 1
+    )
+    with lib.tracked_progress(
+        progress, "Spinning structures", unit="candidate"
+    ) as progress:
+        return _fit_label_uncertainties(
+            targets=targets,
+            models=models,
+            label_unc=label_unc,
+            nn_counts_keys=_nn_counts_keys(targets),
+            progress=progress,
+            round_counter=[0],
+            total_rounds=total_rounds,
+            exp_data=exp_data,
+            granularity=granularity,
+            le=le,
+            mask_dict=mask_dict,
+            width=width,
+            height=height,
+            depth=depth,
+            random_rot_mode=random_rot_mode,
+            N_sim=N_sim,
+            parallel=parallel,
+            savedir=savedir,
+            fitting_mode=fitting_mode,
+        )
 
 
 def _compute_nn_counts(
@@ -4179,13 +4667,17 @@ def _compute_nn_counts(
     Parameters
     ----------
     targets : list of str
+        Names of the molecular targets.
     models : list of lists of Structure
+        Models whose structures are scanned for NN counts.
     nn_counts : dict
-        Updated in-place and returned.
+        NN count per "target1-target2" key. Updated in-place and
+        returned.
 
     Returns
     -------
     nn_counts : dict
+        The updated ``nn_counts``.
     """
     for ii, target1 in enumerate(targets):
         for target2 in targets[ii:]:
@@ -4211,9 +4703,9 @@ def compare_models(
     height: float | None = None,
     depth: float | None = None,
     random_rot_mode: Literal["2D", "3D"] | None = "2D",
-    asynch: bool = True,
+    parallel: bool = True,
     savedir: str = "",
-    callback: lib.ProgressDialog | Literal["console"] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
     fitting_mode: Literal[
         "coarse-to-fine", "bayesian", "brute-force"
     ] = "coarse-to-fine",
@@ -4235,7 +4727,9 @@ def compare_models(
     label_unc : dict
         Dictionary specifying the label uncertainty for each molecular
         target species. Keys specify the species and values are lists
-        of floats.
+        of floats. The label uncertainties are fitted first (see
+        ``fit_label_uncertainty``), and the fitted values replace the
+        lists in ``label_unc``.
     le : dict
         Dictionary specifying the labeling efficiency for each
         molecular target species. Keys specify the species and values
@@ -4260,17 +4754,26 @@ def compare_models(
         rotated randomly in 3D. If "2D", structures are rotated
         randomly in 2D about z axis. If None, structures are not
         rotated. Default is "2D".
-    asynch : bool, optional
-        If True, multiprocessing is used for fitting. Else, single
-        thread is used. Default is True.
+    parallel : bool, optional
+        If True, the candidates are scored in a pool of worker
+        processes (75% of the CPU cores, see ``lib.n_workers``); if
+        False, one after another in the calling process. The
+        "bayesian" fitting mode scores one candidate at a time
+        either way. Default is True.
     savedir : str, optional
         Path to the directory where the fitting scores are saved as
         .csv files. If "" is given, the files are not saved. Default
         is "".
-    callback : {lib.ProgressDialog, "console", None}, optional
-        Progress bar to track fitting progress. If "console", the
-        progress bar is displayed in the console. If None, no
-        progress bar is displayed. Default is None.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Every stoichiometry fit (one per model
+        and label uncertainty tested) reports the phases of
+        :meth:`SPINNA.fit`, titled "[Round r/R] Fitting label
+        uncertainty for <target>: <value> nm (k/K) | model m/M" while
+        the label uncertainties are fitted and "[Round r/R] Final
+        comparison, label_unc=<values> | model m/M" for the final
+        comparison of the models. Default is None.
     fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
         If "coarse-to-fine", the fitting is done in two steps: first,
         a coarse grid of structure combinations is tested, (10% of
@@ -4297,22 +4800,8 @@ def compare_models(
         data.
     """
     # extract the molecular targets from the models
-    targets = []
-    for structure in models[0]:
-        for target in structure.targets:
-            if target not in targets:
-                targets.append(target)
-
-    nn_counts = {}
-    for ii, target1 in enumerate(targets):
-        for target2 in targets[ii:]:
-            nn_counts[f"{target1}-{target2}"] = 0
-
-    # used for the fitting of label uncertainties, each target must be
-    # specified
-    label_unc_input_ = {
-        target: float(lunc[0]) for target, lunc in label_unc.items()
-    }
+    targets = targets_from_structures(models[0])
+    nn_counts = {key: 0 for key in _nn_counts_keys(targets)}
 
     # count the total number of SPINNA rounds (one per fit_stoichiometry
     # call) so the progress titles can show "Round X/Y"
@@ -4323,16 +4812,21 @@ def compare_models(
             total_rounds += len(label_unc[target]) * n_models
     round_counter = [0]
 
-    # First we fit label_unc for each target, where we only focus on the
-    # structures that contain the target. The fitting can be skipped if
-    # label_unc is already provided without the search space.
-    for target in targets:
-        label_unc[target] = _fit_label_unc_for_target(
-            target=target,
+    with lib.tracked_progress(
+        progress, "Spinning structures", unit="candidate"
+    ) as progress:
+        # First we fit label_unc for each target, where we only focus on
+        # the structures that contain the target. The fitting can be
+        # skipped if label_unc is already provided without the search
+        # space.
+        fitted, _ = _fit_label_uncertainties(
+            targets=targets,
             models=models,
             label_unc=label_unc,
-            label_unc_input_=label_unc_input_,
             nn_counts_keys=list(nn_counts.keys()),
+            progress=progress,
+            round_counter=round_counter,
+            total_rounds=total_rounds,
             exp_data=exp_data,
             granularity=granularity,
             le=le,
@@ -4342,46 +4836,44 @@ def compare_models(
             depth=depth,
             random_rot_mode=random_rot_mode,
             N_sim=N_sim,
-            asynch=asynch,
+            parallel=parallel,
             savedir=savedir,
-            callback=callback,
             fitting_mode=fitting_mode,
-            round_counter=round_counter,
-            total_rounds=total_rounds,
         )
+        label_unc.update(fitted)
 
-    # test the models with the best fitting label uncertainties; note
-    # that here we'd like to pay the attention to the NNDs that are
-    # present in all models, i.e., if a simpler model does not contain
-    # a structure with a dimer of a certain species, it should still aim
-    # to fit the "dimer" NNDs.
-    nn_counts = _compute_nn_counts(targets, models, nn_counts)
+        # test the models with the best fitting label uncertainties; note
+        # that here we'd like to pay the attention to the NNDs that are
+        # present in all models, i.e., if a simpler model does not
+        # contain a structure with a dimer of a certain species, it
+        # should still aim to fit the "dimer" NNDs.
+        nn_counts = _compute_nn_counts(targets, models, nn_counts)
 
-    # compare the models
-    progress_title = f"Final comparison, label_unc={label_unc}"
-    (best_score, best_idx, best_mixer, best_props) = (
-        compare_models_given_label_unc(
-            models=models,
-            exp_data=exp_data,
-            granularity=granularity,
-            label_unc=label_unc,
-            le=le,
-            mask_dict=mask_dict,
-            width=width,
-            height=height,
-            depth=depth,
-            random_rot_mode=random_rot_mode,
-            nn_counts=nn_counts,
-            N_sim=N_sim,
-            asynch=asynch,
-            savedir=savedir,
-            callback=callback,
-            progress_title=progress_title,
-            fitting_mode=fitting_mode,
-            round_counter=round_counter,
-            total_rounds=total_rounds,
+        # compare the models
+        progress_title = f"Final comparison, label_unc={label_unc}"
+        (best_score, best_idx, best_mixer, best_props) = (
+            compare_models_given_label_unc(
+                models=models,
+                exp_data=exp_data,
+                granularity=granularity,
+                label_unc=label_unc,
+                le=le,
+                mask_dict=mask_dict,
+                width=width,
+                height=height,
+                depth=depth,
+                random_rot_mode=random_rot_mode,
+                nn_counts=nn_counts,
+                N_sim=N_sim,
+                parallel=parallel,
+                savedir=savedir,
+                progress=progress,
+                progress_title=progress_title,
+                fitting_mode=fitting_mode,
+                round_counter=round_counter,
+                total_rounds=total_rounds,
+            )
         )
-    )
     return best_score, best_idx, label_unc, best_mixer, best_props
 
 
@@ -4398,9 +4890,9 @@ def compare_models_given_label_unc(
     random_rot_mode: Literal["2D", "3D"] | None = "2D",
     nn_counts: dict | str = "auto",
     N_sim: int = 1,
-    asynch: bool = True,
+    parallel: bool = True,
     savedir: str = "",
-    callback: lib.ProgressDialog | Literal["console"] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
     progress_title: str = "Spinning structures",
     fitting_mode: Literal[
         "coarse-to-fine", "bayesian", "brute-force"
@@ -4456,20 +4948,27 @@ def compare_models_given_label_unc(
     N_sim : int, optional
         Number of times each simulation is repeated to obtain smoother
         NND histograms. Default is 1.
-    asynch : bool, optional
-        If True, multiprocessing is used for fitting. Else, single
-        thread is used. Default is True.
+    parallel : bool, optional
+        If True, the candidates are scored in a pool of worker
+        processes (75% of the CPU cores, see ``lib.n_workers``); if
+        False, one after another in the calling process. The
+        "bayesian" fitting mode scores one candidate at a time
+        either way. Default is True.
     savedir : str, optional
         Path to the directory where the fitting scores are saved as
         .csv files. If "" is given, the files are not saved. Default
         is "".
-    callback : {lib.ProgressDialog, "console", None}, optional
-        Progress bar to track fitting progress. If "console", the
-        progress bar is displayed in the console. If None, no
-        progress bar is displayed. Default is None.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. The stoichiometry fit of each model
+        reports the phases of :meth:`SPINNA.fit`, titled
+        "[Round r/R] <progress_title> | model m/M" (the round only if
+        ``round_counter`` and ``total_rounds`` are given). Default is
+        None.
     progress_title : str, optional
-        Title of the progress bar displayed during fitting simulations.
-        Default is "Spinning structures".
+        Title of the progress phases, see ``progress``. Default is
+        "Spinning structures".
     fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
         How the stoichiometry search space is explored; see
         :meth:`SPINNA.fit`. Default is "coarse-to-fine".
@@ -4492,8 +4991,56 @@ def compare_models_given_label_unc(
         The stoichiometry of structures that gives the best fit to the
         data.
     """
+    with lib.tracked_progress(
+        progress, progress_title, unit="candidate"
+    ) as progress:
+        return _compare_models_given_label_unc(
+            models,
+            exp_data,
+            granularity,
+            label_unc,
+            le,
+            mask_dict,
+            width,
+            height,
+            depth,
+            random_rot_mode,
+            nn_counts,
+            N_sim,
+            parallel,
+            savedir,
+            progress,
+            progress_title,
+            fitting_mode,
+            round_counter,
+            total_rounds,
+        )
+
+
+def _compare_models_given_label_unc(
+    models: list[list[Structure]],
+    exp_data: dict,
+    granularity: int,
+    label_unc: dict,
+    le: dict,
+    mask_dict: dict | None,
+    width: float | None,
+    height: float | None,
+    depth: float | None,
+    random_rot_mode: Literal["2D", "3D"] | None,
+    nn_counts: dict | str,
+    N_sim: int,
+    parallel: bool,
+    savedir: str,
+    progress: lib.Progress,
+    progress_title: str,
+    fitting_mode: Literal["coarse-to-fine", "bayesian", "brute-force"],
+    round_counter: list | None,
+    total_rounds: int | None,
+) -> tuple[float, int, StructureMixer, lib.FloatArray1D]:
+    """:func:`compare_models_given_label_unc` with a normalized
+    tracker."""
     # initialize
-    callback = lib.normalize_progress(callback)
     best_mixer = None
     best_idx = None
     best_score = np.inf
@@ -4538,18 +5085,15 @@ def compare_models_given_label_unc(
                 ]
             )
             savepath = os.path.join(
-                savedir, f"fit_scores_model_{i+1}_label_unc_{suffix}.csv"
+                savedir, f"fit_scores_model_{i + 1}_label_unc_{suffix}.csv"
             )
-        # adjust the progress tracker (zero_progress also resets the
-        # time-estimate baseline so the new phase gets a fresh ETA)
-        callback.setMaximum(len(list(search_space.values())[0]))
-        callback.zero_progress(spinner_title)
+        # the fit starts its own progress phases, titled spinner_title
         opt_props, score = spinner.fit_stoichiometry(
             N_structures=search_space,
             fitting_mode=fitting_mode,
             save=savepath,
-            asynch=asynch,
-            callback=callback,
+            parallel=parallel,
+            progress=progress,
         )
         if score < best_score:
             best_score = score
@@ -4572,13 +5116,17 @@ def fit_le(
     height: float | None = None,
     depth: float | None = None,
     random_rot_mode: Literal["2D", "3D"] | None = "2D",
-    asynch: bool = True,
+    parallel: bool = True,
     savedir: str = "",
-    callback: lib.ProgressDialog | Literal["console"] | None = None,
+    progress: lib.Progress | Literal["console"] | None = None,
     fitting_mode: Literal[
         "coarse-to-fine", "bayesian", "brute-force"
     ] = "coarse-to-fine",
-) -> tuple[dict, dict, float, float, lib.FloatArray1D, StructureMixer]:
+    bootstrap: bool = False,
+) -> (
+    tuple[dict, dict, float, float, lib.FloatArray1D, StructureMixer]
+    | tuple[dict, dict, float, float, lib.FloatArray1D, StructureMixer, dict]
+):
     """Fit labeling efficiency (LE) for two molecular target species.
 
     Builds the three required structures internally (monomer A, monomer B,
@@ -4604,9 +5152,43 @@ def fit_le(
     distances : list of float
         Heterodimer distances (nm) to test. When a single entry is
         given the heterodimer distance is fixed.
-    N_sim, mask_dict, width, height, depth, random_rot_mode, asynch,
-    savedir, callback, fitting_mode
-        Forwarded to ``compare_models``.
+    N_sim : int, optional
+        Number of times each simulation is repeated to obtain smoother
+        NND histograms. Default is 1.
+    mask_dict : dict or None, optional
+        Dictionary of the form {"mask": mask, "info": mask_info}, see
+        ``compare_models``. Default is None.
+    width, height, depth : float or None, optional
+        Width, height and depth of the simulated ROI in nm, see
+        ``compare_models``. Default is None.
+    random_rot_mode : {"2D", "3D", None}, optional
+        Mode of random rotation of structures. Default is "2D".
+    parallel : bool, optional
+        If True, the candidates are scored in a pool of worker
+        processes (75% of the CPU cores, see ``lib.n_workers``); if
+        False, one after another in the calling process. The
+        "bayesian" fitting mode scores one candidate at a time
+        either way. Default is True.
+    savedir : str, optional
+        Directory where the fitting scores are saved as .csv files. If
+        "" is given, the files are not saved. Default is "".
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. Reports the phases of
+        :func:`compare_models`. Default is None.
+    fitting_mode : {"coarse-to-fine", "bayesian", "brute-force"}, optional
+        How the stoichiometry search space is explored; see
+        :meth:`SPINNA.fit`. Default is "coarse-to-fine".
+    bootstrap : bool, optional
+        If True, the uncertainty of the LE values is estimated by
+        bootstrapping: data are simulated from the best fit 20 times,
+        the structure proportions are refitted near the best fit (see
+        :meth:`SPINNA.fit`), and the standard deviation of the LE
+        values of the refits is returned as ``le_std``. The refits can
+        only find the candidates of the search space, so a coarse
+        ``granularity`` limits it: if every refit finds the best fit
+        again, it is 0. Default is False.
 
     Returns
     -------
@@ -4624,6 +5206,15 @@ def fit_le(
     best_mixer : StructureMixer
         Mixer corresponding to the best fit (its ``structures`` attribute
         holds [monomer_a, monomer_b, heterodimer(best_distance)]).
+    le_std : dict
+        Only if ``bootstrap`` is True: standard deviation of the LE
+        value of each target over the bootstrap samples (percent).
+
+    Raises
+    ------
+    ValueError
+        If a target is missing from ``exp_data``, the two targets are
+        the same, or ``distances`` is empty.
     """
     # validate
     if target_a not in exp_data or target_b not in exp_data:
@@ -4653,34 +5244,94 @@ def fit_le(
     # proportions absorb the true LE (le is on the 0-1 scale internally)
     le = {target_a: 1.0, target_b: 1.0}
 
-    best_score, idx, fitted_label_unc, best_mixer, best_props = compare_models(
-        models=models,
-        exp_data=exp_data,
-        granularity=granularity,
-        label_unc=label_unc,
-        le=le,
-        N_sim=N_sim,
-        mask_dict=mask_dict,
-        width=width,
-        height=height,
-        depth=depth,
-        random_rot_mode=random_rot_mode,
-        asynch=asynch,
-        savedir=savedir,
-        callback=callback,
-        fitting_mode=fitting_mode,
-    )
+    with lib.tracked_progress(
+        progress, "Spinning structures", unit="candidate"
+    ) as progress:
+        best_score, idx, fitted_label_unc, best_mixer, best_props = (
+            compare_models(
+                models=models,
+                exp_data=exp_data,
+                granularity=granularity,
+                label_unc=label_unc,
+                le=le,
+                N_sim=N_sim,
+                mask_dict=mask_dict,
+                width=width,
+                height=height,
+                depth=depth,
+                random_rot_mode=random_rot_mode,
+                parallel=parallel,
+                savedir=savedir,
+                progress=progress,
+                fitting_mode=fitting_mode,
+            )
+        )
+        best_distance = float(distances[idx])
+        le_values = get_le_from_props(best_mixer.structures, best_props)
+        result = (
+            le_values,
+            fitted_label_unc,
+            best_distance,
+            best_score,
+            best_props,
+            best_mixer,
+        )
+        if not bootstrap:
+            return result
+        le_std = _le_std_from_bootstrap(
+            best_mixer, exp_data, best_props, granularity, N_sim, progress
+        )
+    return result + (le_std,)
 
-    best_distance = float(distances[idx])
-    le_values = get_le_from_props(best_mixer.structures, best_props)
-    return (
-        le_values,
-        fitted_label_unc,
-        best_distance,
-        best_score,
-        best_props,
-        best_mixer,
+
+def _le_std_from_bootstrap(
+    mixer: StructureMixer,
+    exp_data: dict,
+    best_props: lib.FloatArray1D,
+    granularity: int,
+    N_sim: int,
+    progress: lib.Progress,
+) -> dict:
+    """Standard deviation of the LE values of ``fit_le`` over bootstrap
+    samples simulated from its best fit (``mixer`` and
+    ``best_props``), see :meth:`SPINNA._run_bootstrap`.
+
+    The LE of each sample is taken from its structure proportions, so
+    that the correlation of the proportions (which sum to 1) is kept.
+
+    Returns
+    -------
+    le_std : dict
+        Standard deviation of the LE value of each target (percent).
+    """
+    # as in compare_models_given_label_unc, with LE = 100% in the fit
+    N_total = {target: len(coords) for target, coords in exp_data.items()}
+    search_space = generate_N_structures(
+        mixer.structures, N_total, granularity
     )
+    if isinstance(search_space, dict):
+        search_space = mixer.convert_N_structures_to_array(search_space)
+    # the candidate of the best fit
+    props = np.atleast_2d(mixer.convert_counts_to_props(search_space))
+    opt_N_structures = search_space[
+        np.argmin(np.abs(props - best_props).sum(axis=1))
+    ]
+    spinner = SPINNA(
+        mixer=mixer,
+        gt_coords=exp_data,
+        N_sim=N_sim,
+        progress_title="Labeling efficiency uncertainty",
+    )
+    boot_props, _ = spinner._bootstrap_samples(
+        search_space, opt_N_structures, progress
+    )
+    le_samples = [
+        get_le_from_props(mixer.structures, sample) for sample in boot_props
+    ]
+    return {
+        target: float(np.std([le[target] for le in le_samples]))
+        for target in le_samples[0]
+    }
 
 
 def check_structures_valid_for_fitting(structures: list[Structure]) -> bool:
@@ -4754,7 +5405,8 @@ def get_le_from_props(
         List of the structures used for fitting.
     opt_props : lib.FloatArray1D or tuple
         Fitted proportions of the structures. If bootstraping was used,
-        the tuple is accepted and only the mean value is used.
+        the tuple is accepted and only the mean value is used; for the
+        uncertainty of the LE values, see ``fit_le(bootstrap=True)``.
 
     Returns
     -------
@@ -4808,3 +5460,1238 @@ def get_le_from_props(
         target_b: props_["AB"] / (props_["A"] + props_["AB"]) * 100,
     }
     return le_values
+
+
+# SPINNA batch analysis (``picasso spinna -p``)
+
+
+def _parse_float_list(value) -> list:
+    """Parse a CSV cell into a list of floats. Accepts a numeric scalar
+    or a comma-separated string like ``"3,4,5"``."""
+    if isinstance(value, bool):
+        raise ValueError("Expected a number or comma-separated string.")
+    if isinstance(value, (int, float)):
+        return [float(value)]
+    return [float(x.strip()) for x in str(value).split(",") if x.strip()]
+
+
+def _spinna_targets_from_row(row) -> list:
+    """Derive target names from the ``exp_data_*`` columns of a CSV row.
+
+    LE fitting does not load a structures yaml, so targets come from
+    column names. The first non-empty ``exp_data_*`` column maps to
+    ``target_a`` in ``spinna.fit_le``.
+    """
+    prefix = "exp_data_"
+    targets = [
+        c[len(prefix) :]
+        for c in row.index
+        if c.startswith(prefix) and pd.notna(row[c])
+    ]
+    if len(targets) != 2:
+        raise ValueError(
+            "LE fitting requires exactly two targets (two non-empty "
+            f"exp_data_* columns); found: {targets}"
+        )
+    return targets
+
+
+def _spinna_parse_distances(row) -> list:
+    """Parse the ``distances`` column of an LE-fitting row into a list
+    of candidate heterodimer distances (nm)."""
+    if "distances" not in row.index or pd.isna(row["distances"]):
+        raise ValueError("Column 'distances' is required when le_fitting=1.")
+    distances = _parse_float_list(row["distances"])
+    if not distances:
+        raise ValueError("'distances' must contain at least one value.")
+    return distances
+
+
+def _spinna_resolve_relative_paths(
+    parameters: pd.DataFrame, csv_dir: str
+) -> None:
+    """Resolve relative input paths of the parameters file in place.
+
+    A relative path in ``structures_filename``, ``exp_data_*`` or
+    ``mask_filename_*`` that does not exist relative to the current
+    working directory is looked up in the folder of the parameters
+    file, so that a batch runs wherever it was started from (e.g., in
+    the GUI).
+    """
+    columns = [
+        c
+        for c in parameters.columns
+        if c == "structures_filename"
+        or c.startswith("exp_data_")
+        or c.startswith("mask_filename_")
+    ]
+    for column in columns:
+        for index, value in parameters[column].items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            if os.path.isabs(value) or os.path.exists(value):
+                continue
+            candidate = os.path.join(csv_dir, value)
+            if os.path.exists(candidate):
+                parameters.at[index, column] = candidate
+
+
+def _spinna_validate_parameters(
+    parameters_filename: str,
+) -> tuple:
+    """Validate the parameters file and create a result directory name.
+
+    Also checks that all required columns are present; the result
+    directory name is made unique.
+
+    Parameters
+    ----------
+    parameters_filename : str
+        Path to the ``.csv`` file with the SPINNA fitting parameters.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, str]
+        ``(parameters, result_dir)``
+    """
+    if not isinstance(parameters_filename, str):
+        raise TypeError(
+            "parameters_filename must be a string ending with .csv"
+        )
+    elif not parameters_filename.endswith(".csv"):
+        raise TypeError("parameters_filename must end with .csv")
+
+    parameters = pd.read_csv(parameters_filename)
+    if "rotation_mode" in parameters.columns:
+        # "None" (no rotations) is a value, which pandas reads as missing
+        parameters["rotation_mode"] = pd.read_csv(
+            parameters_filename,
+            usecols=["rotation_mode"],
+            dtype=str,
+            keep_default_na=False,
+        )["rotation_mode"]
+
+    _spinna_resolve_relative_paths(
+        parameters, os.path.dirname(os.path.abspath(parameters_filename))
+    )
+
+    path, ext = os.path.splitext(parameters_filename)
+    result_dir = path + "__fitting_results"
+    if os.path.isdir(result_dir):
+        i = 1
+        while True:
+            result_dir_ = result_dir + f"_{i}"
+            if not os.path.isdir(result_dir_):
+                result_dir = result_dir_
+                break
+            else:
+                i += 1
+
+    for column in [
+        "granularity",
+        "save_filename",
+        "NND_bin",
+        "NND_maxdist",
+        "sim_repeats",
+    ]:
+        if column not in parameters.columns:
+            raise ValueError(
+                f"Column {column} not found in the parameters file."
+            )
+
+    return parameters, result_dir
+
+
+def _spinna_check_target_columns(row, target: str, le_fitting: bool) -> None:
+    """Raise if a target's required columns are missing from the row."""
+    for col_name in [f"{_}_{target}" for _ in ["label_unc", "exp_data"]]:
+        if col_name not in row.index:
+            raise ValueError(
+                f"Column {col_name} not found in the parameters file."
+            )
+    if not le_fitting and f"le_{target}" not in row.index:
+        raise ValueError(
+            f"Column le_{target} not found in the parameters file."
+        )
+
+
+def _spinna_parse_target_uncertainty(
+    row, target: str, le_fitting: bool
+) -> tuple:
+    """Parse ``label_unc_TARGET`` and ``le_TARGET`` for one target."""
+    if le_fitting:
+        label_unc = _parse_float_list(row[f"label_unc_{target}"])
+        if not label_unc:
+            raise ValueError(
+                f"label_unc_{target} must contain at least one value."
+            )
+        return label_unc, 1.0
+    return float(row[f"label_unc_{target}"]), float(row[f"le_{target}"]) / 100
+
+
+def _spinna_stack_exp_data(locs) -> tuple:
+    """Stack loc coordinates (nm) into an (N, dim) array."""
+    if "z" in locs.columns:
+        return np.stack((locs.x, locs.y, locs.z)).T, 3
+    return np.stack((locs.x, locs.y)).T, 2
+
+
+def _spinna_load_target_data(
+    row,
+    targets: list,
+    le_fitting: bool = False,
+) -> tuple:
+    """Load per-target experimental data and parameters from a CSV row.
+
+    When ``le_fitting`` is True, ``label_unc_TARGET`` is parsed as a
+    comma-separated list of candidates (single values are still accepted),
+    ``le_TARGET`` is not read (LE is what is being fit), and
+    ``n_simulated`` is the raw localization count (no LE division).
+
+    Parameters
+    ----------
+    row : pd.Series
+        One row of the parameters file.
+    targets : list of str
+        Names of the targets.
+    le_fitting : bool, optional
+        Whether the labeling efficiency is fitted. Default is False.
+
+    Returns
+    -------
+    tuple[dict, dict, dict, dict, int, dict]
+        ``(label_unc, le, exp_data, n_simulated, dim, infos)``
+    """
+    label_unc: dict = {}
+    le: dict = {}
+    exp_data: dict = {}
+    n_simulated: dict = {}
+    infos: dict = {}
+    dim = 2
+
+    for target in targets:
+        _spinna_check_target_columns(row, target, le_fitting)
+        label_unc[target], le[target] = _spinna_parse_target_uncertainty(
+            row, target, le_fitting
+        )
+
+        locs, info = io.load_locs(str(row[f"exp_data_{target}"]))
+        infos[target] = info
+        exp_data[target], dim = _spinna_stack_exp_data(locs)
+
+        if le_fitting:
+            n_simulated[target] = len(locs)
+        else:
+            n_simulated[target] = int(len(locs) / le[target])
+
+    return label_unc, le, exp_data, n_simulated, dim, infos
+
+
+def _spinna_resolve_roi_3d(row) -> tuple:
+    """Resolve a homogeneous 3D ROI (volume, z_range) from a row.
+
+    Parameters
+    ----------
+    row : pd.Series
+        One row of the parameters file.
+
+    Returns
+    -------
+    tuple[float | None, float | None, bool]
+        ``(volume, z_range, apply_mask)``
+    """
+    if "volume" not in row.index:
+        return None, None, True
+    volume = float(row["volume"])
+    if "z_range" not in row.index:
+        raise ValueError(
+            "Column z_range not found in the parameters file."
+            " 3D simulation was specified with homogeneous"
+            " distribution. Please specify z_range."
+        )
+    return volume, float(row["z_range"]), False
+
+
+def _spinna_resolve_roi_2d(row, targets: list, infos: dict | None) -> tuple:
+    """Resolve a homogeneous 2D ROI (area) from a row.
+
+    If the ``area`` column is missing or empty, the area is recovered from
+    the experimental data metadata key ``"Area (um^2)"`` (taken from the
+    first target's info).
+
+    Parameters
+    ----------
+    row : pd.Series
+        One row of the parameters file.
+    targets : list of str
+        Names of the targets.
+    infos : dict or None
+        Metadata of the experimental data per target.
+
+    Returns
+    -------
+    tuple[float | None, bool]
+        ``(area, apply_mask)``
+    """
+    if "area" in row.index and pd.notna(row["area"]):
+        return float(row["area"]), False
+    if infos:
+        meta_area = lib.get_from_metadata(infos[targets[0]], "Area (um^2)")
+        if meta_area is not None:
+            return float(meta_area), False
+    return None, True
+
+
+def _spinna_resolve_mask_paths(row, targets: list) -> dict:
+    """Collect and validate the per-target mask filenames from a row."""
+    mask_paths = {}
+    for target in targets:
+        if f"mask_filename_{target}" not in row.index:
+            raise ValueError(
+                f"Column mask_filename_{target} not found in the"
+                " parameters file."
+            )
+        mask_paths[target] = row[f"mask_filename_{target}"]
+    return mask_paths
+
+
+def _spinna_resolve_roi(
+    row, dim: int, targets: list, infos: dict | None = None
+) -> tuple:
+    """Determine ROI parameters for a row: homogeneous or masked.
+
+    Parameters
+    ----------
+    row : pd.Series
+        One row of the parameters file.
+    dim : int
+        Dimensionality of the data, 2 or 3.
+    targets : list of str
+        Names of the targets.
+    infos : dict or None, optional
+        Metadata of the experimental data per target, used to recover
+        the 2D area. Default is None.
+
+    Returns
+    -------
+    tuple[bool, dict, float | None, float | None, float | None]
+        ``(apply_mask, mask_paths, area, volume, z_range)``
+    """
+    apply_mask = True
+    area = volume = z_range = None
+
+    if dim == 3:
+        volume, z_range, apply_mask = _spinna_resolve_roi_3d(row)
+    elif dim == 2:
+        area, apply_mask = _spinna_resolve_roi_2d(row, targets, infos)
+
+    mask_paths = _spinna_resolve_mask_paths(row, targets) if apply_mask else {}
+    return apply_mask, mask_paths, area, volume, z_range
+
+
+def _spinna_compute_roi(
+    targets: list,
+    apply_mask: bool,
+    mask_paths: dict,
+    dim: int,
+    area,
+    volume,
+    z_range,
+) -> tuple:
+    """Resolve the simulation ROI for a row.
+
+    Parameters
+    ----------
+    targets : list of str
+        Names of the targets.
+    apply_mask : bool
+        Whether masks are used instead of a homogeneous ROI.
+    mask_paths : dict
+        Path of the ``.npy`` mask per target.
+    dim : int
+        Dimensionality of the data, 2 or 3.
+    area : float or None
+        Area of the 2D homogeneous ROI in um^2.
+    volume : float or None
+        Volume of the 3D homogeneous ROI in um^3.
+    z_range : float or None
+        Depth of the 3D homogeneous ROI in nm.
+
+    Returns
+    -------
+    tuple[dict | None, float | None, float | None, float | None]
+        ``(mask_dict, width, height, depth)``
+    """
+    from .io import FORMAT_VERSION_ATTR, check_format_version, load_yaml
+
+    if apply_mask:
+        masks: dict = {}
+        mask_info: dict = {}
+        width = height = depth = None
+        for target in targets:
+            masks[target] = np.load(mask_paths[target])
+            mask_path = os.path.splitext(mask_paths[target])[0] + ".yaml"
+            mask_info[target] = load_yaml(mask_path)
+            check_format_version(
+                mask_info[target].get(FORMAT_VERSION_ATTR),
+                mask_path,
+                kind="mask",
+            )
+        mask_dict = {"mask": masks, "info": mask_info}
+    else:
+        mask_dict = None
+        if dim == 2:
+            width = height = np.sqrt(area * 1e6)
+            depth = None
+        else:  # dim == 3
+            depth = z_range
+            width = height = np.sqrt(volume * 1e9 / depth)
+
+    return mask_dict, width, height, depth
+
+
+def _spinna_build_mixer(
+    structures: list,
+    targets: list,
+    label_unc: dict,
+    le: dict,
+    random_rot_mode: str | None,
+    apply_mask: bool,
+    mask_paths: dict,
+    dim: int,
+    area,
+    volume,
+    z_range,
+):
+    """Build a ``StructureMixer`` from resolved ROI and target data."""
+    mask_dict, width, height, depth = _spinna_compute_roi(
+        targets,
+        apply_mask,
+        mask_paths,
+        dim,
+        area,
+        volume,
+        z_range,
+    )
+    return StructureMixer(
+        structures=structures,
+        label_unc=label_unc,
+        le=le,
+        mask_dict=mask_dict,
+        width=width,
+        height=height,
+        depth=depth,
+        random_rot_mode=random_rot_mode,
+    )
+
+
+def _spinna_roi_results(
+    row, targets: list, apply_mask: bool, dim: int, area, volume, z_range
+) -> dict:
+    """Report the ROI (mask paths, or area/volume/z-range) used for a row."""
+    if apply_mask:
+        return {
+            "File location of masks": [
+                row[f"mask_filename_{target}"] for target in targets
+            ]
+        }
+    if dim == 2:
+        return {"Area (um^2)": area}
+    if dim == 3:
+        return {"Volume (um^3)": volume, "Z range (nm)": z_range}
+    return {}
+
+
+def _spinna_collect_le_fit_results(
+    row,
+    targets: list,
+    structures: list,
+    opt_props,
+    score,
+    label_unc: dict,
+    random_rot_mode: str | None,
+    dim: int,
+    granularity,
+    sim_repeats: int,
+    apply_mask: bool,
+    area,
+    volume,
+    z_range,
+    label_unc_search: dict | None,
+    distances_search: list | None,
+    best_distance: float | None,
+    le_values: dict | None,
+    le_std: dict | None = None,
+) -> dict:
+    """Assemble the results dict for an LE-fitting row; with
+    bootstrapping (``le_std``), each LE is given as "mean +/- s.d.".
+    """
+    results: dict = {
+        "Molecular targets": targets,
+        "File location of experimental data": [
+            str(row[f"exp_data_{target}"]) for target in targets
+        ],
+        "Parameters search space granularity": granularity,
+        "Dimensionality": f"{dim}D",
+        "Rotation mode": str(random_rot_mode),
+        "Number of simulation repeats": sim_repeats,
+    }
+    if label_unc_search is not None:
+        for target in targets:
+            results[f"Label-uncertainty search space (nm) for {target}"] = (
+                ", ".join(f"{float(v):.2f}" for v in label_unc_search[target])
+            )
+    for target in targets:
+        results[f"Fitted label uncertainty (nm) for {target}"] = (
+            f"{float(label_unc[target]):.4f}"
+        )
+    if distances_search is not None:
+        results["Heterodimer distance search space (nm)"] = ", ".join(
+            f"{float(v):.2f}" for v in distances_search
+        )
+    if best_distance is not None:
+        results["Fitted heterodimer distance (nm)"] = (
+            f"{float(best_distance):.4f}"
+        )
+    if le_values is not None:
+        for target in targets:
+            le_text = f"{float(le_values[target]):.2f}"
+            if le_std is not None:
+                le_text += f" +/- {float(le_std[target]):.2f}"
+            results[f"Fitted labeling efficiency (%) for {target}"] = le_text
+    results["Best fitting structure proportions (%)"] = ", ".join(
+        f"{s.title}: {float(p):.2f}" for s, p in zip(structures, opt_props)
+    )
+    results["Modified Kolmogorov-Smirnov score"] = score
+    results.update(
+        _spinna_roi_results(
+            row, targets, apply_mask, dim, area, volume, z_range
+        )
+    )
+    return results
+
+
+def _spinna_relative_proportions(
+    targets: list, structures: list, mixer, opt_props, n_simulated: dict
+) -> dict:
+    """Report each target's relative proportion across structures."""
+    opt_props_ = opt_props[0] if isinstance(opt_props, tuple) else opt_props
+    results = {}
+    for target in targets:
+        rel_props = mixer.convert_props_for_target(
+            opt_props_, target, n_simulated
+        )
+        idx_valid = np.where(rel_props != np.inf)[0]
+        value = ", ".join(
+            [f"{structures[i].title}: {rel_props[i]:.2f}%" for i in idx_valid]
+        )
+        results[f"Relative proportions of {target} in"] = value
+    return results
+
+
+def _spinna_collect_structure_results(
+    row,
+    targets: list,
+    structures: list,
+    mixer,
+    opt_props,
+    score,
+    label_unc: dict,
+    le: dict,
+    random_rot_mode: str | None,
+    dim: int,
+    granularity,
+    N_structures: dict,
+    sim_repeats: int,
+    apply_mask: bool,
+    area,
+    volume,
+    z_range,
+    n_simulated: dict,
+) -> dict:
+    """Assemble the results dict for a structure-fitting row."""
+    results: dict = {
+        "File location of structures": row["structures_filename"],
+        "Molecular targets": targets,
+        "File location of experimental data": [
+            str(row[f"exp_data_{target}"]) for target in targets
+        ],
+        "Labeling efficiency (%)": [le[target] * 100 for target in targets],
+        "Label uncertainty (nm)": list(label_unc.values()),
+        "Rotation mode": str(random_rot_mode),
+        "Dimensionality": f"{dim}D",
+        "Parameters search space granularity": granularity,
+        "Fitted structures names": list(N_structures.keys()),
+        "Number of simulation repeats": sim_repeats,
+    }
+
+    if isinstance(opt_props, tuple):
+        props_mean, props_std = opt_props
+        results["Modified Kolmogorov-Smirnov score +/- s.d."] = score
+        results["Fitted proportions of structures"] = ", ".join(
+            [
+                f"{props_mean[i]:.2f} +/- {props_std[i]:.2f}%"
+                for i in range(len(props_mean))
+            ]
+        )
+    else:
+        results["Modified Kolmogorov-Smirnov score"] = score
+        results["Fitted proportions of structures"] = opt_props
+
+    if len(targets) > 1:
+        results.update(
+            _spinna_relative_proportions(
+                targets, structures, mixer, opt_props, n_simulated
+            )
+        )
+
+    results.update(
+        _spinna_roi_results(
+            row, targets, apply_mask, dim, area, volume, z_range
+        )
+    )
+    return results
+
+
+def _spinna_collect_results(
+    row,
+    targets: list,
+    structures: list,
+    mixer,
+    opt_props,
+    score,
+    label_unc: dict,
+    le: dict,
+    random_rot_mode: str | None,
+    dim: int,
+    granularity,
+    N_structures: dict,
+    sim_repeats: int,
+    apply_mask: bool,
+    mask_paths: dict,
+    area,
+    volume,
+    z_range,
+    n_simulated: dict,
+    le_fitting: bool = False,
+    label_unc_search: dict | None = None,
+    distances_search: list | None = None,
+    best_distance: float | None = None,
+    le_values: dict | None = None,
+    le_std: dict | None = None,
+) -> dict:
+    """Assemble the full results dict from fitting output.
+
+    When ``le_fitting`` is True, the dict reports the recovered LE
+    values, fitted label uncertainty and heterodimer distance (plus the
+    search spaces used), mirroring the GUI's Fit LE summary keys.
+    """
+    from datetime import datetime
+
+    results = {"Date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+    if le_fitting:
+        results.update(
+            _spinna_collect_le_fit_results(
+                row,
+                targets,
+                structures,
+                opt_props,
+                score,
+                label_unc,
+                random_rot_mode,
+                dim,
+                granularity,
+                sim_repeats,
+                apply_mask,
+                area,
+                volume,
+                z_range,
+                label_unc_search,
+                distances_search,
+                best_distance,
+                le_values,
+                le_std,
+            )
+        )
+    else:
+        results.update(
+            _spinna_collect_structure_results(
+                row,
+                targets,
+                structures,
+                mixer,
+                opt_props,
+                score,
+                label_unc,
+                le,
+                random_rot_mode,
+                dim,
+                granularity,
+                N_structures,
+                sim_repeats,
+                apply_mask,
+                area,
+                volume,
+                z_range,
+                n_simulated,
+            )
+        )
+
+    return results
+
+
+def _spinna_plot_nnd(
+    mixer,
+    targets: list,
+    exp_data: dict,
+    opt_props,
+    n_simulated: dict,
+    sim_repeats: int,
+    NND_bin: float,
+    NND_maxdist: float,
+    nn_plotted: int,
+    save_filename: str,
+) -> None:
+    """Compute and save NND plots for all target pairs."""
+    nn_counts = {
+        f"{t1}-{t2}": nn_plotted
+        for i, t1 in enumerate(targets)
+        for t2 in targets[i:]
+    }
+    mixer.nn_counts = nn_counts
+    n_total = sum(n_simulated.values())
+
+    opt_for_counts = (
+        opt_props[0] if isinstance(opt_props, tuple) else opt_props
+    )
+    dist_sim = get_NN_dist_simulated(
+        mixer.convert_props_to_counts(opt_for_counts, n_total),
+        sim_repeats,
+        mixer,
+        duplicate=True,
+    )
+
+    for i, (t1, t2, _) in enumerate(mixer.get_neighbor_idx(duplicate=True)):
+        fig, ax = plot_NN(
+            dist=dist_sim[i],
+            mode="plot",
+            show_legend=False,
+            return_fig=True,
+            figsize=(4.947, 3.71),
+            alpha=1.0,
+            binsize=NND_bin,
+            xlim=[0, NND_maxdist],
+            title=f"Nearest Neighbors Distances: {t1} -> {t2}",
+        )
+        fig, ax = plot_NN(
+            data1=exp_data[t1],
+            data2=exp_data[t2],
+            n_neighbors=nn_plotted,
+            show_legend=False,
+            fig=fig,
+            ax=ax,
+            mode="hist",
+            return_fig=True,
+            binsize=NND_bin,
+            xlim=[0, NND_maxdist],
+            title=f"Nearest Neighbors Distances: {t1} -> {t2}",
+            savefig=[
+                f"{save_filename}_NND_{t1}_{t2}.{_}" for _ in ["png", "svg"]
+            ],
+        )
+        # release the figure; otherwise pyplot keeps every figure of
+        # every batch row in memory (growing RAM + "too many figures")
+        plt.close(fig)
+
+
+def _spinna_row_rotation_mode(row) -> str | None:
+    """Read ``rotation_mode`` from a row: "3D", "2D" or None for "None"
+    (no rotations), defaulting to "2D" when it is missing or empty."""
+    if "rotation_mode" not in row.index:
+        return "2D"
+    value = row["rotation_mode"]
+    mode = "" if pd.isna(value) else str(value).strip()
+    if mode in ("2D", "3D"):
+        return mode
+    if mode == "None":
+        return None
+    if mode:
+        _log.warning(
+            f"Invalid rotation_mode '{mode}'. Must be one of '3D', '2D', "
+            "'None'. Using default: 2D"
+        )
+    return "2D"
+
+
+def _spinna_row_nn_plotted(row) -> int:
+    """Read ``nn_plotted`` from a row, defaulting to 4."""
+    if "nn_plotted" not in row.index or pd.isna(row["nn_plotted"]):
+        return 4
+    value = row["nn_plotted"]
+    # a column with an empty cell is read as floats, e.g., 3.0
+    if (
+        isinstance(value, (int, float, np.integer, np.floating))
+        and not isinstance(value, bool)
+        and float(value).is_integer()
+        and value > 0
+    ):
+        return int(value)
+    _log.warning("Invalid nn_plotted. Using default: 4")
+    return 4
+
+
+def _spinna_row_fitting_mode(row) -> str | None:
+    """Read ``fitting_mode`` from a row.
+
+    None means "use the per-branch default" (bayesian for standard
+    SPINNA, coarse-to-fine for LE fitting).
+    """
+    if "fitting_mode" not in row.index or pd.isna(row["fitting_mode"]):
+        return None
+    mode = str(row["fitting_mode"]).strip()
+    if mode in ("coarse-to-fine", "bayesian", "brute-force"):
+        return mode
+    _log.warning(
+        f"Invalid fitting_mode '{mode}'. Must be one of "
+        "'coarse-to-fine', 'bayesian', 'brute-force'. Using default."
+    )
+    return None
+
+
+def _spinna_row_targets_and_structures(
+    index: int, row, le_fitting: bool
+) -> tuple:
+    """Resolve ``(structures, targets)`` for a row.
+
+    ``structures`` is None when ``le_fitting`` is True, since LE fitting
+    does not use a structures file.
+    """
+    if le_fitting:
+        return None, _spinna_targets_from_row(row)
+    if "structures_filename" not in row.index or pd.isna(
+        row["structures_filename"]
+    ):
+        raise ValueError(
+            f"Row {index}: structures_filename is required when "
+            "le_fitting != 1."
+        )
+    return io.load_structures(row["structures_filename"])
+
+
+def _spinna_process_row(
+    index: int,
+    row,
+    parameters,
+    result_dir: str,
+    parallel: bool,
+    bootstrap: bool,
+    progress: lib.Progress,
+) -> dict:
+    """Run a single SPINNA analysis row and return the results dict."""
+    _log.info(f"Running SPINNA on row {index + 1} out of {len(parameters)}.")
+
+    le_fitting = (
+        "le_fitting" in row.index
+        and pd.notna(row["le_fitting"])
+        and int(row["le_fitting"]) == 1
+    )
+
+    granularity = row["granularity"]
+    NND_bin = row["NND_bin"]
+    NND_maxdist = row["NND_maxdist"]
+    sim_repeats = row["sim_repeats"]
+    save_filename, _ = os.path.splitext(row["save_filename"])
+    save_filename = os.path.join(result_dir, os.path.basename(save_filename))
+
+    random_rot_mode = _spinna_row_rotation_mode(row)
+    nn_plotted = _spinna_row_nn_plotted(row)
+    fitting_mode = _spinna_row_fitting_mode(row)
+
+    structures, targets = _spinna_row_targets_and_structures(
+        index, row, le_fitting
+    )
+
+    label_unc, le, exp_data, n_simulated, dim, infos = (
+        _spinna_load_target_data(
+            row,
+            targets,
+            le_fitting=le_fitting,
+        )
+    )
+    apply_mask, mask_paths, area, volume, z_range = _spinna_resolve_roi(
+        row, dim, targets, infos
+    )
+
+    if le_fitting:
+        return _spinna_process_row_le(
+            row=row,
+            targets=targets,
+            label_unc=label_unc,
+            exp_data=exp_data,
+            n_simulated=n_simulated,
+            dim=dim,
+            granularity=granularity,
+            sim_repeats=sim_repeats,
+            NND_bin=NND_bin,
+            NND_maxdist=NND_maxdist,
+            nn_plotted=nn_plotted,
+            apply_mask=apply_mask,
+            mask_paths=mask_paths,
+            area=area,
+            volume=volume,
+            z_range=z_range,
+            random_rot_mode=random_rot_mode,
+            save_filename=save_filename,
+            parallel=parallel,
+            bootstrap=bootstrap,
+            progress=progress,
+            fitting_mode=fitting_mode,
+        )
+
+    N_structures = generate_N_structures(structures, n_simulated, granularity)
+
+    mixer = _spinna_build_mixer(
+        structures,
+        targets,
+        label_unc,
+        le,
+        random_rot_mode,
+        apply_mask,
+        mask_paths,
+        dim,
+        area,
+        volume,
+        z_range,
+    )
+
+    opt_props, score = SPINNA(
+        mixer=mixer,
+        gt_coords=exp_data,
+        N_sim=sim_repeats,
+    ).fit_stoichiometry(
+        N_structures,
+        fitting_mode=fitting_mode if fitting_mode is not None else "bayesian",
+        save=f"{save_filename}_fit_scores.csv",
+        parallel=parallel,
+        bootstrap=bootstrap,
+        progress=progress,
+    )
+
+    results = _spinna_collect_results(
+        row,
+        targets,
+        structures,
+        mixer,
+        opt_props,
+        score,
+        label_unc,
+        le,
+        random_rot_mode,
+        dim,
+        granularity,
+        N_structures,
+        sim_repeats,
+        apply_mask,
+        mask_paths,
+        area,
+        volume,
+        z_range,
+        n_simulated,
+    )
+
+    with open(f"{save_filename}_fit_summary.txt", "w") as f:
+        for key, value in results.items():
+            f.write(f"{key}: {value}\n")
+    _log.info(f"Results saved to {save_filename}_fit_summary.txt")
+
+    _spinna_plot_nnd(
+        mixer,
+        targets,
+        exp_data,
+        opt_props,
+        n_simulated,
+        sim_repeats,
+        NND_bin,
+        NND_maxdist,
+        nn_plotted,
+        save_filename,
+    )
+
+    return results
+
+
+def _spinna_process_row_le(
+    *,
+    row,
+    targets: list,
+    label_unc: dict,
+    exp_data: dict,
+    n_simulated: dict,
+    dim: int,
+    granularity,
+    sim_repeats: int,
+    NND_bin: float,
+    NND_maxdist: float,
+    nn_plotted: int,
+    apply_mask: bool,
+    mask_paths: dict,
+    area,
+    volume,
+    z_range,
+    random_rot_mode: str | None,
+    save_filename: str,
+    parallel: bool,
+    bootstrap: bool,
+    progress: lib.Progress,
+    fitting_mode: str | None,
+) -> dict:
+    """LE-fitting branch of ``_spinna_process_row``: builds monomer/
+    heterodimer structures via ``spinna.fit_le`` and recovers per-target
+    LE from the fitted structure proportions (with their uncertainty if
+    ``bootstrap``)."""
+    distances = _spinna_parse_distances(row)
+    mask_dict, width, height, depth = _spinna_compute_roi(
+        targets,
+        apply_mask,
+        mask_paths,
+        dim,
+        area,
+        volume,
+        z_range,
+    )
+
+    # snapshot the search-space inputs before calling fit_le —
+    # compare_models mutates label_unc in place
+    label_unc_input = {t: list(v) for t, v in label_unc.items()}
+    distances_input = list(distances)
+
+    fitted = fit_le(
+        target_a=targets[0],
+        target_b=targets[1],
+        exp_data=exp_data,
+        granularity=int(granularity),
+        label_unc=label_unc,
+        distances=distances,
+        N_sim=int(sim_repeats),
+        mask_dict=mask_dict,
+        width=width,
+        height=height,
+        depth=depth,
+        random_rot_mode=random_rot_mode,
+        parallel=parallel,
+        savedir=os.path.dirname(save_filename),
+        progress=progress,
+        fitting_mode=(
+            fitting_mode if fitting_mode is not None else "bayesian"
+        ),
+        bootstrap=bootstrap,
+    )
+    le_values, fitted_label_unc, best_distance, score, best_props = fitted[:5]
+    best_mixer = fitted[5]
+    le_std = fitted[6] if bootstrap else None
+
+    structures = best_mixer.structures
+    results = _spinna_collect_results(
+        row,
+        targets,
+        structures,
+        best_mixer,
+        best_props,
+        score,
+        fitted_label_unc,
+        {t: 1.0 for t in targets},
+        random_rot_mode,
+        dim,
+        granularity,
+        {s.title: None for s in structures},
+        sim_repeats,
+        apply_mask,
+        mask_paths,
+        area,
+        volume,
+        z_range,
+        n_simulated,
+        le_fitting=True,
+        label_unc_search=label_unc_input,
+        distances_search=distances_input,
+        best_distance=best_distance,
+        le_values=le_values,
+        le_std=le_std,
+    )
+
+    with open(f"{save_filename}_fit_summary.txt", "w") as f:
+        for key, value in results.items():
+            f.write(f"{key}: {value}\n")
+    _log.info(f"Results saved to {save_filename}_fit_summary.txt")
+
+    _spinna_plot_nnd(
+        best_mixer,
+        targets,
+        exp_data,
+        best_props,
+        n_simulated,
+        sim_repeats,
+        NND_bin,
+        NND_maxdist,
+        nn_plotted,
+        save_filename,
+    )
+
+    return results
+
+
+def batch_analysis(
+    parameters_filename: str,
+    *,
+    parallel: bool = True,
+    bootstrap: bool = False,
+    progress: lib.Progress | Literal["console"] | None = None,
+) -> tuple[str, pd.DataFrame]:
+    """SPINNA batch analysis. Results are automatically saved in
+    a new subfolder named "<parameters file name>__fitting_results" in
+    the folder where the parameters file is located. Parameters should be
+    provided in .csv file. Each row in the file specifies one analysis
+    run. The parameters (columns) are:
+
+    - "structures_filename" : Name of the files with structures saved
+        (.yaml). Required unless ``le_fitting=1``, in which case the
+        monomer/heterodimer structures are built internally and targets
+        are taken from the two ``exp_data_TARGET`` columns.
+    - "exp_data_TARGET" : Name of the file with experimental data
+        (.hdf5). Each target in the structures must have a
+        corresponding column, for example, "exp_data_EGFR".
+    - "le_TARGET" : Labeling efficiency (%) for each target. Each
+        target in the structures must have a corresponding column,
+        for example, "le_EGFR". Ignored when ``le_fitting=1``.
+    - "label_unc_TARGET" : Label uncertainty (nm) for each target. Each
+        target in the structures must have a corresponding column,
+        for example: "label_unc_EGFR". When ``le_fitting=1``, this may
+        be a comma-separated list of candidates (e.g. ``"3,4,5,6"``);
+        a single value disables the per-target search.
+    - "granularity" : Granularity used in parameters search space
+        generation. The higher the value the more combinations of
+        structure counts will be tested.
+    - "sim_repeats" : Number of simulation repeats used for obtaining
+        smoother NND histograms.
+    - "save_filename" : Name of the file where the results will be
+        saved.
+    - "NND_bin" : Bin size (nm) for the nearest neighbor distance (NND)
+        histogram (plotting only).
+    - "NND_maxdist" : Maximum distance (nm) for the nearest neighbor
+        distance (NND) histogram (plotting only).
+
+    Depending on whether a homo- or heterogeneous (masked) distribution
+    is used, the following columns must be present.
+
+    For a homogeneous distribution:
+
+    - "area" or "volume" : Area (2D simulation) or volume (3D
+        simulation) of the simulated ROI (um^2 or um^3). For 2D rows,
+        "area" is optional: if omitted, the area is read from the
+        experimental data metadata key "Area (um^2)" (written by Picasso
+        when picks/areas are saved).
+    - "z_range" : Applicable only when "volume" is provided. Defines
+        the range of z coordinates (nm) of simulated molecular targets.
+
+    For a heterogeneous distribution:
+
+    - "mask_filename_TARGET" : Name of the .npy file with the mask saved for
+        each molecular target. Each target in the structures must have
+        a corresponding column, for example, "mask_filename_EGFR".
+
+    Optional columns are:
+
+    - "rotation_mode" : Random rotations mode used in analysis. Values
+        must be one of {"3D", "2D", "None"}. Default: "2D".
+    - "nn_plotted" : Number of nearest neighbors plotted in the NND.
+        Only integer values are accepted. Default: 4.
+    - "fitting_mode" : Optimization method used to fit the structure
+        counts. Values must be one of {"coarse-to-fine", "bayesian",
+        "brute-force"}. Default: "bayesian".
+    - "le_fitting" : 0 if standard SPINNA is ran, 1 if labeling
+        efficiency fitting is to be performed. If the column is not
+        provided, standard SPINNA is ran. When set to 1, the batch
+        calls ``picasso.spinna.fit_le``: monomer A, monomer B and
+        heterodimer(d) structures are built internally for each
+        candidate ``distances`` value, label uncertainty is fit per
+        target from the comma-separated candidates in
+        ``label_unc_TARGET``, and the per-target LE is recovered from
+        the fitted structure proportions. Exactly two ``exp_data_*``
+        columns must be present; the first column maps to ``target_a``.
+        With ``bootstrap`` (``-b/--bootstrap``), each LE is given with
+        its uncertainty, see ``fit_le``. For more details about the LE
+        fitting, see Hellmeier, Strauss, et al. Nature Methods, 2024.
+    - "distances" : Comma-separated list of candidate heterodimer
+        distances in nm (e.g. ``"5,10,15,20"``). A single value fixes
+        the distance. Required when ``le_fitting=1``; ignored
+        otherwise.
+
+    Relative paths of input files are taken relative to the current
+    working directory or, if a file is not found there, relative to the
+    folder of the parameters file.
+
+    The result files of each row are named after its
+    "save_filename": "<save_filename>_fit_summary.txt" and the NND plots
+    "<save_filename>_NND_<target 1>_<target 2>.png" (and .svg). The
+    results of all rows are saved as "summary_results.csv".
+
+    Parameters
+    ----------
+    parameters_filename : str
+        Path to the parameters file (.csv).
+    parallel : bool, optional
+        If True, the candidates are scored in a pool of worker
+        processes. Default is True.
+    bootstrap : bool, optional
+        If True, bootstrapping is used. Default is False.
+    progress : lib.Progress, "console" or None, optional
+        Progress tracker, see ``picasso.lib.Progress``: e.g. a
+        ``lib.ProgressDialog``, "console" for a tqdm bar in the console,
+        or None for no reporting. The fit of each row reports the phases
+        of :meth:`SPINNA.fit` (or :func:`fit_le`). Default is None.
+
+    Returns
+    -------
+    result_dir : str
+        Folder with the results.
+    summary : pd.DataFrame
+        Results of all rows, one row each, as saved in
+        "summary_results.csv".
+
+    References
+    ----------
+    Hellmeier, J. et al. Quantification of absolute labeling efficiency
+    at the single-protein level. Nat Methods 21, 1702-1707 (2024).
+    https://doi.org/10.1038/s41592-024-02242-5
+    """
+    parameters, result_dir = _spinna_validate_parameters(parameters_filename)
+    os.makedirs(result_dir, exist_ok=True)
+
+    summary = []
+    with lib.tracked_progress(progress, "SPINNA batch analysis") as progress:
+        n_rows = len(parameters)
+        for i, (index, row) in enumerate(parameters.iterrows()):
+            lib.start_phase(
+                progress,
+                f"Row {i + 1}/{n_rows}: loading data",
+                0,
+            )
+            results = _spinna_process_row(
+                index,
+                row,
+                parameters,
+                result_dir,
+                parallel,
+                bootstrap,
+                progress,
+            )
+            summary.append(results)
+
+    summary = pd.DataFrame(summary)
+    summary.to_csv(
+        os.path.join(result_dir, "summary_results.csv"),
+        index=False,
+    )
+    return result_dir, summary

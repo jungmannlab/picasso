@@ -15,7 +15,6 @@ import sys
 import datetime
 import threading
 import joblib
-import yaml
 import concurrent.futures
 from time import sleep
 
@@ -28,16 +27,9 @@ from sklearn.metrics import confusion_matrix
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import io, lib, render, nanotron, __version__
+from .. import io, lib, render, nanotron, legacy, __version__
 from .app import run_gui
-
-DEFAULT_MODEL_PATH = os.path.join(
-    os.sep,
-    "picasso",
-    "model",
-    "default_model.sav",
-)
-default_model = False
+from . import shortcuts, theme
 
 
 class Generator(QtCore.QThread):
@@ -64,8 +56,8 @@ class Generator(QtCore.QThread):
         Display pixel size used for rendering images (nm).
     infos : dict
         Localization metadata for each dataset, keyed like ``locs``.
-    pick_radius : float
-        Pick radius used for picking.
+    pick_diameter : float
+        Pick diameter (nm) used for picking.
 
     Parameters
     ----------
@@ -75,14 +67,16 @@ class Generator(QtCore.QThread):
         Localization metadata for each dataset, keyed like ``locs``.
     classes : list of str
         The class labels for the localization datasets.
-    pick_radius : float
-        Pick radius used for picking.
+    pick_diameter : float
+        Pick diameter (nm) used for picking.
     disp_px_size : float
         Display pixel size used for rendering images (nm).
     expand : bool
         Whether to expand the dataset by rotating images (augmentation).
-    expand_paths : list of str
-        Paths to save the expanded images.
+    export : bool
+        Whether to export the generated images.
+    export_paths : list of str
+        Paths to save the exported images.
     parent : QWidget, optional
         Parent widget for the generator thread. None by default.
     """
@@ -95,7 +89,7 @@ class Generator(QtCore.QThread):
         locs: dict,
         infos: dict,
         classes: list[str],
-        pick_radius: float,
+        pick_diameter: float,
         disp_px_size: float,
         expand: bool,
         export: bool,
@@ -105,7 +99,7 @@ class Generator(QtCore.QThread):
         super().__init__()
         self.locs_files = locs.copy()
         self.infos = infos
-        self.pick_radius = pick_radius
+        self.pick_diameter = pick_diameter
         self.expand = expand
         self.disp_px_size = disp_px_size
         self.classes = classes
@@ -133,7 +127,6 @@ class Generator(QtCore.QThread):
         Y_files = []
 
         for id, locs in self.locs_files.items():
-
             info = self.infos[id]
             data = []
             labels = []
@@ -143,12 +136,11 @@ class Generator(QtCore.QThread):
             export_path = os.path.dirname(self.export_paths[id]) + "/"
 
             for c, pick in enumerate(np.unique(locs.group)):
-
                 pick_img = nanotron.roi_to_img(
                     locs=locs,
                     info=info,
                     pick=pick,
-                    radius=self.pick_radius,
+                    pick_diameter=self.pick_diameter,
                     disp_px_size=self.disp_px_size,
                 )
 
@@ -172,7 +164,6 @@ class Generator(QtCore.QThread):
                     last_rot = 360 - delta
                     splits = 360 / delta
                     for angle in range(delta, last_rot, delta):
-
                         rot_img = nanotron.rotate_img(pick_img, angle)
                         rot_img = nanotron.prepare_img(
                             rot_img, img_shape=img_shape, alpha=10, bg=1
@@ -183,8 +174,8 @@ class Generator(QtCore.QThread):
                     self.datasets_made.emit(
                         id + 1,
                         self.n_datasets,
-                        splits * (c + 1),
-                        splits * (n_locs + 1),
+                        int(splits * (c + 1)),
+                        int(splits * (n_locs + 1)),
                     )
                 else:
                     self.datasets_made.emit(
@@ -248,6 +239,7 @@ class Trainer(QtCore.QThread):
     """
 
     training_finished = QtCore.pyqtSignal(list, float, float, list)
+    training_failed = QtCore.pyqtSignal(str)
 
     def __init__(
         self,
@@ -269,31 +261,36 @@ class Trainer(QtCore.QThread):
         self.cm_list = []  # container to carry confusion_matrix
 
     def run(self) -> None:
-        """Train the MLPClassifier model."""
+        """Train the MLPClassifier model. An error is reported with
+        ``training_failed``."""
         self.mlp_list = []
         hidden_layer_sizes = tuple(self.network.values())
 
-        mlp = MLPClassifier(
-            hidden_layer_sizes=hidden_layer_sizes,
-            activation=self.activation,
-            max_iter=self.iterations,
-            alpha=0.01,
-            solver=self.solver,
-            verbose=False,
-            shuffle=True,
-            tol=1e-4,
-            random_state=1,
-            validation_fraction=0.15,
-            learning_rate_init=self.learning_rate,
-        )
+        try:
+            mlp = MLPClassifier(
+                hidden_layer_sizes=hidden_layer_sizes,
+                activation=self.activation,
+                max_iter=self.iterations,
+                alpha=0.01,
+                solver=self.solver,
+                verbose=False,
+                shuffle=True,
+                tol=1e-4,
+                random_state=1,
+                validation_fraction=0.15,
+                learning_rate_init=self.learning_rate,
+            )
 
-        mlp.fit(self.X_train, self.Y_train)
-        score = mlp.score(self.X_train, self.Y_train)
-        test_score = mlp.score(self.X_test, self.Y_test)
+            mlp.fit(self.X_train, self.Y_train)
+            score = mlp.score(self.X_train, self.Y_train)
+            test_score = mlp.score(self.X_test, self.Y_test)
+            Y_pred = mlp.predict(self.X_test)
+            cm = confusion_matrix(self.Y_test, Y_pred)
+        except Exception as error:
+            # an exception escaping a thread aborts the program
+            self.training_failed.emit(str(error))
+            return
         self.mlp_list.append(mlp)
-
-        Y_pred = mlp.predict(self.X_test)
-        cm = confusion_matrix(self.Y_test, Y_pred)
         self.cm_list.append(cm)
 
         self.training_finished.emit(
@@ -324,8 +321,8 @@ class Predictor(QtCore.QThread):
         Display pixel size used for rendering images (nm).
     info : list of dicts
         Localization metadata. Must contain the camera pixel size.
-    pick_radius : float
-        The radius used for picking localizations.
+    pick_diameter : float
+        The pick diameter (nm) used for picking localizations.
     prediction : pd.DataFrame
         The predicted labels for the input localizations, one per group,
         i.e., pick.
@@ -339,8 +336,8 @@ class Predictor(QtCore.QThread):
         column.
     info : list of dicts
         Localization metadata. Must contain the camera pixel size.
-    pick_radius : float
-        The radius used for picking localizations.
+    pick_diameter : float
+        The pick diameter (nm) used for picking localizations.
     disp_px_size : float
         Display pixel size used for rendering images (nm).
     parent : QWidget, optional
@@ -349,13 +346,14 @@ class Predictor(QtCore.QThread):
 
     predictions_made = QtCore.pyqtSignal(int, int)
     prediction_finished = QtCore.pyqtSignal(pd.DataFrame)
+    prediction_failed = QtCore.pyqtSignal(str)
 
     def __init__(
         self,
         mlp: MLPClassifier,
         locs: pd.DataFrame,
         info: list[dict],
-        pick_radius: float,
+        pick_diameter: float,
         disp_px_size: float,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
@@ -363,7 +361,7 @@ class Predictor(QtCore.QThread):
         self.model = mlp
         self.locs = locs.copy()
         self.info = info
-        self.pick_radius = pick_radius
+        self.pick_diameter = pick_diameter
         self.disp_px_size = disp_px_size
         self.n_locs = len(self.locs["group"])
         self.prediction = np.zeros(
@@ -373,17 +371,13 @@ class Predictor(QtCore.QThread):
         self.prediction["group"] = np.unique(self.locs["group"])
         self.n_groups = len(np.unique(self.locs["group"]))
 
-    def checkConsecutive(self, ll: lib.IntArray1D) -> bool:
-        n = len(ll) - 1
-        return sum(np.diff(sorted(ll)) == 1) >= n
-
     def _worker(
         self,
         mlp: MLPClassifier,
         locs: pd.DataFrame,
         info: list[dict],
         picks: lib.IntArray1D,
-        pick_radius: float,
+        pick_diameter: float,
         disp_px_size: float,
         current: list[int],
         lock: threading.Lock,
@@ -391,25 +385,33 @@ class Predictor(QtCore.QThread):
         predictions: lib.FloatArray1D,
         probabilities: lib.FloatArray1D,
         finished: list[int],
+        errors: list[Exception],
     ) -> None:
         """Worker thread for making predictions allowing for parallel
-        execution."""
+        execution. An error stops all workers and is appended to
+        ``errors``."""
         while True:
             with lock:
                 index = current[0]
-                if index == n_picks:
+                if index >= n_picks:
                     return
                 current[0] += 1
 
             pick = picks[index]
-            pred, pred_proba = nanotron.predict_structure(
-                mlp=mlp,
-                locs=locs,
-                info=info,
-                pick=pick,
-                pick_radius=pick_radius,
-                disp_px_size=disp_px_size,
-            )
+            try:
+                pred, pred_proba = nanotron.predict_structure(
+                    mlp=mlp,
+                    locs=locs,
+                    info=info,
+                    pick=pick,
+                    pick_diameter=pick_diameter,
+                    disp_px_size=disp_px_size,
+                )
+            except Exception as error:
+                with lock:
+                    errors.append(error)
+                    current[0] = n_picks  # stop the other workers
+                return
             predictions[index] = pred[0]
             probabilities[index] = pred_proba.max()
 
@@ -422,11 +424,17 @@ class Predictor(QtCore.QThread):
         locs: pd.DataFrame,
         info: list[dict],
         picks: lib.IntArray1D,
-        pick_radius: float,
+        pick_diameter: float,
         disp_px_size: float,
-    ) -> tuple[list[int], lib.FloatArray1D, lib.FloatArray1D, list[int]]:
-        """Make predictions asynchronously, i.e., using
-        multiprocessing."""
+    ) -> tuple[
+        list[int],
+        lib.FloatArray1D,
+        lib.FloatArray1D,
+        list[int],
+        list[Exception],
+    ]:
+        """Start the predictions on a pool of threads and return without
+        waiting for them; ``run`` polls ``finished``."""
         n_picks = len(picks)
 
         predictions = np.zeros(n_picks)
@@ -438,6 +446,7 @@ class Predictor(QtCore.QThread):
 
         current = [0]
         finished = [0]
+        errors = []
         executor = concurrent.futures.ThreadPoolExecutor(n_workers)
         for i in range(n_workers):
             executor.submit(
@@ -446,7 +455,7 @@ class Predictor(QtCore.QThread):
                 locs,
                 info,
                 picks,
-                pick_radius,
+                pick_diameter,
                 disp_px_size,
                 current,
                 lock,
@@ -454,36 +463,44 @@ class Predictor(QtCore.QThread):
                 predictions,
                 probabilities,
                 finished,
+                errors,
             )
 
         executor.shutdown(wait=False)
-        return current, predictions, probabilities, finished
+        return current, predictions, probabilities, finished, errors
 
     def run(self) -> None:
-        """Runs predictions."""
+        """Runs predictions. An error is reported with
+        ``prediction_failed``."""
         N = len(self.prediction["group"])
         picks = self.prediction["group"]
 
-        current, predictions, probabilities, finished = self._predict_async(
-            self.model,
-            self.locs,
-            self.info,
-            picks,
-            self.pick_radius,
-            self.disp_px_size,
+        current, predictions, probabilities, finished, errors = (
+            self._predict_async(
+                self.model,
+                self.locs,
+                self.info,
+                picks,
+                self.pick_diameter,
+                self.disp_px_size,
+            )
         )
 
-        while finished[0] < N:
+        while finished[0] < N and not errors:
             self.predictions_made.emit(int(current[0]), N)
             sleep(0.1)
+        if errors:
+            self.prediction_failed.emit(str(errors[0]))
+            return
 
         classes = np.array(predictions)
         probas = np.array(probabilities)
 
-        assert self.checkConsecutive(picks)
-
-        self.locs["prediction"] = classes[self.locs["group"]]
-        self.locs["score"] = probas[self.locs["group"]]
+        # one prediction per group number in ``picks`` (sorted), which
+        # need not count from 0 without gaps, e.g., after filtering picks
+        index = np.searchsorted(picks, self.locs["group"])
+        self.locs["prediction"] = classes[index]
+        self.locs["score"] = probas[index]
         self.prediction_finished.emit(self.locs)
 
 
@@ -506,7 +523,7 @@ class train_dialog(lib.Dialog):
         self.network = {}
         self.nodes = []
         self.f_btns = []
-        self.pick_radii = {}
+        self.pick_diameters = {}
         self.X_train = []
         self.Y_train = []
         self.generator_running = False
@@ -517,8 +534,9 @@ class train_dialog(lib.Dialog):
         choose_class_grid = QtWidgets.QGridLayout(choose_n_files_box)
         self.choose_n_files = QtWidgets.QSpinBox()
         self.choose_n_files.resize(50, 50)
-        self.choose_n_files.setRange(1, 6)
-        self.choose_n_files.setValue(0)
+        # a classifier needs at least two classes to tell apart
+        self.choose_n_files.setRange(2, 6)
+        self.choose_n_files.setValue(2)
         self.choose_n_files.setKeyboardTracking(False)
 
         self.file_slots_btn = QtWidgets.QPushButton("Generate Data Set")
@@ -589,7 +607,7 @@ class train_dialog(lib.Dialog):
         train_parameter_grid.addWidget(QtWidgets.QLabel("Iterations:"), 0, 0)
         self.iterations = QtWidgets.QSpinBox()
         self.iterations.resize(100, 50)
-        self.iterations.setRange(0, int(1e4))
+        self.iterations.setRange(1, int(1e4))
         self.iterations.setValue(400)
         train_parameter_grid.addWidget(self.iterations, 0, 1)
         train_parameter_grid.addWidget(
@@ -677,10 +695,9 @@ class train_dialog(lib.Dialog):
         self.nodes.clear()
         n_layers = self.n_layers.value()
         for layer in range(n_layers):
-
             n = QtWidgets.QSpinBox()
             n.resize(100, 50)
-            n.setRange(0, 999)
+            n.setRange(1, 999)
             n.setValue(500)
             self.nodes.append(n)
             self.nodes_box.addWidget(n, 0, layer)
@@ -688,32 +705,31 @@ class train_dialog(lib.Dialog):
     def save_model(self):
 
         if self.mlp is not None:
-
             fname, ext = lib.get_save_filename_ext_dialog(
                 self,
-                "Save mode file",
+                "Save model file",
                 "model.sav",
                 ".sav",
                 check_ext=".yaml",
             )
+            if not fname:
+                return
 
             base, ext = os.path.splitext(fname)
             fname = base + ".sav"
 
             self.train_log["Model"] = fname
-            self.train_log["Generated by"] = (
-                f"Picasso v{__version__} nanoTRON : Train"
-            )
+            self.train_log[io.FORMAT_VERSION_ATTR] = io.FORMAT_VERSION
+            self.train_log.update(lib.step_info("nanoTRON : Train"))
             import sklearn
 
             self.train_log["Scikit-Learn Version"] = sklearn.__version__
             self.train_log["Created on"] = datetime.datetime.now()
 
-            if fname:
-                joblib.dump(self.mlp, fname)
-                print("Saving complete.")
-                info_path = base + ".yaml"
-                io.save_info(info_path, [self.train_log])
+            joblib.dump(self.mlp, fname)
+            print("Saving complete.")
+            info_path = base + ".yaml"
+            io.save_info(info_path, [self.train_log])
 
     def train(self):
 
@@ -740,59 +756,76 @@ class train_dialog(lib.Dialog):
             )
 
             self.train_thread.training_finished.connect(self.train_finished)
+            self.train_thread.training_failed.connect(self.train_failed)
             self.train_thread.start()
             self.trainer_running = True
             print("Training started.")
 
     def show_learning_stats(self):
         if self.mlp is not None:
-
             canvas = lib.GenericPlotWindow("Learning history", "nanotron")
-            canvas.figure.clear()
 
-            ax1, ax2 = canvas.figure.subplots(1, 2)
-            ax1.set_title("Learning Curve")
-            ax1.plot(self.mlp.loss_curve_, label="Train")
-            ax1.legend(loc="best")
-            ax1.set_xlabel("Iterations")
-            ax1.set_ylabel("Loss")
+            def draw():
+                with canvas.plot_context():
+                    canvas.figure.clear()
 
-            im = ax2.imshow(
-                self.cm,
-                interpolation="nearest",
-                cmap=plt.cm.Blues,
-            )
-            ax2.figure.colorbar(im, ax=ax2)
-            ax2.set(
-                xticks=np.arange(self.cm.shape[1]),
-                yticks=np.arange(self.cm.shape[0]),
-                xticklabels=self.classes.values(),
-                yticklabels=self.classes.values(),
-                title="Confusion Matrix",
-                ylabel="True label",
-                xlabel="Predicted label",
-            )
+                    ax1, ax2 = canvas.figure.subplots(1, 2)
+                    ax1.set_title("Learning Curve")
+                    # the lbfgs solver records no loss per iteration
+                    loss_curve = getattr(self.mlp, "loss_curve_", None)
+                    if loss_curve is None:
+                        ax1.text(
+                            0.5,
+                            0.5,
+                            f"Not recorded by the {self.mlp.solver} solver",
+                            ha="center",
+                            va="center",
+                            transform=ax1.transAxes,
+                        )
+                    else:
+                        ax1.plot(loss_curve, label="Train")
+                        ax1.legend(loc="best")
+                    ax1.set_xlabel("Iterations")
+                    ax1.set_ylabel("Loss")
 
-            plt.setp(
-                ax2.get_yticklabels(),
-                rotation="vertical",
-                horizontalalignment="right",
-                verticalalignment="center",
-            )
-
-            thresh = self.cm.max() / 2.0
-            for i in range(self.cm.shape[0]):
-                for j in range(self.cm.shape[1]):
-                    ax2.text(
-                        j,
-                        i,
-                        format(self.cm[i, j], "d"),
-                        ha="center",
-                        va="center",
-                        color="white" if self.cm[i, j] > thresh else "black",
+                    im = ax2.imshow(
+                        self.cm,
+                        interpolation="nearest",
+                        cmap=plt.cm.Blues,
                     )
-            plt.autoscale()
-            plt.tight_layout()
+                    ax2.figure.colorbar(im, ax=ax2)
+                    ax2.set(
+                        xticks=np.arange(self.cm.shape[1]),
+                        yticks=np.arange(self.cm.shape[0]),
+                        xticklabels=self.classes.values(),
+                        yticklabels=self.classes.values(),
+                        title="Confusion Matrix",
+                        ylabel="True label",
+                        xlabel="Predicted label",
+                    )
+
+                    plt.setp(
+                        ax2.get_yticklabels(),
+                        rotation="vertical",
+                        horizontalalignment="right",
+                        verticalalignment="center",
+                    )
+
+                    thresh = self.cm.max() / 2.0
+                    for i in range(self.cm.shape[0]):
+                        for j in range(self.cm.shape[1]):
+                            dark = self.cm[i, j] > thresh
+                            ax2.text(
+                                j,
+                                i,
+                                format(self.cm[i, j], "d"),
+                                ha="center",
+                                va="center",
+                                color="white" if dark else "black",
+                            )
+
+            draw()
+            canvas.redraw = draw
             canvas.canvas.draw()
             canvas.show()
 
@@ -803,7 +836,6 @@ class train_dialog(lib.Dialog):
             self.file_slots_btn.setDisabled(True)
 
             for file in range(self.choose_n_files.value()):
-
                 c = QtWidgets.QLabel("{}:".format(file))
                 self.train_files_grid.addWidget(c, file, 0)
 
@@ -829,13 +861,14 @@ class train_dialog(lib.Dialog):
         path, exe = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open training localizations", filter="*.hdf5"
         )
-        if path:
-            try:
-                locs, info = io.load_locs(path, qt_parent=self)
-                self.pick_radii[file] = self.parse_pick_radius(info)
-                self.training_files_path[file] = path
-            except io.NoMetadataFileError:
-                return
+        if not path:
+            return
+        try:
+            locs, info = io.load_locs(path)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
+            return
+        pick_diameter = self.parse_pick_diameter(info)
 
         if "group" not in locs.columns:
             msgBox = QtWidgets.QMessageBox(self)
@@ -849,26 +882,42 @@ class train_dialog(lib.Dialog):
                 )
             )
             msgBox.exec()
+        elif pick_diameter is None:
+            # e.g., groups from clustering: the size of the images to
+            # train on is not known
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No pick diameter found",
+                "The metadata does not record the pick diameter. Please"
+                " load localizations picked with circular picks in"
+                " Picasso: Render.",
+            )
         else:
+            self.pick_diameters[file] = pick_diameter
+            self.training_files_path[file] = path
             self.training_files[(file)] = locs
             self.training_files_info[(file)] = info
             self.f_btns[file].setText("Loaded")
             self.f_btns[file].setEnabled(False)
 
-    def parse_pick_radius(self, info):
-
-        for num, file in enumerate(info):
-            if "Pick Diameter" in file:
-                diameter = info[num]["Pick Diameter"]
-                radius = diameter / 2
-            if "Pick Diameter (nm)" in file:
-                diameter = info[num]["Pick Diameter (nm)"]
-                if "Pixel Size (nm)" in file:
-                    px_size = info[num]["Pixel Size (nm)"]
-                    radius = (diameter / px_size) / 2
-                else:
-                    radius = diameter / 2
-        return radius
+    @staticmethod
+    def parse_pick_diameter(info):
+        """The pick diameter (nm) recorded in the metadata of picked
+        localizations; the largest one of picks of different diameters,
+        so that every pick fits into the images. Files picked before
+        Picasso 1.0 record it in camera pixels ("Pick Diameter")."""
+        diameter = None
+        for entry in info:
+            if "Pick Diameter (nm)" in entry:
+                diameter = entry["Pick Diameter (nm)"]
+                if isinstance(diameter, list):
+                    diameter = max(diameter)
+            elif "Pick Diameter" in entry:
+                pixelsize = lib.get_from_metadata(
+                    info, "Pixelsize", raise_error=True
+                )
+                diameter = entry["Pick Diameter"] * pixelsize
+        return diameter
 
     def check_set(self):
 
@@ -885,7 +934,6 @@ class train_dialog(lib.Dialog):
                 self.classes[counter] = name
 
         if (n_files == len(names)) and (n_files == n_datasets):
-
             if len(names) == len(set(names)):
                 passed = True
 
@@ -897,7 +945,6 @@ class train_dialog(lib.Dialog):
             median_length = int(np.median(lengths))
 
             for key, file in self.training_files.items():
-
                 val = max(np.unique(file["group"])) / median_length
 
                 if val >= 1.5:
@@ -907,11 +954,11 @@ class train_dialog(lib.Dialog):
                     ]
 
                     msgBox = QtWidgets.QMessageBox(self)
-                    msgBox.setIcon(QtWidgets.QMessageBox.Information)
+                    msgBox.setIcon(QtWidgets.QMessageBox.Icon.Information)
                     msgBox.setWindowTitle("Info")
                     msgBox.setText("Class {} will be downsampled".format(key))
                     msgBox.setInformativeText(
-                        "Datasets are inbalanced. "
+                        "Datasets are imbalanced. "
                         "This can cause training artifacts. "
                     )
                     msgBox.exec()
@@ -920,13 +967,13 @@ class train_dialog(lib.Dialog):
                     print("Dataset {} not large enough.".format(key))
 
                     msgBox = QtWidgets.QMessageBox(self)
-                    msgBox.setIcon(QtWidgets.QMessageBox.Information)
+                    msgBox.setIcon(QtWidgets.QMessageBox.Icon.Information)
                     msgBox.setWindowTitle("Info")
                     msgBox.setText(
-                        f"Class {key} is to small. Not enough picks"
+                        f"Class {key} is too small. Not enough picks"
                     )
                     msgBox.setInformativeText(
-                        "Datasets are inbalanced. "
+                        "Datasets are imbalanced. "
                         "This can cause training artifacts. "
                         "Try to gather more data for class {}.".format(key)
                     )
@@ -946,12 +993,12 @@ class train_dialog(lib.Dialog):
             self.generator_running = True
 
             max_key = max(
-                self.pick_radii, key=lambda x: self.pick_radii.get(x)
+                self.pick_diameters, key=lambda x: self.pick_diameters.get(x)
             )
-            self.pick_radius = self.pick_radii[max_key]
+            self.pick_diameter = self.pick_diameters[max_key]
             self.disp_px_size = self.disp_px_size_box.value()
 
-            self.train_log["Pick Diameter"] = 2 * self.pick_radius
+            self.train_log["Pick Diameter (nm)"] = self.pick_diameter
             self.train_log["Display pixel size (nm)"] = self.disp_px_size
             self.train_log["Expand Training Set"] = (
                 self.expand_training.isChecked()
@@ -961,7 +1008,7 @@ class train_dialog(lib.Dialog):
                 locs=self.training_files,
                 infos=self.training_files_info,
                 classes=self.classes,
-                pick_radius=self.pick_radius,
+                pick_diameter=self.pick_diameter,
                 disp_px_size=self.disp_px_size,
                 expand=self.expand_training.isChecked(),
                 export=self.export_img.isChecked(),
@@ -978,7 +1025,7 @@ class train_dialog(lib.Dialog):
             msgBox = QtWidgets.QMessageBox(self)
             msgBox.setIcon(QtWidgets.QMessageBox.Icon.Warning)
             msgBox.setWindowTitle("Warning")
-            msgBox.setText("No all data sets loaded or names defined")
+            msgBox.setText("Not all data sets loaded or names defined")
             msgBox.setInformativeText(
                 "Check if all names are set up correctly."
                 " Duplicate names are not valid."
@@ -1005,6 +1052,12 @@ class train_dialog(lib.Dialog):
         self.data_prepared = True
         self.X_train = X_train
         self.Y_train = Y_train
+
+    def train_failed(self, message):
+        print("Training failed.")
+        self.trainer_running = False
+        self.train_label.setText("Training failed.")
+        QtWidgets.QMessageBox.warning(self, "Training failed", message)
 
     def train_finished(self, mlp, score, test_score, cm):
         print("Training finished.")
@@ -1034,6 +1087,7 @@ class View(QtWidgets.QLabel):
         self.setAcceptDrops(True)
         self._pixmap = None
         self.locs = None
+        self.disp_px_size = None  # set with the localizations
         self.rubberband = QtWidgets.QRubberBand(
             QtWidgets.QRubberBand.Shape.Rectangle, self
         )
@@ -1084,7 +1138,7 @@ class View(QtWidgets.QLabel):
         )
 
     def update_image(self, *args):
-        oversampling = 1
+        oversampling = 1 / self.disp_px_size  # rendered pixels per nm
         t_min = np.min([np.min(self.locs.x), np.min(self.locs.y)])
         t_max = np.max([np.max(self.locs.x), np.max(self.locs.y)])
         N, image = render._render_hist(
@@ -1107,6 +1161,8 @@ class Window(QtWidgets.QMainWindow):
         self.predicting = False
         self.model_loaded = False
         self.locs_loaded = False
+        # the localizations hold the predictions of the loaded model
+        self.predicted = False
         self.nanotron_log = {}
         self.classes = []
 
@@ -1122,6 +1178,15 @@ class Window(QtWidgets.QMainWindow):
         export_action.setShortcut(QtGui.QKeySequence.StandardKey.Save)
         export_action.triggered.connect(self.export)
         file_menu.addAction(export_action)
+        file_menu.addSeparator()
+        self.user_settings_dialog = lib.UserSettingsDialog(self)
+        picasso_settings_action = file_menu.addAction("Picasso settings...")
+        picasso_settings_action.setIcon(theme.icon("picasso-settings"))
+        picasso_settings_action.triggered.connect(
+            self.user_settings_dialog.show
+        )
+        theme.add_menu_action(file_menu)
+        shortcuts.add_menu_action(file_menu)
 
         tools_menu = menu_bar.addMenu("Tools")
         load_model_action = tools_menu.addAction("Load Model...")
@@ -1131,7 +1196,8 @@ class Window(QtWidgets.QMainWindow):
         train_model_action.setShortcut("Ctrl+T")
         train_model_action.triggered.connect(self.train_dialog.show)
 
-        self.status_bar = self.statusBar()
+        # long messages end with "..." instead of being cut off
+        self.status_bar = lib.use_elided_status_bar(self)
         self.status_bar.showMessage("Load localization file.")
         self.grid = QtWidgets.QGridLayout()
 
@@ -1146,10 +1212,6 @@ class Window(QtWidgets.QMainWindow):
 
         self.class_box = QtWidgets.QGroupBox("Export Structures")
         self.classbox_grid = QtWidgets.QVBoxLayout(self.class_box)
-
-        if default_model:
-            self.load_default_model()
-            self.update_class_buttons()
 
         self.classbox_grid.addStretch(1)
 
@@ -1206,41 +1268,75 @@ class Window(QtWidgets.QMainWindow):
         self.setCentralWidget(mainWidget)
 
         self.plugin_menu = menu_bar.addMenu("Plugins")  # do not delete
+        shortcuts.install(self, "nanoTRON")
+
+    def _complete_model_info(self):
+        """Ask for the pick diameter and display pixel size the model
+        was trained with if its metadata does not record them, once per
+        model. Returns False if a question was canceled."""
+        questions = (
+            (
+                "Pick Diameter (nm)",
+                "Pick diameter (nm)",
+                train_dialog.parse_pick_diameter(self.info) or 100.0,
+            ),
+            ("Display pixel size (nm)", "Display pixel size (nm)", 2.6),
+        )
+        for key, label, default in questions:
+            if key in self.model_info:
+                continue
+            value, ok = QtWidgets.QInputDialog.getDouble(
+                self,
+                "Model metadata",
+                "The metadata of the model does not record the setting "
+                "it was trained with.\n" + label + ":",
+                float(default),
+                0.01,
+                1e5,
+                2,
+            )
+            if not ok:
+                return False
+            self.model_info[key] = value
+        return True
 
     def predict(self):
 
         if (self.predicting is False) and (self.model_loaded is True):
+            if io.FORMAT_VERSION_ATTR not in self.model_info:
+                # a model trained before Picasso 1.0: pick diameter in
+                # camera pixels and an oversampling factor in place of
+                # the display pixel size
+                pixelsize = lib.get_from_metadata(
+                    self.info, "Pixelsize", raise_error=True
+                )
+                self.model_info = legacy.nanotron_model_to_nm(
+                    self.model_info, pixelsize
+                )
+            if not self._complete_model_info():
+                return
 
             self.predicting = True
             self.dist_btn.setDisabled(True)
             self.export_btn.setDisabled(True)
-
-            if "Display pixel size (nm)" in self.model_info:
-                self.disp_px_size = self.model_info["Display pixel size (nm)"]
-            else:
-                # backward compatibility with models trained with an
-                # oversampling factor instead of a display pixel size
-                pixelsize = lib.get_from_metadata(
-                    self.info, "Pixelsize", raise_error=True
-                )
-                self.disp_px_size = pixelsize / self.model_info["Oversampling"]
-            self.pick_diameter = self.model_info["Pick Diameter"]
-            self.pick_radius = self.pick_diameter / 2
+            self.disp_px_size = self.model_info["Display pixel size (nm)"]
+            self.pick_diameter = self.model_info["Pick Diameter (nm)"]
 
             self.thread = Predictor(
                 self.model,
                 self.locs,
                 self.info,
-                self.pick_radius,
+                self.pick_diameter,
                 self.disp_px_size,
             )
             self.thread.predictions_made.connect(self.on_progress)
             self.thread.prediction_finished.connect(self.on_finished)
+            self.thread.prediction_failed.connect(self.on_failed)
             self.thread.start()
 
         if self.model_loaded is False:
             msgBox = QtWidgets.QMessageBox(self)
-            msgBox.setIcon(QtWidgets.QMessageBox.Information)
+            msgBox.setIcon(QtWidgets.QMessageBox.Icon.Information)
             msgBox.setWindowTitle("Information")
             msgBox.setText("No model found")
             msgBox.setInformativeText("Load model first and try again.")
@@ -1249,18 +1345,15 @@ class Window(QtWidgets.QMainWindow):
     def show_probs(self):
 
         if self.predicting is False:
-
             if "score" not in self.locs.columns:
                 msgBox = QtWidgets.QMessageBox(self)
-                msgBox.setIcon(QtWidgets.QMessageBox.Information)
+                msgBox.setIcon(QtWidgets.QMessageBox.Icon.Information)
                 msgBox.setWindowTitle("Information")
                 msgBox.setText("No predictions found")
                 msgBox.setInformativeText("Predict first and try again.")
                 msgBox.exec()
             else:
-
                 canvas = lib.GenericPlotWindow("Probabilities", "nanotron")
-                canvas.figure.clear()
 
                 probabilities_per_pick = np.zeros(
                     len(np.unique(self.locs.group))
@@ -1270,28 +1363,37 @@ class Window(QtWidgets.QMainWindow):
                     pick_score = np.unique(pick.score)[0]
                     probabilities_per_pick[c] = pick_score
 
-                ax1 = canvas.figure.subplots(1, 1)
-                ax1.hist(
-                    probabilities_per_pick,
-                    bins=100,
-                    range=(0, 1.0),
-                    align="mid",
-                    rwidth=1,
-                )
-                ax1.set_xlabel("Probability")
-                ax1.set_ylabel("Counts")
+                def draw():
+                    with canvas.plot_context():
+                        canvas.figure.clear()
+                        ax1 = canvas.figure.subplots(1, 1)
+                        ax1.hist(
+                            probabilities_per_pick,
+                            bins=100,
+                            range=(0, 1.0),
+                            histtype="stepfilled",
+                            **canvas.plot_style.hist_kwargs(),
+                        )
+                        ax1.set_xlabel("Probability")
+                        ax1.set_ylabel("Counts")
 
-                plt.autoscale()
-                plt.tight_layout()
+                draw()
+                canvas.redraw = draw
                 canvas.canvas.draw()
                 canvas.show()
 
     def on_finished(self, locs):
         self.locs = locs.copy()
         self.predicting = False
+        self.predicted = True
         self.export_btn.setDisabled(False)
         self.dist_btn.setDisabled(False)
         self.status_bar.showMessage("Prediction finished.")
+
+    def on_failed(self, message):
+        self.predicting = False
+        self.status_bar.showMessage("Prediction failed.")
+        QtWidgets.QMessageBox.warning(self, "Prediction failed", message)
 
     def on_progress(self, pick, total_picks):
         if pick == total_picks:
@@ -1312,13 +1414,20 @@ class Window(QtWidgets.QMainWindow):
             self.open_file(path)
 
     def open_file(self, path):
-        self.path = path
-
         try:
-            self.locs, self.info = io.load_locs(path, qt_parent=self)
-            self.view.locs = self.locs
-        except io.NoMetadataFileError:
+            self.locs, self.info = io.load_locs(path)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
             return
+        self.path = path
+        self.view.locs = self.locs
+        # one rendered pixel per camera pixel of the data
+        self.view.disp_px_size = lib.get_from_metadata(
+            self.info, "Pixelsize", raise_error=True
+        )
+        self.predicted = False
+        self.export_btn.setDisabled(True)
+        self.dist_btn.setDisabled(True)
 
         if "group" not in self.locs.columns:
             msgBox = QtWidgets.QMessageBox(self)
@@ -1332,18 +1441,18 @@ class Window(QtWidgets.QMainWindow):
                 )
             )
             msgBox.exec()
-        else:
-            groups = np.unique(self.locs.group)
-            groups_max = max(groups)
-            self.export_btn.setDisabled(True)
-            self.locs_loaded = True
-            self.dist_btn.setDisabled(True)
-            self.view.update_image()
-            self.status_bar.showMessage(f"{groups_max} picks loaded.")
+            self.locs_loaded = False
+            self.predict_btn.setDisabled(True)
+            return
+
+        n_picks = len(np.unique(self.locs.group))
+        self.locs_loaded = True
+        self.view.update_image()
+        self.status_bar.showMessage(f"{n_picks} picks loaded.")
 
         if self.model_loaded is False:
             self.status_bar.showMessage(
-                f"{groups_max} picks loaded. Load model to predict"
+                f"{n_picks} picks loaded. Load model to predict"
             )
         else:
             self.predict_btn.setDisabled(False)
@@ -1362,55 +1471,77 @@ class Window(QtWidgets.QMainWindow):
             print("Opening {} ..".format(path))
             self.open_file(path)
 
-    def load_default_model(self):
+    def read_model(self, path):
+        """Read a model (.sav) and its metadata (the .yaml next to it).
 
-        path = os.getcwd() + DEFAULT_MODEL_PATH
+        Parameters
+        ----------
+        path : str
+            Path to the .sav file.
 
+        Returns
+        -------
+        model : MLPClassifier
+            The trained classifier.
+        model_info : dict
+            Its metadata.
+
+        Raises
+        ------
+        ValueError
+            If the file is not a model saved with joblib.
+        OSError
+            If the metadata file cannot be read.
+        KeyError
+            If the metadata does not list the classes.
+        """
         try:
-            self.model = joblib.load(path)
-            self.nanotron_log["Model Path"] = path
-            print("Default model loaded.")
-        except Exception:
-            print("Default model not loaded.")
-            self.status_bar.showMessage("Load model.")
-
-        try:
-            base, ext = os.path.splitext(path)
-            with open(base + ".yaml", "r") as f:
-                self.model_info = yaml.full_load(f)
-                self.classes.clear()
-                self.classes = self.model_info["Classes"]
-                self.model_loaded = True
-        except io.NoMetadataFileError:
-            return
+            model = joblib.load(path)
+        except Exception as error:
+            # unpickling raises errors of many types
+            raise ValueError(
+                f"Not a nanoTRON model ({type(error).__name__}: {error})."
+            ) from error
+        info_path = os.path.splitext(path)[0] + ".yaml"
+        model_info = io.load_yaml(info_path)
+        if not isinstance(model_info, dict) or "Classes" not in model_info:
+            raise KeyError(
+                f"{os.path.basename(info_path)} does not list the classes "
+                "of the model."
+            )
+        io.check_format_version(
+            model_info.get(io.FORMAT_VERSION_ATTR),
+            info_path,
+            kind="nanoTRON model",
+        )
+        return model, model_info
 
     def load_model(self):
 
         path, exe = QtWidgets.QFileDialog.getOpenFileName(
             self, "Load model file", filter="*.sav", directory=None
         )
-        if path:
+        if not path:
+            return
+        try:
+            model, model_info = self.read_model(path)
+        except Exception as error:
+            lib.show_load_error(self, path, error)
+            return
+        self.model = model
+        self.model_info = model_info
+        self.nanotron_log["Model Path"] = path
+        self.classes = self.model_info["Classes"]
+        self.model_loaded = True
+        self.update_class_buttons()
+        # the predictions of another model are not exported under the
+        # classes of this one
+        self.predicted = False
+        self.export_btn.setDisabled(True)
+        self.dist_btn.setDisabled(True)
 
-            try:
-                self.model = joblib.load(path)
-                self.nanotron_log["Model Path"] = path
-            except Exception:
-                raise ValueError("No model file loaded.")
-
-            try:
-                base, ext = os.path.splitext(path)
-                with open(base + ".yaml", "r") as f:
-                    self.model_info = yaml.full_load(f)
-                    self.classes.clear()
-                    self.classes = self.model_info["Classes"]
-                    self.model_loaded = True
-                    self.update_class_buttons()
-
-                if self.locs_loaded is True:
-                    self.predict_btn.setDisabled(False)
-
-            except io.NoMetadataFileError:
-                return
+        if self.locs_loaded is True:
+            self.predict_btn.setDisabled(False)
 
     def clearLayout(self, layout):
         while layout.count():
@@ -1422,7 +1553,6 @@ class Window(QtWidgets.QMainWindow):
 
         self.clearLayout(self.classbox_grid)
         for id, name in self.classes.items():
-
             c = QtWidgets.QCheckBox(name)
             c.setChecked(True)
             self.classbox_grid.addWidget(c)
@@ -1431,11 +1561,12 @@ class Window(QtWidgets.QMainWindow):
 
     def export(self):
 
-        if "prediction" not in self.locs.columns:
+        # also reached with File > Save, before predicting
+        if not self.predicted:
             msgBox = QtWidgets.QMessageBox(self)
-            msgBox.setIcon(QtWidgets.QMessageBox.Information)
+            msgBox.setIcon(QtWidgets.QMessageBox.Icon.Information)
             msgBox.setWindowTitle("Information")
-            ("No predictions found")
+            msgBox.setText("No predictions found")
             msgBox.setInformativeText("Predict first and try again.")
             msgBox.exec()
             return
@@ -1450,9 +1581,8 @@ class Window(QtWidgets.QMainWindow):
             for i in range(self.classbox_grid.count())
         )
         for btn in checks:
-
             if isinstance(btn, QtWidgets.QWidgetItem):
-                if btn.widget().checkState():
+                if btn.widget().isChecked():
                     export_map.append(True)
                 else:
                     export_map.append(False)
@@ -1478,6 +1608,8 @@ class Window(QtWidgets.QMainWindow):
             dropped_picks = all_picks - len(np.unique(export_locs["group"]))
             print(f"Dropped {dropped_picks} from {all_picks} picks.")
             self.nanotron_log["Probability"] = accuracy
+        else:
+            self.nanotron_log.pop("Probability", None)
 
         count = 1
         for prediction, name in export_classes.items():
@@ -1495,7 +1627,7 @@ class Window(QtWidgets.QMainWindow):
         progress.close()
         print("Export of all predicted datasets finished.")
         self.status_bar.showMessage(
-            f"{len(export_classes.items())} files exported."
+            f"{len(export_classes.items())} files exported."
         )
 
     def _export_class(
@@ -1522,11 +1654,11 @@ class Window(QtWidgets.QMainWindow):
             regroup_map = [regroup_dict[_] for _ in filtered_locs["group"]]
             filtered_locs["group"] = regroup_map
             print(f"Regrouped datatset {name} to {len(n_groups)} picks.")
+        else:
+            self.nanotron_log.pop("Regroup", None)
 
         nanotron_info = self.nanotron_log.copy()
-        nanotron_info.update(
-            {"Generated by": f"Picasso v{__version__} Nanotron"}
-        )
+        nanotron_info.update(lib.step_info("Nanotron"))
         info = self.info + [nanotron_info]
 
         out_filename = "_" + name.replace(" ", "_").lower()
@@ -1546,15 +1678,13 @@ class Window(QtWidgets.QMainWindow):
                     ]
                 )
 
-            pick_regions["Centers"] = pick_centers
-            pick_regions["Diameter"] = self.model_info["Pick Diameter"]
-            pick_regions["Shape"] = "Circle"
             pick_out_path = (
-                f"{os.path.splitext(self.path)[0]}_{out_filename}_picks"
+                f"{os.path.splitext(self.path)[0]}{out_filename}_picks"
                 + ".yaml"
             )
-            with open(pick_out_path, "w") as f:
-                yaml.dump(pick_regions, f)
+            io.save_picks(
+                pick_out_path, pick_centers, "Circle", size=self.pick_diameter
+            )
 
 
 def main() -> None:

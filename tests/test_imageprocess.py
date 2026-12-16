@@ -18,6 +18,11 @@ import pytest  # noqa: E402
 
 from picasso import imageprocess  # noqa: E402
 
+from tests.test_postprocess_progress import (  # noqa: E402
+    RecordingProgress,
+    assert_phases,
+)
+
 
 # ---------------------------------------------------------------------------
 # Helpers — synthetic Gaussian-blob images for cross-correlation tests
@@ -141,24 +146,22 @@ class TestRCC:
 
         # rcc returns (shift_y, shift_x) per segment relative to segment 0
         for i, (dy, dx) in enumerate(offsets):
-            assert (
-                abs(shift_y[i] - dy) < 0.5
-            ), f"segment {i}: dy={shift_y[i]:.3f} vs {dy}"
-            assert (
-                abs(shift_x[i] - dx) < 0.5
-            ), f"segment {i}: dx={shift_x[i]:.3f} vs {dx}"
+            assert abs(shift_y[i] - dy) < 0.5, (
+                f"segment {i}: dy={shift_y[i]:.3f} vs {dy}"
+            )
+            assert abs(shift_x[i] - dx) < 0.5, (
+                f"segment {i}: dx={shift_x[i]:.3f} vs {dx}"
+            )
 
-    def test_callback_invoked(self):
+    def test_progress_counts_pairs(self):
         size = 32
-        segments = [
-            _gaussian_image(size, 16, 16, sigma=2.0),
-            _gaussian_image(size, 16, 16, sigma=2.0),
-        ]
-        calls: list[int] = []
-        imageprocess.rcc(segments, max_shift=10, callback=calls.append)
-        # One init call + one per pair (n=2 → 1 pair)
-        assert calls[0] == 0
-        assert calls[-1] == 1
+        segments = [_gaussian_image(size, 16, 16, sigma=2.0)] * 3
+        tracker = RecordingProgress()
+        imageprocess.rcc(segments, max_shift=10, progress=tracker)
+        assert_phases(tracker, ["Correlating image pairs"])
+        # 3 segments -> 3 pairs, counted as they finish
+        assert tracker.phases[0].maximum == 3
+        assert tracker.phases[0].values == [0, 1, 2, 3, 3]
 
 
 # ---------------------------------------------------------------------------
@@ -170,17 +173,16 @@ class TestFindFiducials:
     def test_returns_picks_and_box(self, locs, info):
         picks, box = imageprocess.find_fiducials(locs, info)
         assert isinstance(picks, list)
-        assert isinstance(box, int)
-        # box is forced to be odd (imageprocess.py:259-260)
-        assert box % 2 == 1
-        assert box > 0
+        # the box is an odd number of rendered (100 nm) pixels, about
+        # 900 nm, returned in nm
+        assert box == pytest.approx(imageprocess.FIDUCIAL_BOX_SIZE)
+        assert round(box / imageprocess.FIDUCIAL_RENDER_PIXEL_SIZE) % 2 == 1
 
     def test_picks_within_image_bounds(self, locs, info):
         from picasso import lib
 
         picks, _ = imageprocess.find_fiducials(locs, info)
-        width = lib.get_from_metadata(info, "Width")
-        height = lib.get_from_metadata(info, "Height")
+        width, height = lib.field_of_view(info)
         for x, y in picks:
             assert 0 <= x <= width
             assert 0 <= y <= height
@@ -189,25 +191,31 @@ class TestFindFiducials:
         """find_fiducials must return picks *at* the planted fiducials.
 
         Regression test for the coordinate-scaling bug where the image
-        was rendered at ``disp_px_size=100`` while the maxima were used
-        as camera-pixel coordinates without dividing by the resulting
-        ``oversampling = Pixelsize / disp_px_size``. With Pixelsize != 100
-        every detected pick was offset by that factor, so the markers
-        were missed. The earlier shape-only tests did not catch this
-        because the offset picks were still in-bounds integers.
+        was rendered at ``disp_px_size=100`` while the maxima (image
+        pixel indices) were used as localization coordinates without
+        mapping them back by the rendered pixel size, so every detected
+        pick was offset and the markers were missed. The shape-only
+        tests do not catch this because the offset picks are still
+        in-bounds numbers.
 
-        Pixelsize is deliberately 130 (!= the old hard-coded 100) so the
-        scaling factor is non-trivial.
+        Pixelsize is deliberately 130 (!= the rendered 100 nm pixel) so
+        that the field of view is not a whole number of rendered pixels.
         """
-        fov = 64
+        fov = 64  # camera pixels
+        pixelsize = 130.0
         n_frames = 200
-        centers = [(12.0, 12.0), (12.0, 48.0), (48.0, 12.0), (48.0, 48.0)]
+        centers = [
+            (12.0 * pixelsize, 12.0 * pixelsize),
+            (12.0 * pixelsize, 48.0 * pixelsize),
+            (48.0 * pixelsize, 12.0 * pixelsize),
+            (48.0 * pixelsize, 48.0 * pixelsize),
+        ]
         info = [
             {
                 "Width": fov,
                 "Height": fov,
                 "Frames": n_frames,
-                "Pixelsize": 130,
+                "Pixelsize": pixelsize,
             }
         ]
 
@@ -215,10 +223,10 @@ class TestFindFiducials:
         # one dense, persistent localization per frame per fiducial
         n_per = n_frames * len(centers)
         x = np.repeat([c[0] for c in centers], n_frames) + rng.normal(
-            0, 0.05, n_per
+            0, 6.5, n_per
         )
         y = np.repeat([c[1] for c in centers], n_frames) + rng.normal(
-            0, 0.05, n_per
+            0, 6.5, n_per
         )
         locs = pd.DataFrame(
             {
@@ -228,11 +236,11 @@ class TestFindFiducials:
                 "x": x,
                 "y": y,
                 "photons": np.full(n_per, 1000.0),
-                "sx": np.full(n_per, 1.0),
-                "sy": np.full(n_per, 1.0),
+                "sx": np.full(n_per, pixelsize),
+                "sy": np.full(n_per, pixelsize),
                 "bg": np.full(n_per, 10.0),
-                "lpx": np.full(n_per, 0.01),
-                "lpy": np.full(n_per, 0.01),
+                "lpx": np.full(n_per, 1.3),
+                "lpy": np.full(n_per, 1.3),
             }
         )
 
@@ -299,3 +307,88 @@ class TestRadialSum:
         img = np.zeros(shape, dtype=np.float64)
         with pytest.raises(AssertionError):
             imageprocess.radial_sum(img)
+
+
+# ---------------------------------------------------------------------------
+# Decorrelation analysis
+# ---------------------------------------------------------------------------
+
+
+def _blurred_noise(sigma: float, size: int = 512, seed: int = 0):
+    """Random texture blurred by a Gaussian of ``sigma`` pixels, with
+    white noise: band-limited signal, the higher frequencies noise."""
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(seed)
+    signal = gaussian_filter(rng.normal(size=(size, size)), sigma)
+    signal *= 10 / signal.std()
+    return signal + rng.normal(size=(size, size))
+
+
+class TestDecorrelation:
+    def test_resolution_follows_the_blur(self):
+        sharp = imageprocess.decorrelation(_blurred_noise(2.0))
+        blurred = imageprocess.decorrelation(_blurred_noise(4.0))
+        assert 0 < sharp["resolution"] < blurred["resolution"]
+        assert blurred["resolution"] / sharp["resolution"] == pytest.approx(
+            2.0, rel=0.2
+        )
+        # the cut-off and the resolution agree
+        assert sharp["resolution"] == pytest.approx(2 / sharp["cutoff"])
+        assert 0 < sharp["amplitude"] < 1
+
+    def test_pixel_size_sets_the_unit(self):
+        image = _blurred_noise(2.0)
+        in_pixels = imageprocess.decorrelation(image)
+        in_nm = imageprocess.decorrelation(image, pixel_size=65.0)
+        assert in_nm["resolution"] == pytest.approx(
+            65.0 * in_pixels["resolution"]
+        )
+        np.testing.assert_allclose(
+            in_nm["frequencies"], in_nm["radii"] / 130.0
+        )
+
+    def test_curves_and_peaks(self):
+        result = imageprocess.decorrelation(
+            _blurred_noise(2.0, size=200), n_radii=30, n_filters=6
+        )
+        assert result["curves"].shape == (7, 30)
+        assert result["filters"].shape == (6,)
+        assert result["peak_radii"].shape == (7,)
+        np.testing.assert_allclose(result["radii"], np.linspace(0, 1, 30))
+        found = np.isfinite(result["peak_radii"])
+        assert found.any()
+        # the refined cut-off is at least the highest coarse peak
+        assert result["cutoff"] >= np.nanmax(result["peak_radii"]) - 1e-12
+        assert (result["peak_amplitudes"][found] >= 0.05).all()
+
+    def test_rectangular_image(self):
+        result = imageprocess.decorrelation(_blurred_noise(2.0)[:, :300])
+        assert np.isfinite(result["resolution"])
+
+    @pytest.mark.parametrize(
+        "image",
+        [
+            np.random.default_rng(1).normal(size=(256, 256)),  # noise
+            np.ones((64, 64)),  # no signal
+        ],
+        ids=["noise", "constant"],
+    )
+    def test_no_resolution_without_signal(self, image):
+        result = imageprocess.decorrelation(image)
+        assert np.isnan(result["resolution"])
+        assert np.isnan(result["cutoff"])
+
+    @pytest.mark.parametrize(
+        "image, kwargs, match",
+        [
+            (np.zeros((40, 40, 2)), {}, "2D"),
+            (np.zeros((40, 20)), {}, "at least 32"),
+            (np.zeros((40, 40)), {"pixel_size": 0}, "pixel_size"),
+            (np.zeros((40, 40)), {"n_radii": 5}, "n_radii"),
+            (np.zeros((40, 40)), {"n_filters": 1}, "n_filters"),
+        ],
+    )
+    def test_invalid_input(self, image, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            imageprocess.decorrelation(image, **kwargs)

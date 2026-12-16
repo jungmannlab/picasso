@@ -2,7 +2,6 @@ import streamlit as st
 from helper import fetch_db
 from picasso import localize
 import pandas as pd
-from sqlalchemy import create_engine
 import os
 
 
@@ -52,7 +51,7 @@ def status():  # noqa: C901
 
     with st.expander("Getting started"):
         st.write(
-            "Picasso server allows to monitor perfomance of your "
+            "Picasso server allows to monitor performance of your "
             "superresolution runs. By selecting `Estimate and add to database`"
             " in localize, summary statistics of a run will be stored in a "
             "local database in the picasso user folder ("
@@ -80,7 +79,7 @@ def status():  # noqa: C901
             st.write("Preview of the last 10 entries:")
             st.write(
                 df.iloc[-10:][
-                    ["entry_created", "filename", "nena_px", "file_created"]
+                    ["entry_created", "filename", "nena_nm", "file_created"]
                 ]
             )
         else:
@@ -88,7 +87,7 @@ def status():  # noqa: C901
                 columns=[
                     "entry_created",
                     "filename",
-                    "nena_px",
+                    "nena_nm",
                     "file_created",
                 ]
             )
@@ -100,25 +99,19 @@ def status():  # noqa: C901
             " \n- Enter the path of a image stack (`.raw`, `.ome.tif`) or a "
             "folder with multiple image stacks."
             " \n- All files that were reconstructed (i.e. have a `_locs.hdf5`"
-            "-file) will be considered ."
+            "-file) will be considered."
             " \n- Drift will only be added if a undrifted file `_undrift.hdf5`"
             " is present."
             " \n- Files that are already in the database will be ignored."
-            " \n- Consectuive files (`Pos0.ome.tif`, `Pos0_1.ome.tif`, "
+            " \n- Consecutive files (`Pos0.ome.tif`, `Pos0_1.ome.tif`, "
             "`Pos0_2.ome.tif`) will be treated as one."
         )
         path = st.text_input("Enter file path or folder:")
 
         if check_file(path) & path.endswith((".raw", ".ome.tif", ".ims")):
-
             if path not in df["filename"].tolist():
-                base, ext = os.path.splitext(path)
-                target = base + "_locs.hdf5"
-
-                if not os.path.isfile(target):
-                    st.error(f"File {target} does not exist.")
-                else:
-                    file_hdf = target
+                # exists, see check_file
+                file_hdf = os.path.splitext(path)[0] + "_locs.hdf5"
 
                 with st.spinner(f"Fetching summary from {file_hdf}."):
                     summary = localize.get_file_summary(
@@ -126,17 +119,11 @@ def status():  # noqa: C901
                         file_hdf=file_hdf,
                     )
                     st.write(summary)
-                    if st.button("Add to database"):
-                        engine = create_engine(
-                            "sqlite:///" + localize.db_filename(), echo=False
-                        )
-                        pd.DataFrame(
-                            summary.values(), summary.keys()
-                        ).T.to_sql(
-                            "files",
-                            con=engine,
-                            if_exists="append",
-                            index=False,
+                    if st.button(
+                        "Add to database", icon=":material/database:"
+                    ):
+                        localize.save_file_summaries(
+                            pd.DataFrame(summary.values(), summary.keys()).T
                         )
                         st.success("Submitted to DB. Please refresh page.")
             else:
@@ -154,7 +141,7 @@ def status():  # noqa: C901
 
             pbar = st.progress(0)
 
-            if st.button("Add files"):
+            if st.button("Add files", icon=":material/add:"):
                 current_file = st.empty()
                 all_df = []
                 for idx, file in enumerate(files):
@@ -173,7 +160,7 @@ def status():  # noqa: C901
                             ).T
                             all_df.append(df_)
                         else:
-                            st.error(f"File {target} does not exist.")
+                            st.error(f"File {file_hdf} does not exist.")
                     pbar.progress(int((idx + 1) / (n_files) * 100))
 
                 if len(all_df) > 0:
@@ -181,15 +168,7 @@ def status():  # noqa: C901
 
                     st.write(stack)
 
-                    engine = create_engine(
-                        "sqlite:///" + localize.db_filename(), echo=False
-                    )
-                    stack.to_sql(
-                        "files",
-                        con=engine,
-                        if_exists="append",
-                        index=False,
-                    )
+                    localize.save_file_summaries(stack)
 
                     st.success(f"Submitted {len(stack)} entries to the DB.")
                     st.success("Submitted to DB. Please refresh page.")

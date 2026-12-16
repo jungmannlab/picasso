@@ -14,17 +14,13 @@ It lives beside the models rather than in ``picasso.localize`` because the
 column order of every array it builds is defined by the fit kernels
 (``_accumulate_rotated``, ``_accumulate_link_xyz`` and the rest).
 
-=========================================  ===================================
-function                                   seeds
-=========================================  ===================================
-:func:`initial_parameters_gauss`           the spherical, elliptical and
-                                           rotated 2D Gaussians
-:func:`initial_parameters_gauss_multichannel`  the multichannel spherical
-                                           Gaussian, both photon-linked and
-                                           photon-decoupled
-:func:`initial_parameters_spline`          the 2D, 3D and multichannel
-                                           cubic-spline PSFs
-=========================================  ===================================
+:func:`initial_parameters_gauss`
+    the spherical, elliptical and rotated 2D Gaussians
+:func:`initial_parameters_gauss_multichannel`
+    the multichannel spherical Gaussian, both photon-linked and
+    photon-decoupled
+:func:`initial_parameters_spline`
+    the 2D, 3D and multichannel cubic-spline PSFs
 
 :authors: Rafal Kowalewski
 :copyright: Copyright (c) 2026 Jungmann Lab, MPI of Biochemistry
@@ -53,23 +49,49 @@ def _initial_widths_gauss(
     spots: lib.FloatArray3D,
     size: int,
     background: lib.FloatArray1D,
+    offsets: np.ndarray | None = None,
 ) -> tuple[lib.FloatArray1D, lib.FloatArray1D]:
-    """Seed the Gaussian widths from the second moment of the spot's central
-    row and column."""
+    """Seed the Gaussian widths from the second moment of the row and
+    column through the spot: the central ones, or those ``offsets``
+    (``(n_spots, 2)`` whole pixels, x and y) away from the center."""
     half = int(size / 2)
-    # float64 throughout: the moment sums photons weighted by a squared
-    # distance, which overflows a float32 accumulator on a bright spot.
-    d2 = (np.arange(size, dtype=np.float64) - half) ** 2
-    # spots is (n, y, x): the central column varies along y, the row along x.
-    profile_y = spots[:, :, half].astype(np.float64) - background[:, None]
-    profile_x = spots[:, half, :].astype(np.float64) - background[:, None]
-    np.clip(profile_y, 0.0, None, out=profile_y)
-    np.clip(profile_x, 0.0, None, out=profile_x)
-    # A non-finite profile (an inf from a gain map, say) falls through to the
-    # fallback below rather than warning here.
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        width_y = np.sqrt(profile_y @ d2 / profile_y.sum(axis=1))
-        width_x = np.sqrt(profile_x @ d2 / profile_x.sum(axis=1))
+    if offsets is None:
+        # float64 throughout: the moment sums photons weighted by a squared
+        # distance, which overflows a float32 accumulator on a bright spot.
+        d2 = (np.arange(size, dtype=np.float64) - half) ** 2
+        # spots is (n, y, x): the central column varies along y, the row
+        # along x.
+        profile_y = spots[:, :, half].astype(np.float64) - background[:, None]
+        profile_x = spots[:, half, :].astype(np.float64) - background[:, None]
+        np.clip(profile_y, 0.0, None, out=profile_y)
+        np.clip(profile_x, 0.0, None, out=profile_x)
+        # A non-finite profile (an inf from a gain map, say) falls through to
+        # the fallback below rather than warning here.
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            width_y = np.sqrt(profile_y @ d2 / profile_y.sum(axis=1))
+            width_x = np.sqrt(profile_x @ d2 / profile_x.sum(axis=1))
+    else:
+        pixels = np.arange(size, dtype=np.float64)
+        col = half + np.asarray(offsets[:, 0], dtype=np.int64)
+        row = half + np.asarray(offsets[:, 1], dtype=np.int64)
+        index = np.arange(len(spots))
+        profile_y = (
+            spots[index, :, col].astype(np.float64) - background[:, None]
+        )
+        profile_x = (
+            spots[index, row, :].astype(np.float64) - background[:, None]
+        )
+        np.clip(profile_y, 0.0, None, out=profile_y)
+        np.clip(profile_x, 0.0, None, out=profile_x)
+        d2_y = (pixels[None, :] - row[:, None]) ** 2
+        d2_x = (pixels[None, :] - col[:, None]) ** 2
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            width_y = np.sqrt(
+                (profile_y * d2_y).sum(axis=1) / profile_y.sum(axis=1)
+            )
+            width_x = np.sqrt(
+                (profile_x * d2_x).sum(axis=1) / profile_x.sum(axis=1)
+            )
     # An empty or single-pixel profile yields 0/0 or a zero width.
     fallback = max(size / 5.0, 1.0)
     width_y[~np.isfinite(width_y)] = fallback
@@ -154,24 +176,59 @@ def initial_parameters_gauss(
     size: int,
     rotated: bool = False,
     spherical: bool = False,
+    offsets: np.ndarray | None = None,
 ) -> lib.FloatArray2D:
-    """Initialize the parameters for a Gaussian fit - photons, x, y, sx,
-    sy, bg (plus the rotation angle if ``rotated``). If ``spherical``,
-    a single width is used and the layout is photons, x, y, s, bg
-    (the isotropic ``GAUSS_2D`` model)."""
+    """Initialize the parameters for a 2D Gaussian fit.
+
+    The layout is amplitude, x, y, sx, sy, bg (plus the rotation angle if
+    ``rotated``). If ``spherical``, a single width is used and the layout is
+    amplitude, x, y, s, bg (the isotropic ``GAUSS_2D`` model).
+
+    Parameters
+    ----------
+    spots : lib.FloatArray3D
+        ``(n_spots, size, size)`` spots, indexed ``[spot, y, x]``.
+    size : int
+        Box side length in camera pixels.
+    rotated : bool, optional
+        Seed the rotated elliptical Gaussian, with the widths and angle taken
+        from the spot's second-moment tensor. Default False.
+    spherical : bool, optional
+        Seed the isotropic Gaussian with a single width. Takes precedence
+        over ``rotated``. Default False.
+    offsets : np.ndarray, optional
+        ``(n_spots, 2)`` whole-pixel offsets (x, y) of the spots from the
+        box center, for spots whose box was shifted to stay inside the
+        frame (see ``picasso.localize.IdentificationParameters.edge_spots``).
+        The position is seeded there and the widths are taken through it.
+        Default None, i.e., every spot is centered in its box.
+
+    Returns
+    -------
+    initial_parameters : lib.FloatArray2D
+        ``(n_spots, n_params)`` float32 seeds, with ``n_params`` 5
+        (spherical), 6 (elliptical) or 7 (rotated). The position is seeded at
+        the box center, shifted by ``offsets`` if given.
+    """
     center = (size / 2.0) - 0.5
+    if offsets is None:
+        x_seed = y_seed = center
+    else:
+        offsets = np.asarray(offsets)
+        x_seed = center + offsets[:, 0]
+        y_seed = center + offsets[:, 1]
 
     spot_max = np.amax(spots, axis=(1, 2))
     spot_min = np.amin(spots, axis=(1, 2))
 
-    width_x, width_y = _initial_widths_gauss(spots, size, spot_min)
+    width_x, width_y = _initial_widths_gauss(spots, size, spot_min, offsets)
 
     if spherical:
         # GAUSS_2D: photons, x, y, s (single width), bg.
         initial_parameters = np.empty((len(spots), 5), dtype=np.float32)
         initial_parameters[:, 0] = spot_max - spot_min
-        initial_parameters[:, 1] = center
-        initial_parameters[:, 2] = center
+        initial_parameters[:, 1] = x_seed
+        initial_parameters[:, 2] = y_seed
         initial_parameters[:, 3] = 0.5 * (width_x + width_y)
         initial_parameters[:, 4] = spot_min
         return initial_parameters
@@ -180,8 +237,8 @@ def initial_parameters_gauss(
     initial_parameters = np.empty((len(spots), n_parameters), dtype=np.float32)
 
     initial_parameters[:, 0] = spot_max - spot_min
-    initial_parameters[:, 1] = center
-    initial_parameters[:, 2] = center
+    initial_parameters[:, 1] = x_seed
+    initial_parameters[:, 2] = y_seed
     initial_parameters[:, 3] = width_x
     initial_parameters[:, 4] = width_y
     initial_parameters[:, 5] = spot_min
@@ -207,8 +264,8 @@ def initial_parameters_gauss_multichannel(
 
     ``spots`` is channel-major ``(n_spots, n_channels, box, box)``. The shared
     position and width are seeded from the **reference channel**, which is
-    exactly right: its Jacobian is the identity and its ROI residual is zero, so
-    the position that describes its spot *is* the shared position the fit
+    exactly right: its Jacobian is the identity and its ROI residual is zero,
+    so the position that describes its spot *is* the shared position the fit
     solves for.
 
     With ``link_photons`` the layout is the single-channel one
@@ -216,6 +273,23 @@ def initial_parameters_gauss_multichannel(
     :func:`initial_parameters_gauss` is reused unchanged. Otherwise each
     channel's own photon count and background are seeded from that channel's
     own spot, giving ``[x, y, sigma, N_0.., bg_0..]``.
+
+    Parameters
+    ----------
+    spots : np.ndarray
+        Channel-major ``(n_spots, n_channels, size, size)`` spots; channel 0
+        is the reference channel.
+    size : int
+        Box side length in camera pixels.
+    link_photons : bool, optional
+        Seed the photon-linked model (one amplitude and background shared by
+        all channels) instead of the photon-decoupled one. Default True.
+
+    Returns
+    -------
+    initial_parameters : lib.FloatArray2D
+        ``(n_spots, 5)`` float32 seeds if ``link_photons``, else
+        ``(n_spots, 3 + 2 * n_channels)``.
     """
     n_channels = spots.shape[1]
     reference = np.ascontiguousarray(spots[:, 0])
@@ -256,7 +330,24 @@ def initial_parameters_spline(
 
     For the multichannel model ``spots`` is channel-stacked
     ``(n, box, box, n_channels)``; amplitude/offset are estimated across all
-    channels."""
+    channels. The photon-decoupled (link-xyz) model is seeded as
+    ``[x_shift, y_shift, z_shift, N_0.., bg_0..]``, with each channel's
+    photons and background estimated from that channel alone.
+
+    Parameters
+    ----------
+    spots : lib.FloatArray3D
+        ``(n, box, box)`` spots, or ``(n, box, box, n_channels)`` for the
+        multichannel models.
+    calibration : dict
+        The spline PSF calibration; its ``"model"`` selects the layout and
+        its ``"z_init"`` (or ``"z_center"``) the initial axial position.
+
+    Returns
+    -------
+    initial_parameters : lib.FloatArray2D
+        ``(n, n_params)`` float32 seeds in the column order above.
+    """
     model = calibration["model"]
     if model == precision._LINK_XYZ_MODEL:
         # Photon-decoupled (link-XYZ) model: parameters
@@ -286,7 +377,8 @@ def initial_parameters_spline(
     spot_min = np.amin(spots, axis=reduce_axes)
     initial = np.zeros((len(spots), n_parameters), dtype=np.float32)
     initial[:, 0] = spot_max - spot_min  # amplitude
-    # x_shift (col 1) and y_shift (col 2) start at 0 (spot centered in the ROI).
+    # x_shift (col 1) and y_shift (col 2) start at 0 (spot centered in the
+    # ROI).
     if model == "spline-2d":
         initial[:, 3] = spot_min  # offset
     else:

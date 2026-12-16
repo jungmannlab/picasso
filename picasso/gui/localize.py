@@ -11,7 +11,9 @@ Graphical user interface for localizing single molecules.
 
 from __future__ import annotations
 
+import functools
 import glob
+import math
 import os.path
 import re
 import sys
@@ -27,29 +29,78 @@ import pandas as pd
 import imageio
 from .. import (
     aim,
+    axial_scaling,
     CONFIG,
     imageprocess,
     io,
+    legacy,
     localize,
     lib,
+    lib_qt,
+    notifications,
     postprocess,
     registration,
+    render,
     scmos,
     spline,
+    vectorfit,
+    wavelet,
     __version__,
+    docs_url,
     zfit,
 )
 
 # aliased: `transforms` is used as a local name for lists of channel
 # transforms throughout this module
 from .. import transforms as transforms_mod
-from ..fitting import precision, splinefit
+from ..fitting import precision, residualfit, splinefit
 from .app import run_gui
+from . import theme
+from . import minigame, shortcuts, toolbars
+from .scalebar_settings import ScaleBarOptions
 from PyQt6 import QtCore, QtGui, QtWidgets
-from playsound3 import playsound
 
 CUDA_AVAILABLE = localize.CUDA_AVAILABLE
 CMAP_GRAYSCALE = [QtGui.qRgb(_, _, _) for _ in range(256)]
+
+
+def _bar_toggle_button(text: str, tooltip: str) -> QtWidgets.QToolButton:
+    """A small checkable button for the bar below the movie (next to the
+    contrast slider), colored from the palette so that it follows the
+    theme."""
+    button = QtWidgets.QToolButton()
+    button.setText(text)
+    button.setToolTip(tooltip)
+    button.setCheckable(True)
+    font = button.font()
+    font.setPointSizeF(font.pointSizeF() * 0.8)
+    button.setFont(font)
+    button.setStyleSheet(
+        """
+        QToolButton {
+            border: 1px solid palette(mid);
+            border-radius: 3px;
+            padding: 0px 4px;
+            background: transparent;
+        }
+        QToolButton:checked {
+            border-color: palette(highlight);
+            background: palette(highlight);
+            color: palette(highlighted-text);
+        }
+        QToolButton:disabled {
+            border-color: palette(midlight);
+            color: palette(mid);
+        }
+        QToolButton:checked:disabled {
+            background: palette(midlight);
+        }
+        """
+    )
+    button.setFixedHeight(max(15, button.fontMetrics().height() + 2))
+    return button
+
+
 # Frames sampled to size the contrast slider's track. Kept small: with
 # the temporal median on, reading one frame reads a whole window.
 CONTRAST_SLIDER_SAMPLES = 10
@@ -58,9 +109,46 @@ CONTRAST_SLIDER_SAMPLES = 10
 CONTRAST_SLIDER_PADDING = 0.05
 DEFAULT_PARAMETERS = {
     "Box Size": 7,
+    "Identification Method": localize.IDENTIFY_METHOD_NET_GRADIENT,
     "Min. Net Gradient": 5000,
+    "Wavelet Threshold": wavelet.WaveletParameters().threshold,
+    "Wavelet Noise Estimate": wavelet.WaveletParameters().noise,
+    "Wavelet Min. Area": wavelet.WaveletParameters().min_area,
     "Gaussian Filter Sigma": 0.0,
+    "PSF Filter Calibration": "",
     "Temporal Median Window": 51,
+    "Edge Spots": True,
+}
+PSF_FILTER_TOOLTIP = (
+    "Filter every frame with the PSF of the loaded spline calibration\n"
+    "(averaged over z) before spot identification.\n\n"
+    "Each spot then shows as one maximum at the center of the PSF,\n"
+    "whatever its shape: the lobes of a double helix merge into one\n"
+    "maximum on its rotation axis. Use it for PSFs that break up into\n"
+    "several lobes, where the boxes would otherwise land on a lobe.\n\n"
+    "Only the identification uses the filtered frames: fitting always\n"
+    "uses the raw movie. Re-tune the identification threshold with\n"
+    "'Preview' after switching it on; use the net gradient, the\n"
+    "wavelet identification does not suit the filtered frames."
+)
+#: Identification method combo box entries -> ``localize.IDENTIFY_METHODS``.
+IDENTIFICATION_METHODS = {
+    "Net gradient": localize.IDENTIFY_METHOD_NET_GRADIENT,
+    "B-spline wavelet": localize.IDENTIFY_METHOD_WAVELET,
+}
+#: Wavelet noise estimate combo box entries -> ``wavelet.NOISE_ESTIMATES``.
+WAVELET_NOISE_ESTIMATES = {
+    "Image std": wavelet.NOISE_IMAGE_STD,
+    "First wavelet plane (MAD)": wavelet.NOISE_W1_MAD,
+}
+# ``Window.parameters`` keys of the identification method and its wavelet
+# settings -> their keys in a channel's parameter snapshot
+# (``Window._capture_params``)
+_WAVELET_PARAM_KEYS = {
+    "Identification Method": "identification_method",
+    "Wavelet Threshold": "wavelet_threshold",
+    "Wavelet Noise Estimate": "wavelet_noise",
+    "Wavelet Min. Area": "wavelet_min_area",
 }
 
 IDENTIFY_MODE_SEPARATE = "Each channel separately"
@@ -83,6 +171,8 @@ _SUM_SETTING_KEYS = (
     "temporal_median_on",
     "temporal_median",
     "gaussian_filter_sigma",
+    "psf_filter_on",
+    *_WAVELET_PARAM_KEYS.values(),
 )
 # How multichannel (and split-FOV) data is fitted: all channels tied into one
 # global fit, or every channel on its own. Defined in ``picasso.localize``,
@@ -100,9 +190,10 @@ FIT_MODE_TOOLTIP = (
     "With no calibration loaded the active channel is fitted alone.\n\n"
     f"'{FIT_MODE_SEPARATE}': every channel is fitted on its own,\n"
     "with its own model, optimizer and calibrations, and saved to its own\n"
-    "file. No registration (i.e., matching of signal across channels) is\n"
-    "needed and every detection is fitted; the channels can be connected\n"
-    "afterwards."
+    "file. No channel registration (the transform that maps a position in\n"
+    "the reference channel to where the same molecule appears in each\n"
+    "other channel) is needed and every detection is fitted; the channels\n"
+    "can be connected afterwards."
 )
 IMAGE_FILTER = (
     "All supported formats ("
@@ -114,6 +205,7 @@ IMAGE_FILTER = (
     ";;Zeiss LSM (*.lsm)"
     ";;Zeiss CZI (*.czi)"
     ";;Leica LIF (*.lif)"
+    ";;PicoQuant PTU (*.ptu)"
     ";;ImaRIS IMS (*.ims)"
     ";;Nd2 files (*.nd2)"
     ";;STK files (*.stk)"
@@ -163,6 +255,7 @@ _SUM_REGISTRATION_MAX_FRAMES = 200
 # a separate field, so the combo carries one value - see picasso.transforms.
 _TRANSFORM_MODELS = [
     ("Translation (2 DOF, >= 1 pair)", "translation"),
+    ("Rigid (3 DOF, >= 2 pairs)", "rigid"),
     ("Affine (6 DOF, >= 3 pairs)", "affine"),
     ("Projective (8 DOF, >= 4 pairs)", "projective"),
     ("Polynomial, degree 2 (>= 6 pairs)", "polynomial2"),
@@ -174,6 +267,8 @@ _TRANSFORM_MODEL_TOOLTIP = (
     "  Translation: a shift in x and y and nothing else - for frames that\n"
     "    are known to differ only by an offset. Any rotation or scale then\n"
     "    shows up in the residual instead of being absorbed.\n"
+    "  Rigid: a rotation and a shift - for frames that differ in neither\n"
+    "    scale nor shear.\n"
     "  Affine: translation, rotation, scale and shear - the default, and\n"
     "    what a well-aligned splitter does to first order.\n"
     "  Projective: adds the perspective/keystone term a tilted dichroic or\n"
@@ -293,20 +388,43 @@ GAUSS_LINK_PHOTONS_TIP = (
     "CHECKED: one photon count and background shared by every channel."
 )
 
+# The fit model that fits overlapping emitters, frame by frame; it finds
+# the spots itself, so it needs no identification.
+MULTI_EMITTER_MODEL = "Overlapping emitters (3D-DAOSTORM)"
+# its code in ``FIT_MODELS``
+MULTI_EMITTER_CODE = "multi-emitter"
+# its PSF models (``localize.MultiEmitterParameters.psf_model``), by the
+# names the Parameters dialog shows
+MULTI_EMITTER_PSF_MODELS = {
+    "Fixed sigma": "fixed",
+    "Fitted sigma": "spherical",
+    "Fitted sx and sy (astigmatic 3D)": "elliptical",
+    "Experimental PSF (cubic spline)": "spline",
+}
+
+# The non-iterative phasor localization model and its ``fit`` code; it
+# takes z from an astigmatic phasor calibration of its own.
+PHASOR_MODEL = "Phasor (pSMLM)"
+PHASOR_CODE = "phasor"
+
 # Fitting models offered in the GUI, decoupled from the optimizer. Each
 # model maps its optimizer labels to the internal ``fit`` codes;
 # models without an optimizer (e.g. averaging) declare a fixed ``code``
-# and ``optimizers=None``. Add a new fitting algorithm by adding an
-# entry here.
+# and ``optimizers=None``. ``docs`` is the page (and anchor) of the
+# documentation that describes the model, opened by the help button next
+# to the Model combo box. Add a new fitting algorithm by adding an entry
+# here.
 FIT_MODELS = {
     "2D elliptical Gaussian": {
         "optimizers": {"Least squares": "gausslq", "MLE": "gaussmle"},
+        "docs": "localize.html#localize-psf-models",
     },
     "2D rotated elliptical Gaussian": {
         "optimizers": {
             "Least squares": "gausslq-rotated",
             "MLE": "gaussmle-rotated",
         },
+        "docs": "localize.html#localize-psf-models",
     },
     "2D spherical Gaussian": {
         "optimizers": {
@@ -314,6 +432,14 @@ FIT_MODELS = {
             "MLE": "gaussmle-spherical",
         },
         "needs_channel_registration": True,
+        "docs": "localize.html#localize-psf-models",
+    },
+    # not a ``localize.fit`` method: it finds the spots itself and runs
+    # ``localize.localize_multi_emitter`` (see Window.fit)
+    MULTI_EMITTER_MODEL: {
+        "optimizers": {"MLE": MULTI_EMITTER_CODE},
+        "multi_emitter": True,
+        "docs": "localize/multi-emitter.html#localize-multi-emitter",
     },
     "Experimental PSF (cubic spline)": {
         "optimizers": {
@@ -321,12 +447,31 @@ FIT_MODELS = {
             "MLE": "spline-mle",
         },
         "needs_spline_calibration": True,
+        "docs": "localize/spline.html#localize-spline",
     },
     "Average of ROI": {
         "optimizers": None,
         "code": "avg",
+        "docs": "localize.html#localize-psf-models",
+    },
+    "Vectorial PSF (VectorFit)": {
+        "optimizers": None,
+        "code": "vectorfit",
+        "needs_vectorfit_parameters": True,
+        "docs": "localize/vectorfit.html#localize-vectorfit",
+    },
+    # last, so that the per-channel snapshots, which keep the model as an
+    # index, keep pointing at the models they did before
+    PHASOR_MODEL: {
+        "optimizers": None,
+        "code": PHASOR_CODE,
+        "docs": "localize/phasor.html#localize-phasor",
     },
 }
+
+# The only model whose widths (sx, sy) an astigmatism z calibration can
+# be built from.
+ASTIGMATISM_FIT_MODEL = "2D elliptical Gaussian"
 
 
 MODEL_TOOLTIP = (
@@ -339,6 +484,13 @@ MODEL_TOOLTIP = (
     "Useful for tilted/anisotropic PSFs.\n\n"
     "2D spherical Gaussian:\n"
     "Gaussian with one common width for x and y.\n\n"
+    "Overlapping emitters (3D-DAOSTORM):\n"
+    "Fits all emitters of a frame at once, so that emitters closer than\n"
+    "about 2 PSF sigma are localized separately. Finds the spots itself\n"
+    "(no identification), with a Gaussian PSF whose sigma is fixed for\n"
+    "the movie or fitted per emitter, or a spline PSF (PSF model). For\n"
+    "2D data with emitters in focus, e.g., DNA-PAINT at high imager\n"
+    "concentration, and 3D data. MLE on the CPU.\n\n"
     "Experimental PSF (cubic spline):\n"
     "Fits a cubic spline interpolation of a measured 3D PSF\n"
     "(requires a spline calibration file).\n"
@@ -346,8 +498,72 @@ MODEL_TOOLTIP = (
     "Runs on the CPU; tick Use GPU to run it on the GPU instead\n"
     "(much faster).\n\n"
     "Average of ROI:\n"
-    "Reports the spot's center of mass and integrated intensity\n"
-    "in the fit box."
+    "No fit: reports the summed intensity of the box (photons).\n"
+    "x/y stay at the identified pixel (no sub-pixel position)."
+)
+
+# The model tooltip's paragraph on phasor localization.
+PHASOR_MODEL_TOOLTIP = (
+    "Phasor (pSMLM):\n"
+    "No fit: x/y from the phase of the first Fourier coefficients of the\n"
+    "box, photons and background from aperture photometry (Martens et\n"
+    "al., J. Chem. Phys. 2018). Very fast (CPU), no PSF model, no widths.\n"
+    "z with an astigmatic phasor calibration (Calibration > Calibrate\n"
+    "astigmatism (phasor)). Box: 5 below and 7 above ~1,000 photons,\n"
+    "11 for astigmatic 3D (paper). The published method gives no\n"
+    "precision: lpx/lpy/lpz are Picasso's error-propagation estimate,\n"
+    "not a Cramer-Rao bound."
+)
+
+# The model tooltip's paragraph on VectorFit, shown only where the model is
+# offered (see ``offered_fit_models``).
+VECTORFIT_MODEL_TOOLTIP = (
+    "Vectorial PSF (VectorFit):\n"
+    "Maximum-likelihood fit of a vectorial PSF model computed from\n"
+    "the optics (NA, wavelength, refractive indices), no calibration\n"
+    "needed; its 3D model yields z directly. Runs on the CPU and\n"
+    "requires the optional VectorFit library;\n"
+    "tick Use GPU to run it on the GPU with VectorFit's GPU build."
+)
+
+
+def offered_fit_models() -> list[str]:
+    """The fit models the Parameters dialog offers, in the order of
+    ``FIT_MODELS``: all of them, but VectorFit's only where the VectorFit
+    library is installed (never on macOS, which it does not support)."""
+    return [
+        model
+        for model, entry in FIT_MODELS.items()
+        if vectorfit.VECTORFIT_AVAILABLE
+        or not entry.get("needs_vectorfit_parameters", False)
+    ]
+
+
+def model_tooltip() -> str:
+    """The tooltip of the Model combo box: a paragraph per offered model,
+    in the order of the combo box."""
+    tooltip = MODEL_TOOLTIP
+    if "Vectorial PSF (VectorFit)" in offered_fit_models():
+        tooltip += "\n\n" + VECTORFIT_MODEL_TOOLTIP
+    return tooltip + "\n\n" + PHASOR_MODEL_TOOLTIP
+
+
+GPU_TOOLTIP = (
+    "Perform fitting on a CUDA-capable GPU.\n\n"
+    "The algorithm is a port of Gpufit; the kernels are compiled "
+    "at run time by Numba.\n\n"
+    "Przybylski, A., Thiel, B., Keller-Findeisen, J. et al. "
+    "Gpufit: An open-source toolkit for GPU-accelerated curve "
+    "fitting. Sci Rep 7, 15722 (2017). "
+)
+
+# The "Use GPU" tooltip while VectorFit is selected: VectorFit has its own
+# GPU implementation.
+VECTORFIT_GPU_TOOLTIP = (
+    "Fit the vectorial PSF on a CUDA-capable GPU, with VectorFit's GPU\n"
+    "build (vectorfit-py-cu12, installed in place of vectorfit-py).\n\n"
+    "It needs CUDA 12, i.e. an NVIDIA driver of version 525 or newer,\n"
+    "and a GPU of compute capability 6.0 (Pascal) or higher."
 )
 
 CAMERA_CALIB_TOOLTIP = (
@@ -359,8 +575,8 @@ CAMERA_CALIB_TOOLTIP = (
     "noise model.\n\n"
     "Least-squares fits are unaffected by the noise model itself but their "
     "reported\n"
-    "uncertainty grows. **For sCMOS data prefer an MLE method, whose Cramer-Rao"
-    "\nbound is exact under the model.**\n\n"
+    "uncertainty grows. **For sCMOS data prefer an MLE method, whose\n"
+    "Cramer-Rao bound is exact under the model.**\n\n"
     "Build one with Calibrate > Compute sCMOS camera calibration."
 )
 
@@ -395,11 +611,12 @@ def _filtered_identification_movie(
     window: int,
     sigma: float,
     cache: list,
+    psf_path: str = "",
 ) -> tuple[object, list]:
     """Put the identification filters on top of ``movie``: the temporal
-    median background subtraction, then the Gaussian smoothing - the same
-    two stages ``localize.identify`` puts on top of the movie it searches,
-    so the preview and the batch run find the same spots.
+    median background subtraction, the Gaussian smoothing, then the PSF
+    filter - the same stages ``localize.identify`` puts on top of the movie
+    it searches, so the preview and the batch run find the same spots.
 
     Unlike the batch run, the stack is always built over the *whole* frame,
     never restricted to the drawn ROIs. The display reads its frames from
@@ -412,16 +629,17 @@ def _filtered_identification_movie(
     way. Restricting the median stays a batch-run optimization, where
     nothing is displayed.
 
-    Both stages are lazy views, so ``cache`` (a ``[temporal, gaussian]``
-    pair) keeps them across redraws: a stage is rebuilt only when its
+    The stages are lazy views, so ``cache`` (``[temporal, gaussian,
+    psf]``) keeps them across redraws: a stage is rebuilt only when its
     source movie or its setting changed. Comparing the source by identity
     chains the invalidation, so rebuilding (or dropping) the median also
-    rebuilds the Gaussian on top of it. Returns the filtered movie and the
+    rebuilds the stages on top of it. Returns the filtered movie and the
     refreshed cache; ``window`` of 0 (or a movie too short for it, which
-    the caller resolves) and ``sigma`` of 0 switch the respective stage
-    off.
+    the caller resolves), ``sigma`` of 0 and an empty ``psf_path`` (the
+    spline calibration whose PSF filters, see ``localize.PSFFilter``)
+    switch the respective stage off.
     """
-    temporal, gaussian = cache
+    temporal, gaussian, psf = (list(cache) + [None, None, None])[:3]
     if window:
         if (
             temporal is None
@@ -444,7 +662,88 @@ def _filtered_identification_movie(
         movie = gaussian
     else:
         gaussian = None
-    return movie, [temporal, gaussian]
+    if psf_path:
+        if (
+            psf is None
+            or psf.raw is not movie
+            or getattr(psf, "calibration_path", None) != psf_path
+        ):
+            psf = localize.PSFFilteredMovie(
+                movie, localize.PSFFilter.from_file(psf_path).kernel
+            )
+            # which calibration the cached view was built from
+            psf.calibration_path = psf_path
+        movie = psf
+    else:
+        psf = None
+    return movie, [temporal, gaussian, psf]
+
+
+def _compile_multi_emitter_fit() -> None:
+    """Compile the multi-emitter fit, or load it from numba's cache.
+
+    A fresh install compiles it for about ten seconds, which the first
+    preview would spend with the window frozen; run on a thread when the
+    model is first selected, this happens in the background instead. A
+    preview started meanwhile waits for numba's compiler lock rather than
+    compiling a second time."""
+    rng = np.random.default_rng(0)
+    frame = rng.poisson(20, (24, 24)).astype(np.float64)
+    frame[10:13, 10:13] += 200
+    sigma = 1.0
+    pad = residualfit.padding(sigma)
+    padded = np.pad(frame, pad, mode="symmetric")
+    mask = np.ones(padded.shape, dtype=bool)
+    empty = np.empty(0, dtype=np.int64)
+    residualfit.analyze_frame(
+        padded,
+        np.zeros((1, 1)),
+        False,
+        mask,
+        empty,
+        empty,
+        sigma,
+        # one compilation serves every PSF model
+        residualfit.PSF_MODELS["fixed"],
+        6.0,
+        2,
+        5.0,
+        8.0,
+        residualfit.NO_SPLINE,
+    )
+    residualfit.find_peaks(padded, mask, sigma, 6.0, 5.0, 8.0)
+    residualfit.fit_free_sigma(frame[None, 8:15, 8:15])
+
+
+def _outliers_note(info: list[dict]) -> str:
+    """The status bar's notes on a fit, read from its metadata: the
+    outliers a VectorFit fit discarded, or, for a phasor fit with a z
+    calibration, how many localizations fell outside its range; "" for any
+    other fit."""
+    n_outliers = vectorfit.outliers_discarded(info)
+    if n_outliers is not None:
+        return f" Discarded {n_outliers:,} outliers."
+    return _phasor_note(info)
+
+
+def _phasor_note(info: list[dict]) -> str:
+    """The status bar's note on a phasor fit (see ``_outliers_note``)."""
+    entry = next(
+        (
+            e
+            for e in reversed(info or [])
+            if isinstance(e, dict)
+            and e.get("Localization precision")
+            == localize.PHASOR_PRECISION_NOTE
+        ),
+        None,
+    )
+    if entry is None:
+        return ""
+    n_outside = entry.get("Outside calibrated z range")
+    if not n_outside:
+        return ""
+    return f" {n_outside:,} outside the calibrated z range removed."
 
 
 def _fit_code(model: str, optimizer: str) -> str:
@@ -475,8 +774,9 @@ def _effective_fit_code(code: str, use_gpu: bool) -> str:
 
 
 # Fit codes that iterate, and the default convergence schedule of each. Every
-# method except "avg" is here: all of them run an iterative solver, so all of
-# them honor the convergence criterion and the maximum-iteration count.
+# method except "avg" and "phasor" is here: all of them run an iterative
+# solver, so all of them honor the convergence criterion and the
+# maximum-iteration count.
 #
 # The Gaussian defaults come from ``localize.gauss_schedule`` rather than
 # being repeated, so the boxes cannot show a schedule the fit does not use.
@@ -494,14 +794,63 @@ _CONVERGENCE_DEFAULTS = {
         )
     )
     for code in localize.FIT_METHODS
-    if code != "avg"
+    if code not in ("avg", PHASOR_CODE) and not code.startswith("vectorfit")
 }
+# the same on either device
+_VECTORFIT_CODES = ("vectorfit", "vectorfit-gpu")
+_CONVERGENCE_DEFAULTS.update(
+    dict.fromkeys(
+        _VECTORFIT_CODES, (vectorfit.TOLERANCE, vectorfit.MAX_ITERATIONS)
+    )
+)
 _CONVERGENCE_CODES = frozenset(_CONVERGENCE_DEFAULTS)
+# Smallest convergence criterion offered: below ~1e-6 the test on the
+# chi-square answers its noise rather than convergence. VectorFit has its
+# own test, whose default (vectorfit.TOLERANCE) lies far below.
+_CONVERGENCE_MINIMUM = 1e-6
+_CONVERGENCE_MINIMUMS = dict.fromkeys(_VECTORFIT_CODES, 1e-12)
 
 
 # Steps allotted to each file in the load progress dialog, so the bar can
 # advance smoothly within a file from the loader's per-page reports.
 PROGRESS_RESOLUTION = 1000
+# how often (ms) a batch localization checks whether the current movie
+# is done, see Window._batch_poll
+BATCH_POLL_INTERVAL = 200
+# movies listed by name in the summary of a batch localization
+BATCH_SUMMARY_LINES = 25
+
+# position of a file within a multi-file movie, appended to the loader's
+# phase labels by ``picasso.io``: "(2/3)" or "(2/3, part 1/2)"
+_LOAD_COUNTER = re.compile(r"\((\d+)/(\d+)(?:, part (\d+)/(\d+))?\)$")
+
+
+def _load_slot(label: str) -> tuple[float, float]:
+    """Start and width of a loader phase's share of one file's progress,
+    from the position of the file in a multi-file movie that ``picasso.io``
+    appends to the phase label (see ``_LOAD_COUNTER``); the whole share,
+    ``(0, 1)``, for a label without one.
+
+    Parameters
+    ----------
+    label : str
+        Label of the phase, e.g. ``"Reading a.tif (2/3, part 1/2)"``.
+
+    Returns
+    -------
+    start, width : float
+        Fractions of the file's share of the bar.
+    """
+    match = _LOAD_COUNTER.search(label)
+    if match is None:
+        return 0.0, 1.0
+    j, n, k, m = match.groups()
+    width = 1.0 / int(n)
+    start = (int(j) - 1) * width
+    if k is not None:
+        width /= int(m)
+        start += (int(k) - 1) * width
+    return start, width
 
 
 @dataclass
@@ -529,6 +878,7 @@ class Channel:
     locs_display: object = None
     ready_for_fit: bool = False
     last_identification_info: dict | None = None
+    identifications_info: list = field(default_factory=list)
     extra_info: list = field(default_factory=list)
     params: dict = field(default_factory=dict)
 
@@ -536,7 +886,7 @@ class Channel:
 def _region_fit_summary(params: dict) -> list[tuple[str, str]]:
     """One split-FOV region's fit settings as ``(text, tooltip)`` pairs for
     the ROI table: the model (with its optimizer) and its PSF calibration."""
-    models = list(FIT_MODELS)
+    models = offered_fit_models()
     model = models[min(params.get("fit_model", 0), len(models) - 1)]
     optimizers = FIT_MODELS[model]["optimizers"]
     optimizer = ""
@@ -550,9 +900,8 @@ def _region_fit_summary(params: dict) -> list[tuple[str, str]]:
     ]
 
 
-def _sanitize_filename(name: str) -> str:
-    """Turn a channel name into a filename-safe suffix."""
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_") or "channel"
+# a channel name as a filename-safe suffix, shared with the command line
+_sanitize_filename = io._sanitize_filename
 
 
 def _format_mng(minimum_ng: float | list) -> str:
@@ -563,6 +912,29 @@ def _format_mng(minimum_ng: float | list) -> str:
     return f"{int(minimum_ng):,}"
 
 
+def _threshold_name(parameters: dict) -> str:
+    """Name of the threshold of the identification method in
+    ``parameters``, for messages that ask the user to change it."""
+    if localize.wavelet_from_parameters(parameters) is None:
+        return "minimum net gradient"
+    return "wavelet threshold"
+
+
+def _format_threshold(parameters: dict) -> str:
+    """Render the identification threshold for the status bar: the
+    minimum net gradient, or the wavelet threshold for the wavelet
+    identification."""
+    settings = localize.wavelet_from_parameters(parameters)
+    if settings is None:
+        mng = _format_mng(parameters["Min. Net Gradient"])
+        return f"Min. Net Gradient: {mng}"
+    if isinstance(settings, list):
+        # split-FOV: one threshold per region, shown as ``ref/ch1/...``
+        thresholds = "/".join(f"{_.threshold:g}" for _ in settings)
+        return f"Wavelet threshold: {thresholds} x noise"
+    return f"Wavelet threshold: {settings.threshold:g} x noise"
+
+
 def _sum_registration_phrase(source: str) -> str:
     """How a channel sum was put together, for the status bar: where its
     registration came from, or that it was not registered at all."""
@@ -571,9 +943,152 @@ def _sum_registration_phrase(source: str) -> str:
     return f"registered from {source}"
 
 
-class _LoadCanceledError(Exception):
-    """Raised inside the loader's progress callback to abort a canceled
-    load mid-file (the io calls are otherwise uninterruptible)."""
+class _SignalProgress(lib.MockProgress):
+    """Progress tracker (see ``lib.Progress``) that forwards the progress
+    of a computation to callables, typically a worker's Qt signals.
+
+    The core functions call the tracker on the thread that called them,
+    i.e. on the worker thread, so the callables must only emit signals
+    (queued to the GUI thread), never touch widgets.
+
+    Parameters
+    ----------
+    on_value : callable, optional
+        Called with ``(value, maximum)``: the items finished in the
+        current phase and its maximum (0 for a busy phase of unknown
+        length). Throttled to one call every ``interval`` seconds, except
+        for the first value of a phase and the one that completes it.
+    on_phase : callable, optional
+        Called with ``(label, maximum)`` when a phase starts.
+    canceled : callable, optional
+        Returns True once the user canceled; the next ``set_value`` or
+        ``zero_progress`` then raises ``lib.OperationCanceled``.
+    interval : float, optional
+        Minimum time between two ``on_value`` calls, in seconds. Default
+        0.05.
+    """
+
+    def __init__(
+        self,
+        on_value: Callable[[int, int], None] | None = None,
+        on_phase: Callable[[str, int], None] | None = None,
+        canceled: Callable[[], bool] | None = None,
+        interval: float = 0.05,
+    ) -> None:
+        super().__init__()
+        self._on_value = on_value
+        self._on_phase = on_phase
+        self._canceled = canceled
+        self._interval = interval
+        self._phase_pending = False
+        self._last_emit = None  # None: no value reported in this phase
+
+    def _check_canceled(self) -> None:
+        if self._canceled is not None and self._canceled():
+            raise lib.OperationCanceled
+
+    def _start_pending_phase(self) -> None:
+        self._phase_pending = False
+        self._last_emit = None
+        if self._on_phase is not None:
+            self._on_phase(self.description_base, self._maximum)
+
+    def zero_progress(self, description=None, *args, **kwargs) -> None:
+        """Start a new phase, announced once its maximum is set.
+
+        Parameters
+        ----------
+        description : str, optional
+            Label of the new phase. None keeps the current one.
+        *args, **kwargs
+            Accepted and ignored (e.g. the console bar's ``unit``).
+
+        Raises
+        ------
+        OperationCanceled
+            If the user canceled.
+        """
+        self._check_canceled()
+        super().zero_progress(description)
+        # ``lib.start_phase`` sets the maximum right after this
+        self._phase_pending = True
+
+    def setMaximum(self, maximum, *args, **kwargs) -> None:
+        """Set the maximum of the current phase; announces a phase just
+        started with :meth:`zero_progress`.
+
+        Parameters
+        ----------
+        maximum : int
+            Number of items of the phase; 0 means unknown.
+        *args, **kwargs
+            Accepted and ignored.
+        """
+        super().setMaximum(int(maximum))
+        if self._phase_pending:
+            self._start_pending_phase()
+
+    def set_value(self, value, *args, **kwargs) -> None:
+        """Forward the items finished in the current phase.
+
+        Parameters
+        ----------
+        value : int
+            Items finished so far in the current phase.
+        *args, **kwargs
+            Accepted and ignored.
+
+        Raises
+        ------
+        OperationCanceled
+            If the user canceled.
+        """
+        self._check_canceled()
+        if self._phase_pending:
+            self._start_pending_phase()
+        if self._on_value is None:
+            return
+        value = int(value)
+        now = time.monotonic()
+        if (
+            self._last_emit is None
+            or now - self._last_emit >= self._interval
+            or (self._maximum > 0 and value >= self._maximum)
+        ):
+            self._last_emit = now
+            self._on_value(value, self._maximum)
+
+
+def _status_progress(
+    emit: Callable[[str], None], prefix: str = ""
+) -> _SignalProgress:
+    """A tracker that reports each phase of a computation, and the progress
+    in it, as one status message, e.g. "Detecting spots 1 / 2 ...".
+
+    Parameters
+    ----------
+    emit : callable
+        Called with each message, typically a worker's ``statusChanged``
+        signal (the tracker is driven from the worker thread).
+    prefix : str, optional
+        Put before the phase label, e.g. "Checking quality (2/4): ".
+
+    Returns
+    -------
+    progress : _SignalProgress
+    """
+    tracker = None
+
+    def show(value: int, maximum: int) -> None:
+        message = prefix + tracker.description_base
+        if maximum > 0:
+            message += f" {value:,} / {maximum:,}"
+        emit(message + " ...")
+
+    tracker = _SignalProgress(
+        on_value=show, on_phase=lambda label, maximum: show(0, maximum)
+    )
+    return tracker
 
 
 class MovieLoadWorker(QtCore.QObject):
@@ -592,7 +1107,10 @@ class MovieLoadWorker(QtCore.QObject):
     """
 
     progress = QtCore.pyqtSignal(int, str)  # index, filename
-    # sub-file progress within the current file: (done, total) pages
+    # a loader phase started within the current job: (label, maximum),
+    # e.g. "Indexing <file>" (maximum 0) or "Reading <file>" (pages)
+    phase = QtCore.pyqtSignal(str, int)
+    # progress within the current phase: (done, maximum) pages
     subprogress = QtCore.pyqtSignal(int, int)
     # callback, (args, kwargs), holder dict for the return value
     prompt_requested = QtCore.pyqtSignal(object, object, object)
@@ -605,10 +1123,15 @@ class MovieLoadWorker(QtCore.QObject):
         prompt_for_path,
         load_all: bool = False,
         concat: bool = False,
+        ptu_options: dict | None = None,
     ) -> None:
         super().__init__()
         self.paths = paths
         self._prompt_for_path = prompt_for_path
+        # loader keywords of photon-counting movies (.ptu): frame sums and
+        # microtime gates (``PTUOptionsDialog.options``); None keeps every
+        # scan frame and photon.
+        self.ptu_options = ptu_options
         # When True, each path is read with ``io.load_movie_all`` (every
         # channel of one multichannel file); otherwise ``io.load_movie``
         # loads one channel per file.
@@ -638,6 +1161,63 @@ class MovieLoadWorker(QtCore.QObject):
 
         return wrapper
 
+    def _make_report(self) -> _SignalProgress:
+        """Build the progress tracker of one job.
+
+        Forwards the loader's phases and per-page progress as the
+        ``phase`` and ``subprogress`` signals (queued to the GUI thread),
+        so the bar advances smoothly within a file. It is also the only
+        code of ours that runs *during* the otherwise-blocking io call,
+        so it doubles as the mid-file cancellation point: once canceled,
+        it raises ``lib.OperationCanceled`` (not a ``RuntimeError``,
+        which io catches around page scans to retry a stray keyframe).
+        """
+        return _SignalProgress(
+            on_value=self.subprogress.emit,
+            on_phase=self.phase.emit,
+            canceled=lambda: self._canceled,
+        )
+
+    def _load_job(self, path: str, job: list[str], prompt, report):
+        """Load one job with the loader matching the worker's mode.
+
+        Returns
+        -------
+        list of tuple
+            ``(movie, info, path)`` triples, empty if the loader itself
+            reported nothing to load (e.g. the user skipped a prompt).
+        """
+        if self.concat:
+            result = io.load_tif_concatenated(
+                job, prompt_info=prompt, progress=report
+            )
+            if result is None:
+                return []
+            movie, info = result
+            return [(movie, info, path)]
+        options = {}
+        if self.ptu_options is not None and path.lower().endswith(".ptu"):
+            options = dict(self.ptu_options)
+        if self.load_all:
+            result = io.load_movie_all(
+                path, prompt_info=prompt, progress=report, **options
+            )
+            if result is None:
+                return []
+            file_movies, file_infos = result
+            return [
+                (movie, info, path)
+                for movie, info in zip(file_movies, file_infos)
+            ]
+        else:
+            result = io.load_movie(
+                path, prompt_info=prompt, progress=report, **options
+            )
+            if result is None:
+                return []
+            movie, info = result
+            return [(movie, info, path)]
+
     def run(self) -> None:
         movies, infos, paths = [], [], []
         try:
@@ -656,48 +1236,12 @@ class MovieLoadWorker(QtCore.QObject):
                 )
                 self.progress.emit(i, label)
                 prompt = self._proxy_prompt(self._prompt_for_path(path))
-
-                # Called (queued to the GUI thread) as io scans the
-                # file's IFDs, so the bar advances smoothly within a
-                # file. It is also the only code of ours that runs
-                # *during* the otherwise-blocking io call, so it doubles
-                # as the mid-file cancellation point.
-                def report(done: int, total: int) -> None:
-                    if self._canceled:
-                        raise _LoadCanceledError
-                    self.subprogress.emit(done, total)
-
-                if self.concat:
-                    result = io.load_tif_concatenated(
-                        job, prompt_info=prompt, progress=report
-                    )
-                    if result is None:
-                        continue
-                    movie, info = result
+                report = self._make_report()
+                job_result = self._load_job(path, job, prompt, report)
+                for movie, info, p in job_result:
                     movies.append(movie)
                     infos.append(info)
-                    paths.append(path)
-                elif self.load_all:
-                    result = io.load_movie_all(
-                        path, prompt_info=prompt, progress=report
-                    )
-                    if result is None:
-                        continue
-                    file_movies, file_infos = result
-                    for movie, info in zip(file_movies, file_infos):
-                        movies.append(movie)
-                        infos.append(info)
-                        paths.append(path)
-                else:
-                    result = io.load_movie(
-                        path, prompt_info=prompt, progress=report
-                    )
-                    if result is None:
-                        continue
-                    movie, info = result
-                    movies.append(movie)
-                    infos.append(info)
-                    paths.append(path)
+                    paths.append(p)
         except Exception as e:  # noqa: BLE001 - reported to the GUI
             if not self._canceled:
                 self.failed.emit(str(e))
@@ -758,6 +1302,11 @@ class View(QtWidgets.QGraphicsView):
         different optics, so each gets its own detection threshold. Kept
         in step with ``rois`` by ``Window.region_mngs``; empty (and
         ignored) whenever ``split_fov_mode`` is off.
+    roi_wavelets : list
+        Split-FOV only: the wavelet identification settings of each
+        region (``wavelet.WaveletParameters``), parallel to ``rois``, for
+        the same reason. Kept in step with ``rois`` by
+        ``Window.region_wavelets``.
     roi_params : list
         Split-FOV only: the fit settings of each region (model, optimizer,
         convergence, calibrations), parallel to ``rois``. A region fitted on
@@ -775,6 +1324,8 @@ class View(QtWidgets.QGraphicsView):
         self.window = window
         self.setAcceptDrops(True)
         self.pan = False
+        # move events without a button pressed, for the pixel value readout
+        self.viewport().setMouseTracking(True)
         self.hscrollbar = self.horizontalScrollBar()
         self.hscrollbar.valueChanged.connect(self.on_scroll)
         self.vscrollbar = self.verticalScrollBar()
@@ -784,18 +1335,21 @@ class View(QtWidgets.QGraphicsView):
         self.selected_roi = None
         # per-region min. net gradient in split-FOV mode, see roi_mngs above
         self.roi_mngs = []
+        # per-region wavelet settings in split-FOV mode, see roi_wavelets
+        self.roi_wavelets = []
         # per-region fit settings in split-FOV mode, see roi_params above
         self.roi_params = []
-        # Split-FOV region mode: ROIs are equal-size rectangular channels of one
-        # movie. The first region drawn fixes the size (derived live from the
-        # existing regions, so clearing them frees the size again); further
-        # regions snap to it, and an existing region can be dragged (moved) to
-        # fine-tune its registration. Toggled by ``window.set_split_fov_mode``.
+        # Split-FOV region mode: ROIs are equal-size rectangular channels of
+        # one movie. The first region drawn fixes the size (derived live
+        # from the existing regions, so clearing them frees the size again);
+        # further regions snap to it, and an existing region can be dragged
+        # (moved) to fine-tune its registration. Toggled by
+        # ``window.set_split_fov_mode``.
         self.split_fov_mode = False
         self._moving_roi = None  # index of the region being dragged
         self._move_anchor = None  # (scene_dy, scene_dx) press offset in region
-        # A double click fires press/release/doubleClick/release; this flag lets
-        # the trailing release be ignored so deleting a region does not
+        # A double click fires press/release/doubleClick/release; this flag
+        # lets the trailing release be ignored so deleting a region does not
         # immediately re-add one at the same spot.
         self._suppress_release = False
 
@@ -897,7 +1451,9 @@ class View(QtWidgets.QGraphicsView):
             event.ignore()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Update the rubber band or pan the view."""
+        """Show the value of the pixel under the cursor; update the
+        rubber band or pan the view."""
+        self.window.update_pixel_value(self.mapToScene(event.pos()))
         if (
             self.split_fov_mode
             and self._moving_roi is not None
@@ -1036,10 +1592,13 @@ class View(QtWidgets.QGraphicsView):
             event.ignore()
             return
         self.window.region_mngs()  # align the thresholds before deleting
+        self.window.region_wavelets()
         self.window.region_params()  # ... and the per-region fit settings
         del self.rois[idx]
         if idx < len(self.roi_mngs):
             del self.roi_mngs[idx]
+        if idx < len(self.roi_wavelets):
+            del self.roi_wavelets[idx]
         if idx < len(self.roi_params):
             del self.roi_params[idx]
         self.selected_roi = None
@@ -1051,20 +1610,33 @@ class View(QtWidgets.QGraphicsView):
         self.window.draw_frame()
         event.accept()
 
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        """Clear the pixel value readout when the cursor leaves."""
+        self.window.update_pixel_value(None)
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Zoom in/out with the mouse wheel, centered on the cursor."""
         scale = 1.008 ** (-event.angleDelta().y())
         self.window.zoom(scale, anchor=event.position().toPoint())
 
     def on_scroll(self) -> None:
-        """Redraw the frame if scale bar is shown."""
-        # draw_frame() rebuilds the scene, which can change the scrollbar
-        # values and re-fire valueChanged; skip while a draw is in progress
-        # to avoid unbounded re-entrant recursion.
-        if self.window._drawing_frame:
-            return
-        if self.window.scalebar_action.isChecked():
-            self.window.draw_frame()
+        """Repaint the scale bar and the lifetime color bar, if shown:
+        they stay in place while the frame scrolls."""
+        if (
+            self.window.scalebar_action.isChecked()
+            or self.window.lifetime_shown()
+        ):
+            self.viewport().update()
+
+    def drawForeground(
+        self, painter: QtGui.QPainter, rect: QtCore.QRectF
+    ) -> None:
+        """Paint the scale bar and the lifetime color bar, if shown, over
+        the frame."""
+        super().drawForeground(painter, rect)
+        self.window.paint_scalebar(painter)
+        self.window.paint_lifetime_legend(painter)
 
 
 class Scene(QtWidgets.QGraphicsScene):
@@ -1110,6 +1682,19 @@ class Scene(QtWidgets.QGraphicsScene):
         self.window.open(path)
 
 
+def _format_pixel_value(value: float) -> str:
+    """Format a movie pixel value for the status bar: integers exactly,
+    floats (filtered or summed frames) with six significant digits."""
+    value = np.asarray(value).item()
+    if isinstance(value, (int, np.integer)):
+        return f"{value:,}"
+    if not np.isfinite(value):
+        return str(value)
+    if float(value).is_integer() and abs(value) < 1e15:
+        return f"{int(value):,}"
+    return f"{value:,.6g}"
+
+
 def format_hover_tooltip(row: pd.Series) -> str:
     """Multi-line ``name: value`` text listing all columns of a
     localization / identification row, shown as a hover tooltip."""
@@ -1121,8 +1706,46 @@ def format_hover_tooltip(row: pd.Series) -> str:
     return "\n".join(lines)
 
 
+#: Color of the marker of an emitter fitted together with neighbors
+#: (sky blue of the Okabe-Ito palette, which stays apart from the green of
+#: the single-emitter marker for every form of color blindness).
+OVERLAPPING_MARKER_COLOR = QtGui.QColor(86, 180, 233)
+
+
+class _MarkerLine(QtWidgets.QGraphicsLineItem):
+    """Line of a :class:`FitMarker` whose width follows the zoom.
+
+    Its pen is one camera pixel wide, which makes a blob of the marker
+    when zoomed in, where the marker is drawn large. On screen, the line
+    is as wide as the pen up to 2 px and then grows with a sixteenth of
+    the zoom, so the marker gets relatively thinner as it gets bigger.
+    The width comes from the painter's transform, so the exported view
+    (drawn at the scale of the view) looks like the screen.
+    """
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        option: QtWidgets.QStyleOptionGraphicsItem,
+        widget: QtWidgets.QWidget | None = None,
+    ) -> None:
+        # screen pixels per camera pixel
+        zoom = option.levelOfDetailFromTransform(painter.worldTransform())
+        pen = QtGui.QPen(self.pen())
+        if zoom > 0:
+            width_px = min(zoom, max(2.0, zoom / 16))
+            pen.setWidthF(width_px / zoom)
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(pen)
+        painter.drawLine(self.line())
+        painter.restore()
+
+
 class FitMarker(QtWidgets.QGraphicsItemGroup):
-    """Marker showing fitted position."""
+    """Marker showing fitted position: a green x, or, for an emitter of a
+    multi-emitter fit with neighbors (``overlapping``), a sky blue +, so
+    that the color is not the only cue."""
 
     def __init__(
         self,
@@ -1130,14 +1753,21 @@ class FitMarker(QtWidgets.QGraphicsItemGroup):
         y: float,
         size: float,
         parent: QtWidgets.QWidget | None = None,
+        overlapping: bool = False,
     ) -> None:
         super().__init__(parent)
         L = size / 2
-        line1 = QtWidgets.QGraphicsLineItem(x - L, y - L, x + L, y + L)
-        line1.setPen(QtGui.QPen(QtGui.QColor(0, 255, 0)))
+        if overlapping:
+            color = OVERLAPPING_MARKER_COLOR
+            line1 = _MarkerLine(x - L, y, x + L, y)
+            line2 = _MarkerLine(x, y - L, x, y + L)
+        else:
+            color = QtGui.QColor(0, 255, 0)
+            line1 = _MarkerLine(x - L, y - L, x + L, y + L)
+            line2 = _MarkerLine(x - L, y + L, x + L, y - L)
+        line1.setPen(QtGui.QPen(color))
         self.addToGroup(line1)
-        line2 = QtWidgets.QGraphicsLineItem(x - L, y + L, x + L, y - L)
-        line2.setPen(QtGui.QPen(QtGui.QColor(0, 255, 0)))
+        line2.setPen(QtGui.QPen(color))
         self.addToGroup(line2)
 
 
@@ -1153,6 +1783,39 @@ class OddSpinBox(QtWidgets.QSpinBox):
         value = self.value()
         if value % 2 == 0:
             self.setValue(int(value + 1))
+
+
+class ToleranceSpinBox(QtWidgets.QDoubleSpinBox):
+    """Spinbox for a convergence tolerance, which may span many orders of
+    magnitude: shown in the shortest notation (``0.01``, ``5e-10``),
+    typed in either, and stepped by factors of 10."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # enough decimals that Qt's rounding keeps the smallest tolerances
+        self.setDecimals(15)
+
+    def textFromValue(self, value: float) -> str:
+        return f"{value:g}"
+
+    def valueFromText(self, text: str) -> float:
+        return float(text.replace(",", "."))
+
+    def validate(self, text: str, pos: int):
+        State = QtGui.QValidator.State
+        try:
+            value = self.valueFromText(text)
+        except ValueError:
+            # a number still being typed, e.g. "5e-"
+            partial = all(_ in "0123456789.,eE+-" for _ in text)
+            state = State.Intermediate if partial else State.Invalid
+            return state, text, pos
+        if self.minimum() <= value <= self.maximum():
+            return State.Acceptable, text, pos
+        return State.Intermediate, text, pos
+
+    def stepBy(self, steps: int) -> None:
+        self.setValue(self.value() * 10.0**steps)
 
 
 class CamSettingComboBox(QtWidgets.QComboBox):
@@ -1310,11 +1973,60 @@ class CamSettingComboBoxDict(UserDict):
                         break
 
 
+#: Config sections keyed by camera and then by emission wavelength.
+_WAVELENGTH_CALIB_SECTIONS = (
+    "z-calibrations",
+    "spline-calibrations",
+    "camera-calibrations",
+)
+
+
+def _camera_wavelengths(camera: str, cam_config: dict) -> list[str]:
+    """Emission wavelengths the config knows for one camera.
+
+    They are the values of ``Channel Device`` > ``Emission Wavelengths``
+    and the wavelength keys of the calibration sections.
+
+    Parameters
+    ----------
+    camera : str
+        Camera name, as under ``Cameras`` in the config.
+    cam_config : dict
+        That camera's config.
+
+    Returns
+    -------
+    wavelengths : list of str
+        Wavelengths, sorted numerically where possible; empty when
+        nothing in the config depends on the wavelength.
+    """
+    wavelengths = set()
+    channel_device = cam_config.get("Channel Device")
+    if isinstance(channel_device, dict):
+        emission = channel_device.get("Emission Wavelengths")
+        if isinstance(emission, dict):
+            wavelengths.update(str(_) for _ in emission.values())
+    for section in _WAVELENGTH_CALIB_SECTIONS:
+        section_config = CONFIG.get(section)
+        if isinstance(section_config, dict):
+            entry = section_config.get(camera)
+            if isinstance(entry, dict):
+                wavelengths.update(str(_) for _ in entry.keys())
+
+    def key(wavelength: str) -> tuple:
+        try:
+            return (0, float(wavelength), wavelength)
+        except ValueError:
+            return (1, 0.0, wavelength)
+
+    return sorted(wavelengths, key=key)
+
+
 class EmissionComboBoxDict(UserDict):
     """Dictionary holding ``QComboBox``'s for different cameras,
     each having the potential emission wavelengths as options.
-    The ComboBox is only shown if the quantum efficiency is
-    given in the CONFIG, otherwise it is irrelevant for localizing.
+    The ComboBox is only shown if the config has something that depends
+    on the wavelength (see ``_camera_wavelengths``).
 
     keys: str
         Camera names.
@@ -1326,7 +2038,7 @@ class EmissionComboBoxDict(UserDict):
         super().__init__()
 
     def set_emcombo_value(self, cam: str, wavelength: str):
-        """Sets the selected value of one combo box
+        """Set the selected value of one combo box.
 
         Parameters
         ----------
@@ -1340,6 +2052,17 @@ class EmissionComboBoxDict(UserDict):
             if em_combo.itemText(index) == wavelength:
                 em_combo.setCurrentIndex(index)
                 break
+
+
+def _default_pixelsize(window: QtWidgets.QWidget | None) -> float:
+    """The camera pixel size (nm) set in the Parameters dialog of
+    ``window``, or 130 when there is none (e.g., a dialog opened without
+    the main window)."""
+    dialog = getattr(window, "parameters_dialog", None)
+    try:
+        return float(dialog.pixelsize.value())
+    except AttributeError:
+        return 130.0
 
 
 class PromptInfoDialog(lib.Dialog):
@@ -1359,6 +2082,8 @@ class PromptInfoDialog(lib.Dialog):
         Spin box for selecting the number of frames.
     movie_height, movie_width : QtWidgets.QSpinBox
         Spin boxes for selecting the height and width of the movie.
+    pixelsize : QtWidgets.QDoubleSpinBox
+        Spin box for the effective camera pixel size in nm.
     save : QtWidgets.QCheckBox
         Check box for selecting whether to save the info to a YAML file.
     window : QtWidgets.QWidget
@@ -1401,13 +2126,19 @@ class PromptInfoDialog(lib.Dialog):
         self.movie_height = QtWidgets.QSpinBox()
         self.movie_height.setRange(1, int(1e9))
         grid.addWidget(self.movie_height, 3, 1)
-        grid.addWidget(QtWidgets.QLabel("Width"), 4, 0)
+        grid.addWidget(QtWidgets.QLabel("Width:"), 4, 0)
         self.movie_width = QtWidgets.QSpinBox()
         self.movie_width.setRange(1, int(1e9))
         grid.addWidget(self.movie_width, 4, 1)
+        grid.addWidget(QtWidgets.QLabel("Pixel size (nm):"), 5, 0)
+        self.pixelsize = QtWidgets.QDoubleSpinBox()
+        self.pixelsize.setRange(0.01, 10000)
+        self.pixelsize.setDecimals(2)
+        self.pixelsize.setValue(_default_pixelsize(window))
+        grid.addWidget(self.pixelsize, 5, 1)
         self.save = QtWidgets.QCheckBox("Save info to yaml file")
         self.save.setChecked(True)
-        grid.addWidget(self.save, 5, 0, 1, 2)
+        grid.addWidget(self.save, 6, 0, 1, 2)
         vbox.addLayout(grid)
         hbox = QtWidgets.QHBoxLayout()
         vbox.addLayout(hbox)
@@ -1437,6 +2168,7 @@ class PromptInfoDialog(lib.Dialog):
         info["Frames"] = dialog.frames.value()
         info["Height"] = dialog.movie_height.value()
         info["Width"] = dialog.movie_width.value()
+        info["Pixelsize"] = dialog.pixelsize.value()
         save = dialog.save.isChecked()
         return info, save, result == QtWidgets.QDialog.DialogCode.Accepted
 
@@ -1458,7 +2190,7 @@ class PromptMovieInfoDialog(lib.Dialog):
         Spin box for the number of frames.
     movie_height, movie_width : QtWidgets.QSpinBox
         Spin boxes for the height and width of the movie.
-    pixelsize : QtWidgets.QSpinBox
+    pixelsize : QtWidgets.QDoubleSpinBox
         Spin box for the effective camera pixel size in nm.
     save : QtWidgets.QCheckBox
         Whether to save the entered metadata to a YAML file next to the
@@ -1498,9 +2230,12 @@ class PromptMovieInfoDialog(lib.Dialog):
         self.movie_width.setValue(int(partial_info.get("Width", 1)))
         grid.addWidget(self.movie_width, 2, 1)
         grid.addWidget(QtWidgets.QLabel("Pixel size (nm):"), 3, 0)
-        self.pixelsize = QtWidgets.QSpinBox()
-        self.pixelsize.setRange(1, 10000)
-        self.pixelsize.setValue(int(partial_info.get("Pixelsize", 130)))
+        self.pixelsize = QtWidgets.QDoubleSpinBox()
+        self.pixelsize.setRange(0.01, 10000)
+        self.pixelsize.setDecimals(2)
+        self.pixelsize.setValue(
+            float(partial_info.get("Pixelsize", _default_pixelsize(window)))
+        )
         grid.addWidget(self.pixelsize, 3, 1)
         self.save = QtWidgets.QCheckBox("Save info to yaml file")
         self.save.setChecked(True)
@@ -1574,6 +2309,908 @@ class PromptChannelDialog(lib.Dialog):
         result = dialog.exec()
         channel = dialog.byte_order.currentText()
         return channel, result == QtWidgets.QDialog.DialogCode.Accepted
+
+
+class PTUOptionsDialog(lib.Dialog):
+    """Dialog asking how a photon-counting movie (PicoQuant .ptu confocal
+    scan) is opened, see ``io.load_movie``: how many scan frames are
+    summed into one frame, and the microtime gates that split each
+    detector into channels (e.g., one per laser of pulsed interleaved
+    excitation). The decay histogram of the file shows where the photons
+    arrive; dragging over it adds a gate. The choices are remembered in
+    the user settings."""
+
+    SETTINGS_KEY = "PTU options"
+    WINDOW_TOOLTIP = (
+        "Number of consecutive scan frames summed into one frame.\n"
+        "Confocal scan frames are often too dim to localize one by one;"
+        "\n1 keeps every scan frame."
+    )
+    STRIDE_TOOLTIP = (
+        "Number of scan frames between the starts of two sums.\n"
+        "Equal to 'Frames to sum': the sums do not overlap and every "
+        "photon is used once.\n1: a sliding window, i.e., every scan "
+        "frame starts a new sum, so a binding event\nis localized in "
+        "several overlapping frames."
+    )
+    GATES_TOOLTIP = (
+        "Microtime gates: ranges of photon arrival times after the sync\n"
+        "(laser) pulse, in ns. Each detector gives one channel per gate,\n"
+        "holding only the photons within it, e.g., one gate per laser of\n"
+        "pulsed interleaved excitation (PIE). Without gates every photon\n"
+        "counts and each detector is one channel.\n"
+        "Drag over the decay histogram to add a gate."
+    )
+
+    def __init__(
+        self, window: QtWidgets.QWidget, path: str | None = None
+    ) -> None:
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Open PicoQuant scan")
+        vbox = QtWidgets.QVBoxLayout(self)
+
+        frames_box = QtWidgets.QGroupBox("Frames")
+        grid = QtWidgets.QGridLayout(frames_box)
+        window_label = QtWidgets.QLabel("Frames to sum:")
+        window_label.setToolTip(self.WINDOW_TOOLTIP)
+        grid.addWidget(window_label, 0, 0)
+        self.frame_window = QtWidgets.QSpinBox()
+        self.frame_window.setRange(1, 1000000)
+        self.frame_window.setToolTip(self.WINDOW_TOOLTIP)
+        grid.addWidget(self.frame_window, 0, 1)
+        stride_label = QtWidgets.QLabel("Stride:")
+        stride_label.setToolTip(self.STRIDE_TOOLTIP)
+        grid.addWidget(stride_label, 1, 0)
+        self.frame_stride = QtWidgets.QSpinBox()
+        self.frame_stride.setRange(1, 1)
+        self.frame_stride.setToolTip(self.STRIDE_TOOLTIP)
+        grid.addWidget(self.frame_stride, 1, 1)
+        vbox.addWidget(frames_box)
+
+        gates_box = QtWidgets.QGroupBox("Microtime gates")
+        gates_box.setToolTip(self.GATES_TOOLTIP)
+        gates_layout = QtWidgets.QVBoxLayout(gates_box)
+        self._histograms = None
+        self.canvas = None
+        if path is not None:
+            self._add_decay_plot(gates_layout, path)
+        self.gate_table = QtWidgets.QTableWidget(0, 2)
+        self.gate_table.setHorizontalHeaderLabels(["Start (ns)", "End (ns)"])
+        self.gate_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.gate_table.setToolTip(self.GATES_TOOLTIP)
+        self.gate_table.setMinimumHeight(110)
+        gates_layout.addWidget(self.gate_table)
+        gate_buttons = QtWidgets.QHBoxLayout()
+        add_button = QtWidgets.QPushButton("Add gate")
+        add_button.setAutoDefault(False)
+        add_button.clicked.connect(lambda: self.add_gate())
+        gate_buttons.addWidget(add_button)
+        remove_button = QtWidgets.QPushButton("Remove gate")
+        remove_button.setAutoDefault(False)
+        remove_button.clicked.connect(self.remove_gate)
+        gate_buttons.addWidget(remove_button)
+        gate_buttons.addStretch(1)
+        gates_layout.addLayout(gate_buttons)
+        vbox.addWidget(gates_box)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        vbox.addWidget(self.buttons)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self._previous_window = 1
+        self.frame_window.valueChanged.connect(self.on_window_changed)
+        self._load_settings()
+        self.draw()
+
+    def _add_decay_plot(self, layout: QtWidgets.QLayout, path: str) -> None:
+        """Show the decay histogram of every detector of ``path``; a note
+        replaces it if the file cannot be read."""
+        try:
+            self._histograms = io._ptu_decay_histograms(path)
+        except Exception as error:  # noqa: BLE001 - shown in the dialog
+            note = QtWidgets.QLabel(f"No decay histogram: {error}")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+            return
+        # imported here, so Localize only loads matplotlib's Qt backend
+        # when the dialog shows a plot
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        from matplotlib.widgets import SpanSelector
+
+        from . import plot_style
+
+        self.plot_style = plot_style.current()
+        with self.plot_style.context():
+            self.figure = Figure(figsize=(5.5, 2.6), layout="constrained")
+            self.axes = self.figure.add_subplot()
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setMinimumHeight(200)
+        layout.addWidget(self.canvas)
+        self.span = SpanSelector(
+            self.axes,
+            self.on_span_select,
+            "horizontal",
+            useblit=True,
+            props=self.plot_style.selection,
+        )
+
+    def on_span_select(self, xmin: float, xmax: float) -> None:
+        """Add the range dragged over the decay histogram as a gate."""
+        if xmax - xmin > 0:
+            self.add_gate(round(max(0.0, xmin), 2), round(xmax, 2))
+
+    def _gate_spinbox(self, value: float) -> QtWidgets.QDoubleSpinBox:
+        spinbox = QtWidgets.QDoubleSpinBox()
+        spinbox.setRange(0, 1e6)
+        spinbox.setDecimals(2)
+        spinbox.setSingleStep(0.5)
+        spinbox.setValue(value)
+        spinbox.valueChanged.connect(self.draw)
+        return spinbox
+
+    def add_gate(
+        self, start: float | None = None, end: float | None = None
+    ) -> None:
+        """Append a gate; without limits it starts where the last one
+        ends and reaches the end of the decay (10 ns without a decay
+        histogram)."""
+        gates = self.gates()
+        if start is None:
+            start = gates[-1][1] if gates else 0.0
+        if end is None:
+            if self._histograms is not None:
+                counts = self._histograms["counts"]
+                end = counts.shape[1] * self._histograms["bin_ns"]
+            else:
+                end = start + 10.0
+            end = max(end, start + 1.0)
+        row = self.gate_table.rowCount()
+        self.gate_table.insertRow(row)
+        self.gate_table.setCellWidget(row, 0, self._gate_spinbox(start))
+        self.gate_table.setCellWidget(row, 1, self._gate_spinbox(end))
+        self.draw()
+
+    def remove_gate(self) -> None:
+        """Remove the selected gates, else the last one."""
+        rows = sorted(
+            {index.row() for index in self.gate_table.selectedIndexes()},
+            reverse=True,
+        )
+        if not rows and self.gate_table.rowCount():
+            rows = [self.gate_table.rowCount() - 1]
+        for row in rows:
+            self.gate_table.removeRow(row)
+        self.draw()
+
+    def gates(self) -> list[tuple[float, float]]:
+        """The gates in the table as ``(start, end)`` in ns."""
+        return [
+            (
+                self.gate_table.cellWidget(row, 0).value(),
+                self.gate_table.cellWidget(row, 1).value(),
+            )
+            for row in range(self.gate_table.rowCount())
+        ]
+
+    def draw(self) -> None:
+        """Draw the decay histograms with the gates shaded."""
+        if self.canvas is None:
+            return
+        style = self.plot_style
+        axes = self.axes
+        axes.clear()
+        histograms = self._histograms
+        colors = style.series_colors
+        with style.context():
+            for i, (name, counts) in enumerate(
+                zip(histograms["names"], histograms["counts"])
+            ):
+                times = (np.arange(len(counts)) + 0.5) * histograms["bin_ns"]
+                axes.plot(
+                    times,
+                    np.where(counts > 0, counts, np.nan),
+                    color=colors[i % len(colors)],
+                    label=name,
+                    linewidth=1.0,
+                )
+            for i, (start, end) in enumerate(self.gates()):
+                axes.axvspan(start, end, alpha=0.2, color="0.5", lw=0)
+                axes.text(
+                    (start + end) / 2,
+                    0.98,
+                    f"gate {i + 1}",
+                    transform=axes.get_xaxis_transform(),
+                    ha="center",
+                    va="top",
+                    color=style.theme_colors["text"],
+                    fontsize=style.tick_size,
+                )
+            axes.set_yscale("log")
+            if len(histograms["names"]) > 1:
+                axes.legend(loc="upper right")
+        style.style_figure(self.figure)
+        style.style_axes(axes)
+        style.label(axes, "Microtime (ns)", "Counts")
+        self.canvas.draw_idle()
+
+    def on_window_changed(self, value: int) -> None:
+        """Keep the stride within the window; a stride equal to the
+        previous window (sums that do not overlap) follows it."""
+        follow = self.frame_stride.value() == self._previous_window
+        self.frame_stride.setMaximum(value)
+        if follow:
+            self.frame_stride.setValue(value)
+        self._previous_window = value
+
+    def _load_settings(self) -> None:
+        """Fill the inputs in with the remembered ones, else 1, 1 and no
+        gates."""
+        stored = io.load_user_settings()["Localize"].get(self.SETTINGS_KEY)
+        window, stride, gates = 1, 1, []
+        if isinstance(stored, dict):
+            try:
+                window = max(1, int(stored.get("window", 1)))
+                stride = min(window, max(1, int(stored.get("stride", window))))
+                gates = [
+                    (float(start), float(end))
+                    for start, end in stored.get("gates") or []
+                ]
+            except (TypeError, ValueError):
+                window, stride, gates = 1, 1, []
+        self.frame_window.setValue(window)
+        self.frame_stride.setMaximum(window)
+        self.frame_stride.setValue(stride)
+        self._previous_window = window
+        for start, end in gates:
+            self.add_gate(start, end)
+
+    def _save_settings(self) -> None:
+        """Remember the inputs in the user settings."""
+        settings = io.load_user_settings()
+        settings["Localize"][self.SETTINGS_KEY] = {
+            "window": self.frame_window.value(),
+            "stride": self.frame_stride.value(),
+            "gates": [[start, end] for start, end in self.gates()],
+        }
+        io.save_user_settings(settings)
+
+    def accept(self) -> None:
+        """Refuse gates that end before they start."""
+        for i, (start, end) in enumerate(self.gates()):
+            if start >= end:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Microtime gates",
+                    f"Gate {i + 1} ends ({end:g} ns) before it starts "
+                    f"({start:g} ns).",
+                )
+                return
+        super().accept()
+
+    def options(self) -> dict:
+        """The keywords of ``io.load_movie`` chosen in the dialog."""
+        return {
+            "frame_sum_window": self.frame_window.value(),
+            "frame_sum_stride": self.frame_stride.value(),
+            "microtime_gates": self.gates() or None,
+        }
+
+    @staticmethod
+    def getOptions(
+        parent: QtWidgets.QWidget | None = None, path: str | None = None
+    ) -> tuple[dict, bool]:
+        """Show the dialog for the PTU file ``path``; return the loader
+        keywords and whether the dialog was accepted."""
+        dialog = PTUOptionsDialog(parent, path)
+        accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        if accepted:
+            dialog._save_settings()
+        return dialog.options(), accepted
+
+
+#: Default colormap of the lifetime display; any matplotlib colormap can
+#: be chosen in ``LifetimeDialog``.
+LIFETIME_COLORMAP = "rainbow"
+#: Scan frames whose decay places the lifetime window.
+LIFETIME_DECAY_SCAN_FRAMES = 50
+#: Frames whose photon delays the lifetime display keeps in memory.
+LIFETIME_CACHE_FRAMES = 16
+
+
+def _lifetime_image(
+    photons: np.ndarray,
+    delays: np.ndarray,
+    binning: int = 1,
+    min_photons: float = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lifetime of every pixel for the lifetime display: the mean delay
+    of its photons, see ``io.PTUMovie._delay_sums``.
+
+    Parameters
+    ----------
+    photons, delays : np.ndarray
+        ``(Y, X)`` photons of every pixel and the sums of their delays
+        (ns).
+    binning : int, optional
+        Side of the square of pixels, centered on a pixel, whose photons
+        give its lifetime. Default 1, i.e., its own photons only.
+    min_photons : float, optional
+        Fewest photons a lifetime is based on. Default 1.
+
+    Returns
+    -------
+    lifetimes : np.ndarray
+        ``(Y, X)`` float32 mean photon delays in ns, NaN where there are
+        fewer than ``min_photons`` photons.
+    photons : np.ndarray
+        ``(Y, X)`` photons the lifetimes are based on.
+    """
+    photons = np.asarray(photons, dtype=np.float64)
+    delays = np.asarray(delays, dtype=np.float64)
+    binning = int(binning)
+    if binning > 1:
+        from scipy import ndimage
+
+        area = binning * binning
+        # sums of whole photons, rounded so that the threshold below is
+        # not missed by a rounding error of the filter
+        photons = np.rint(
+            ndimage.uniform_filter(photons, binning, mode="constant") * area
+        )
+        delays = (
+            ndimage.uniform_filter(delays, binning, mode="constant") * area
+        )
+    valid = photons >= max(float(min_photons), 1.0)
+    lifetimes = np.full(photons.shape, np.nan, dtype=np.float32)
+    lifetimes[valid] = delays[valid] / photons[valid]
+    return lifetimes, photons
+
+
+def _lifetime_lut(colormap: str) -> np.ndarray:
+    """``(256, 3)`` uint8 RGB colors of a matplotlib colormap (of
+    ``LIFETIME_COLORMAP`` if there is none of that name)."""
+    from matplotlib import colormaps
+
+    cmap = colormaps.get(colormap) or colormaps[LIFETIME_COLORMAP]
+    colors = cmap(np.linspace(0, 1, 256))[:, :3]
+    return np.round(colors * 255).astype(np.uint8)
+
+
+def _lifetime_rgb(
+    lifetimes: np.ndarray,
+    brightness: np.ndarray,
+    lut: np.ndarray,
+    shortest: float,
+    longest: float,
+) -> np.ndarray:
+    """Color image of the lifetime display: the color of a pixel shows
+    its lifetime (``shortest`` to ``longest`` ns over the colors of
+    ``lut``), its brightness the intensity shown (``brightness``, uint8
+    after the contrast); pixels without a lifetime (NaN) are gray.
+
+    Returns
+    -------
+    rgb : np.ndarray
+        ``(Y, X, 3)`` C-contiguous uint8 image.
+    """
+    valid = np.isfinite(lifetimes)
+    span = max(float(longest) - float(shortest), 1e-9)
+    index = np.zeros(lifetimes.shape, dtype=np.intp)
+    index[valid] = np.clip(
+        (lifetimes[valid] - float(shortest)) / span * 255 + 0.5, 0, 255
+    )
+    rgb = lut[index].astype(np.uint16)
+    rgb[~valid] = 255
+    rgb *= np.asarray(brightness, dtype=np.uint16)[..., None]
+    rgb += 127
+    rgb //= 255
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
+def _lifetime_range(
+    lifetimes: np.ndarray, photons: np.ndarray
+) -> tuple[float, float] | None:
+    """The range of the lifetime colors covering most photons: the
+    photon-weighted 2nd and 98th percentiles of the lifetimes, rounded
+    out to 0.1 ns; None if no pixel has a lifetime."""
+    valid = np.isfinite(lifetimes)
+    if not valid.any():
+        return None
+    values = lifetimes[valid].astype(np.float64)
+    order = np.argsort(values)
+    values = values[order]
+    cumulative = np.cumsum(photons[valid][order])
+    cumulative /= cumulative[-1]
+    lo = values[np.searchsorted(cumulative, 0.02)]
+    hi = values[np.searchsorted(cumulative, 0.98)]
+    lo = math.floor(lo * 10) / 10
+    hi = max(math.ceil(hi * 10) / 10, lo + 0.1)
+    return round(lo, 1), round(hi, 1)
+
+
+class LifetimeDialog(lib.Dialog):
+    """Settings of the lifetime display of photon-counting movies (View >
+    Show lifetime): which photons give the lifetime of a pixel and how
+    lifetimes are colored.
+
+    A pixel's lifetime is the mean delay of its photons after the start
+    of a time window placed after the maximum of the decay. For a
+    single-exponential decay that has died away within the window this is
+    the fluorescence lifetime; a short window shortens long lifetimes,
+    while background photons and the instrument response bias it too. The
+    decay of the first scan frames of the movie shown is plotted with the
+    window shaded; dragging over it sets the window. The settings are
+    remembered in the user settings."""
+
+    SETTINGS_KEY = "Lifetime display"
+    START_TOOLTIP = (
+        "Start of the time window, in ns after the maximum of the decay.\n"
+        "Starting a little after the maximum leaves out most of the\n"
+        "instrument response (e.g., scattered laser light)."
+    )
+    LENGTH_TOOLTIP = (
+        "Length of the time window in ns. Later photons are left out,\n"
+        "e.g., background between the laser pulses; a window shorter\n"
+        "than a few lifetimes shortens long lifetimes."
+    )
+    BINNING_TOOLTIP = (
+        "Side of the square of pixels whose photons give the lifetime of\n"
+        "the pixel at its center. 1: each pixel's own photons only."
+    )
+    MIN_PHOTONS_TOOLTIP = (
+        "Fewest photons a lifetime is based on; pixels with fewer are\n"
+        "shown in gray. The relative error of a mean of N photon delays\n"
+        "is about 1/sqrt(N)."
+    )
+    RANGE_TOOLTIP = (
+        "Lifetimes shown with the first and the last color of the\n"
+        "colormap; shorter and longer ones take these colors too."
+    )
+
+    def __init__(self, window: QtWidgets.QMainWindow) -> None:
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Lifetime display")
+        self.setModal(False)
+        # set while the inputs are changed programmatically
+        self._silent = False
+        # whether the color range was set (by hand, Auto or the settings)
+        self.range_known = False
+        # (times, counts, maximum) of the decay plotted, all in ns, or
+        # why it could not be read
+        self._decay = None
+        self._decay_error = None
+        self.canvas = None
+        vbox = QtWidgets.QVBoxLayout(self)
+
+        photons_box = QtWidgets.QGroupBox("Photons")
+        self.photons_layout = QtWidgets.QVBoxLayout(photons_box)
+        grid = QtWidgets.QGridLayout()
+        self.start_spinbox = self._double_spinbox(-50, 1000, 0.1)
+        self.length_spinbox = self._double_spinbox(0.05, 10000, 1.0)
+        self.binning_spinbox = QtWidgets.QSpinBox()
+        self.binning_spinbox.setRange(1, 25)
+        self.min_photons_spinbox = QtWidgets.QSpinBox()
+        self.min_photons_spinbox.setRange(1, 1000000)
+        for row, (text, widget, tooltip) in enumerate(
+            [
+                (
+                    "Start after the maximum (ns):",
+                    self.start_spinbox,
+                    self.START_TOOLTIP,
+                ),
+                (
+                    "Window length (ns):",
+                    self.length_spinbox,
+                    self.LENGTH_TOOLTIP,
+                ),
+                (
+                    "Binning (pixels):",
+                    self.binning_spinbox,
+                    self.BINNING_TOOLTIP,
+                ),
+                (
+                    "Min. photons:",
+                    self.min_photons_spinbox,
+                    self.MIN_PHOTONS_TOOLTIP,
+                ),
+            ]
+        ):
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tooltip)
+            widget.setToolTip(tooltip)
+            grid.addWidget(label, row, 0)
+            grid.addWidget(widget, row, 1)
+        self.photons_layout.addLayout(grid)
+        vbox.addWidget(photons_box)
+
+        colors_box = QtWidgets.QGroupBox("Colors")
+        grid = QtWidgets.QGridLayout(colors_box)
+        self.shortest_spinbox = self._double_spinbox(0, 1000, 0.1)
+        self.longest_spinbox = self._double_spinbox(0, 1000, 0.1)
+        for row, (text, widget) in enumerate(
+            [
+                ("Shortest lifetime (ns):", self.shortest_spinbox),
+                ("Longest lifetime (ns):", self.longest_spinbox),
+            ]
+        ):
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(self.RANGE_TOOLTIP)
+            widget.setToolTip(self.RANGE_TOOLTIP)
+            grid.addWidget(label, row, 0)
+            grid.addWidget(widget, row, 1)
+        self.auto_button = QtWidgets.QPushButton("Auto")
+        self.auto_button.setAutoDefault(False)
+        self.auto_button.setToolTip(
+            "Set the range to the lifetimes of most photons of the frame "
+            "shown\n(2nd to 98th percentile)."
+        )
+        self.auto_button.clicked.connect(self.window.auto_lifetime_range)
+        grid.addWidget(self.auto_button, 0, 2, 2, 1)
+        grid.addWidget(QtWidgets.QLabel("Colormap:"), 2, 0)
+        self.colormap_combo = QtWidgets.QComboBox()
+        from matplotlib import pyplot as plt
+
+        self.colormap_combo.addItems(plt.colormaps())
+        grid.addWidget(self.colormap_combo, 2, 1, 1, 2)
+        vbox.addWidget(colors_box)
+
+        self._load_settings()
+        for spinbox in (
+            self.start_spinbox,
+            self.length_spinbox,
+            self.binning_spinbox,
+            self.min_photons_spinbox,
+        ):
+            spinbox.valueChanged.connect(self.on_changed)
+        for spinbox in (self.shortest_spinbox, self.longest_spinbox):
+            spinbox.valueChanged.connect(self.on_range_changed)
+        self.colormap_combo.currentTextChanged.connect(self.on_changed)
+
+    @staticmethod
+    def _double_spinbox(
+        minimum: float, maximum: float, step: float
+    ) -> QtWidgets.QDoubleSpinBox:
+        spinbox = QtWidgets.QDoubleSpinBox()
+        spinbox.setRange(minimum, maximum)
+        spinbox.setDecimals(2)
+        spinbox.setSingleStep(step)
+        spinbox.setKeyboardTracking(False)
+        return spinbox
+
+    def settings(self) -> dict:
+        """The inputs, as remembered in the user settings."""
+        settings = {
+            "start": self.start_spinbox.value(),
+            "length": self.length_spinbox.value(),
+            "binning": self.binning_spinbox.value(),
+            "min_photons": self.min_photons_spinbox.value(),
+            "colormap": self.colormap_combo.currentText(),
+        }
+        if self.range_known:
+            settings["shortest"] = self.shortest_spinbox.value()
+            settings["longest"] = self.longest_spinbox.value()
+        return settings
+
+    def _load_settings(self) -> None:
+        """Fill the inputs in with the remembered ones, else the window
+        from the maximum to 10 ns after it, no binning, at least 5
+        photons, the rainbow colormap and 0.5-4 ns (replaced by Auto when
+        the lifetimes are first shown)."""
+        values = {
+            "start": 0.0,
+            "length": 10.0,
+            "binning": 1,
+            "min_photons": 5,
+            "colormap": LIFETIME_COLORMAP,
+            "shortest": 0.5,
+            "longest": 4.0,
+        }
+        stored = io.load_user_settings()["Localize"].get(self.SETTINGS_KEY)
+        if isinstance(stored, dict):
+            for key, default in values.items():
+                if key not in stored:
+                    continue
+                try:
+                    values[key] = type(default)(stored[key])
+                except (TypeError, ValueError):
+                    continue
+            self.range_known = "shortest" in stored and "longest" in stored
+        self._silent = True
+        try:
+            self.start_spinbox.setValue(values["start"])
+            self.length_spinbox.setValue(values["length"])
+            self.binning_spinbox.setValue(values["binning"])
+            self.min_photons_spinbox.setValue(values["min_photons"])
+            index = self.colormap_combo.findText(values["colormap"])
+            if index < 0:
+                index = self.colormap_combo.findText(LIFETIME_COLORMAP)
+            self.colormap_combo.setCurrentIndex(index)
+            self.shortest_spinbox.setValue(values["shortest"])
+            self.longest_spinbox.setValue(values["longest"])
+        finally:
+            self._silent = False
+
+    def set_range(self, shortest: float, longest: float) -> None:
+        """Set the lifetimes of the first and the last color without
+        redrawing."""
+        self._silent = True
+        try:
+            self.shortest_spinbox.setValue(shortest)
+            self.longest_spinbox.setValue(longest)
+        finally:
+            self._silent = False
+        self.range_known = True
+
+    def on_changed(self, *_) -> None:
+        if self._silent:
+            return
+        self.window.on_lifetime_settings_changed()
+        self.draw_decay()
+
+    def on_range_changed(self, *_) -> None:
+        if self._silent:
+            return
+        self.range_known = True
+        self.window.on_lifetime_settings_changed()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self.update_decay()
+
+    def update_decay(self) -> None:
+        """Plot the decay of the movie shown, if the dialog is open."""
+        if not self.isVisible():
+            return
+        try:
+            self._decay = self.window.lifetime_decay()
+            self._decay_error = None
+        except Exception as error:  # noqa: BLE001 - shown in the plot
+            self._decay = None
+            self._decay_error = str(error)
+        if self.canvas is None:
+            self._add_decay_plot()
+        self.draw_decay()
+
+    def _add_decay_plot(self) -> None:
+        # imported here, so Localize only loads matplotlib's Qt backend
+        # when the dialog is opened
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        from matplotlib.widgets import SpanSelector
+
+        from . import plot_style
+
+        self.plot_style = plot_style.current()
+        with self.plot_style.context():
+            self.figure = Figure(figsize=(5, 2.4), layout="constrained")
+            self.axes = self.figure.add_subplot()
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setMinimumHeight(180)
+        self.canvas.setToolTip("Drag over the decay to set the time window.")
+        self.photons_layout.insertWidget(0, self.canvas)
+        self.span = SpanSelector(
+            self.axes,
+            self.on_span_select,
+            "horizontal",
+            useblit=True,
+            props=self.plot_style.selection,
+        )
+
+    def on_span_select(self, xmin: float, xmax: float) -> None:
+        """Set the window to the range dragged over the decay."""
+        if self._decay is None or xmax <= xmin:
+            return
+        maximum = self._decay[2]
+        self._silent = True
+        try:
+            self.start_spinbox.setValue(round(xmin - maximum, 2))
+            self.length_spinbox.setValue(round(xmax - xmin, 2))
+        finally:
+            self._silent = False
+        self.on_changed()
+
+    def draw_decay(self) -> None:
+        """Draw the decay with its maximum marked and the window
+        shaded."""
+        if self.canvas is None:
+            return
+        style = self.plot_style
+        axes = self.axes
+        axes.clear()
+        with style.context():
+            if self._decay is None:
+                axes.text(
+                    0.5,
+                    0.5,
+                    (
+                        f"No decay: {self._decay_error}"
+                        if self._decay_error
+                        else "No photon-counting movie shown"
+                    ),
+                    wrap=True,
+                    transform=axes.transAxes,
+                    ha="center",
+                    va="center",
+                    color=style.theme_colors["text"],
+                )
+            else:
+                times, counts, maximum = self._decay
+                axes.plot(
+                    times,
+                    np.where(counts > 0, counts, np.nan),
+                    color=style.series_colors[0],
+                    linewidth=1.0,
+                )
+                axes.axvline(
+                    maximum,
+                    color=style.theme_colors["text"],
+                    linestyle="--",
+                    linewidth=0.8,
+                )
+                window = self.window.lifetime_window_ns()
+                if window is not None:
+                    axes.axvspan(*window, alpha=0.2, color="0.5", lw=0)
+                if np.any(counts > 0):
+                    axes.set_yscale("log")
+        style.style_figure(self.figure)
+        style.style_axes(axes)
+        style.label(axes, "Microtime (ns)", "Counts")
+        self.canvas.draw_idle()
+
+
+class BatchLocalizeDialog(lib.Dialog):
+    """Dialog for choosing the movies of a batch localization (see
+    ``Window.start_batch_localize``), the GUI counterpart of
+    ``picasso localize`` on a folder.
+
+    Each movie is localized with the current settings, so the dialog
+    has no settings of its own.
+    """
+
+    def __init__(self, window: QtWidgets.QWidget) -> None:
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Batch localize")
+        self.resize(700, 420)
+        vbox = QtWidgets.QVBoxLayout(self)
+        label = QtWidgets.QLabel(
+            "Each movie is opened, identified, fitted and saved next to"
+            " it (_locs.hdf5), as Localize (Identify & Fit) does, with the"
+            " current settings of the Parameters dialog, including the"
+            " ROI, the frame range and the drift correction. A movie"
+            " without metadata asks for it when it is opened."
+        )
+        label.setWordWrap(True)
+        vbox.addWidget(label)
+
+        hbox = QtWidgets.QHBoxLayout()
+        vbox.addLayout(hbox)
+        self.file_list = QtWidgets.QListWidget()
+        self.file_list.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.file_list.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)
+        hbox.addWidget(self.file_list)
+
+        buttons_vbox = QtWidgets.QVBoxLayout()
+        hbox.addLayout(buttons_vbox)
+        for label_text, slot in (
+            ("Add movies...", self.add_files),
+            ("Add folder...", self.add_folder),
+            ("Remove", self.remove_selected),
+            ("Clear", self.file_list.clear),
+        ):
+            button = QtWidgets.QPushButton(label_text)
+            button.setAutoDefault(False)
+            button.clicked.connect(slot)
+            buttons_vbox.addWidget(button)
+        buttons_vbox.addStretch(1)
+
+        self.count_label = QtWidgets.QLabel()
+        vbox.addWidget(self.count_label)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setText("Localize all")
+        vbox.addWidget(self.buttons)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.file_list.model().rowsInserted.connect(self._update_count)
+        self.file_list.model().rowsRemoved.connect(self._update_count)
+        self._update_count()
+
+    def _directory(self) -> str | None:
+        pwd = getattr(self.window, "pwd", None)
+        if not pwd:
+            return None
+        return pwd if os.path.isdir(pwd) else os.path.dirname(pwd)
+
+    def add_paths(self, paths: list[str]) -> None:
+        """Append ``paths`` that are not listed yet."""
+        existing = set(self.paths())
+        for path in paths:
+            path = os.path.abspath(path)
+            if path in existing:
+                continue
+            existing.add(path)
+            item = QtWidgets.QListWidgetItem(path)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.file_list.addItem(item)
+
+    def add_files(self) -> None:
+        """Add movies chosen in a file dialog."""
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self,
+            "Add movies",
+            directory=self._directory(),
+            filter=IMAGE_FILTER,
+        )
+        if paths:
+            self.window.pwd = paths[0]
+            self.add_paths(paths)
+
+    def add_folder(self) -> None:
+        """Add the movies of a folder (not its sub-folders), as
+        ``picasso localize`` finds them (see ``io.find_movies``)."""
+        directory = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Add the movies of a folder", directory=self._directory()
+        )
+        if not directory:
+            return
+        paths = io.find_movies(directory)
+        if not paths:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                f"No movies were found in {directory}.",
+            )
+            return
+        self.window.pwd = directory
+        self.add_paths(paths)
+
+    def remove_selected(self) -> None:
+        for item in self.file_list.selectedItems():
+            self.file_list.takeItem(self.file_list.row(item))
+
+    def _update_count(self) -> None:
+        n = self.file_list.count()
+        self.count_label.setText(f"{n} movie(s)")
+        self.buttons.button(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+        ).setEnabled(n > 0)
+
+    def paths(self) -> list[str]:
+        """The absolute movie paths in their order."""
+        return [
+            self.file_list.item(row).data(QtCore.Qt.ItemDataRole.UserRole)
+            for row in range(self.file_list.count())
+        ]
+
+    @staticmethod
+    def getPaths(parent: QtWidgets.QWidget) -> tuple[list[str], bool]:
+        dialog = BatchLocalizeDialog(parent)
+        result = dialog.exec()
+        return (
+            dialog.paths(),
+            result == QtWidgets.QDialog.DialogCode.Accepted,
+        )
 
 
 class ConcatenateMoviesDialog(lib.Dialog):
@@ -1767,6 +3404,293 @@ def _z_binning_widgets(
     step.valueChanged.connect(update_readout)
     update_readout()
     return z_binning
+
+
+#: The papers behind ``MagnificationFactorDialog`` (``picasso.axial_scaling``).
+MAGNIFICATION_REFERENCES = (
+    "Loginov, S.V., Boltje, D.B., Hensgens, M.N.F. et al.\n"
+    "Depth-dependent scaling of axial distances in light microscopy.\n"
+    "Optica 11, 553-568 (2024).\n\n"
+    "Lyakin, D.V., Maksimova, L.A., Sdobnov, A.Y. et al. The influence\n"
+    "of the numerical aperture of a beam probing an object on the\n"
+    "determination of the thickness of a layered object in confocal\n"
+    "microscopy. Opt. Spectrosc. 123, 487-494 (2017)"
+)
+
+MAGNIFICATION_FACTOR_TIP = (
+    "Factor used to correct for z-position aberration due to\n"
+    "refractive index mismatch, see Huang B, et al. Science. 2008.\n"
+    "'Calculate...' estimates it from the objective, the refractive\n"
+    "indices and the emission wavelength."
+)
+
+
+def _magnification_factor_widgets(
+    grid: QtWidgets.QGridLayout, row: int, parent: QtWidgets.QWidget
+) -> QtWidgets.QDoubleSpinBox:
+    """Add the magnification factor spin box of the 3D dialogs to ``grid``
+    at ``row``, with a button that calculates the factor
+    (``MagnificationFactorDialog``), and return the spin box."""
+    label = QtWidgets.QLabel("Magnification factor:")
+    label.setToolTip(MAGNIFICATION_FACTOR_TIP)
+    grid.addWidget(label, row, 0)
+    magnification_factor = QtWidgets.QDoubleSpinBox()
+    magnification_factor.setRange(0, 1e6)
+    magnification_factor.setDecimals(4)
+    magnification_factor.setValue(0.79)
+    calculate = QtWidgets.QPushButton("Calculate...")
+    calculate.setToolTip(
+        "Estimate the magnification factor from the objective, the\n"
+        "refractive indices and the emission wavelength.\n\n"
+        + MAGNIFICATION_REFERENCES
+    )
+    calculate.setAutoDefault(False)
+
+    def calculate_factor() -> None:
+        factor, accepted = MagnificationFactorDialog.getFactor(parent)
+        if accepted:
+            magnification_factor.setValue(factor)
+
+    calculate.clicked.connect(calculate_factor)
+    hbox = QtWidgets.QHBoxLayout()
+    hbox.addWidget(magnification_factor, 1)
+    hbox.addWidget(calculate)
+    grid.addLayout(hbox, row, 1)
+    return magnification_factor
+
+
+class MagnificationFactorDialog(lib.Dialog):
+    """Dialog that estimates the magnification factor of z under a
+    refractive-index mismatch from the objective, the refractive indices,
+    the emission wavelength and the depth of the focal plane (see
+    ``picasso.axial_scaling``). Its inputs are remembered in the user
+    settings when it is accepted."""
+
+    URL = docs_url(
+        "localize/3d-calibration.html#localize-magnification-factor"
+    )
+    #: User settings key (in "Localize") of the remembered inputs.
+    SETTINGS_KEY = "magnification_calculator"
+    DEFAULTS = {
+        "na": 1.49,
+        "n_immersion": 1.518,
+        "n_sample": 1.33,
+        "wavelength": 560.0,
+        "depth": 0.0,
+        "near_surface": axial_scaling.NEAR_SURFACE_MIDPOINT,
+    }
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Magnification Factor")
+        vbox = QtWidgets.QVBoxLayout(self)
+        grid = QtWidgets.QGridLayout()
+        vbox.addLayout(grid)
+
+        def add_spinbox(
+            row: int,
+            text: str,
+            tip: str,
+            range_: tuple[float, float],
+            decimals: int,
+            step: float,
+        ) -> QtWidgets.QDoubleSpinBox:
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tip)
+            grid.addWidget(label, row, 0)
+            spinbox = QtWidgets.QDoubleSpinBox()
+            spinbox.setRange(*range_)
+            spinbox.setDecimals(decimals)
+            spinbox.setSingleStep(step)
+            spinbox.setToolTip(tip)
+            grid.addWidget(spinbox, row, 1)
+            return spinbox
+
+        self.na = add_spinbox(
+            0,
+            "Numerical aperture:",
+            "Numerical aperture of the objective.",
+            (0.01, 2.0),
+            3,
+            0.01,
+        )
+        self.n_immersion = add_spinbox(
+            1,
+            "Refractive index of immersion:",
+            "Refractive index of the immersion medium of the objective,\n"
+            "e.g., 1.518 for oil, 1.0 for air.",
+            (1.0, 2.5),
+            4,
+            0.001,
+        )
+        self.n_sample = add_spinbox(
+            2,
+            "Refractive index of sample:",
+            "Refractive index of the sample, e.g., 1.33 for water.",
+            (1.0, 2.5),
+            4,
+            0.001,
+        )
+        self.wavelength = add_spinbox(
+            3,
+            "Emission wavelength (nm):",
+            "Emission wavelength of the dye (in vacuum). It sets how deep\n"
+            "the near-surface value holds.",
+            (200.0, 2000.0),
+            0,
+            10.0,
+        )
+        self.depth = add_spinbox(
+            4,
+            "Focal plane depth (nm):",
+            "How far the focus was moved into the sample from the\n"
+            "coverslip (the movement of the stage or the objective).\n"
+            "0 for imaging at the coverslip, e.g., TIRF or HILO.",
+            (0.0, 1e6),
+            0,
+            100.0,
+        )
+        near_surface_tip = (
+            "How the factor near the coverslip, where it does not depend\n"
+            "on the depth, is estimated:\n"
+            "Midpoint ray: from the ray in the middle of the axial wave\n"
+            "numbers (Lyakin et al., Opt. Spectrosc. 2017), as Loginov\n"
+            "et al. (Optica 2024) re-scale data. Much lower for objectives\n"
+            "whose numerical aperture is close to the refractive index of\n"
+            "the immersion (TIRF); does not exist when that ray is totally\n"
+            "internally reflected at the coverslip.\n"
+            "Full aperture: from constructive interference over the whole"
+            " aperture.\n\n" + MAGNIFICATION_REFERENCES
+        )
+        near_surface_label = QtWidgets.QLabel("Near-surface value:")
+        near_surface_label.setToolTip(near_surface_tip)
+        grid.addWidget(near_surface_label, 5, 0)
+        self.near_surface = QtWidgets.QComboBox()
+        self.near_surface.addItem(
+            "Midpoint ray", userData=axial_scaling.NEAR_SURFACE_MIDPOINT
+        )
+        self.near_surface.addItem(
+            "Full aperture", userData=axial_scaling.NEAR_SURFACE_FULL_APERTURE
+        )
+        self.near_surface.setToolTip(near_surface_tip)
+        grid.addWidget(self.near_surface, 5, 1)
+
+        self.result = QtWidgets.QLabel()
+        self.result.setWordWrap(True)
+        self.result.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        vbox.addWidget(self.result)
+
+        buttons_row = QtWidgets.QHBoxLayout()
+        buttons_row.addWidget(lib.HelpButton(self.URL))
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+            QtCore.Qt.Orientation.Horizontal,
+            self,
+        )
+        buttons_row.addWidget(self.buttons)
+        vbox.addLayout(buttons_row)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        self._load_settings()
+        for spinbox in (
+            self.na,
+            self.n_immersion,
+            self.n_sample,
+            self.wavelength,
+            self.depth,
+        ):
+            spinbox.valueChanged.connect(self.update_result)
+        self.near_surface.currentIndexChanged.connect(self.update_result)
+        self.update_result()
+
+    def _load_settings(self) -> None:
+        """Fill the inputs in with the remembered ones, else the defaults."""
+        stored = io.load_user_settings()["Localize"].get(self.SETTINGS_KEY)
+        values = dict(self.DEFAULTS)
+        if isinstance(stored, dict):
+            values.update(stored)
+        for name in ("na", "n_immersion", "n_sample", "wavelength", "depth"):
+            try:
+                value = float(values[name])
+            except (TypeError, ValueError):
+                value = self.DEFAULTS[name]
+            getattr(self, name).setValue(value)
+        index = self.near_surface.findData(values["near_surface"])
+        self.near_surface.setCurrentIndex(max(index, 0))
+
+    def _save_settings(self) -> None:
+        """Remember the inputs in the user settings."""
+        settings = io.load_user_settings()
+        settings["Localize"][self.SETTINGS_KEY] = {
+            "na": self.na.value(),
+            "n_immersion": self.n_immersion.value(),
+            "n_sample": self.n_sample.value(),
+            "wavelength": self.wavelength.value(),
+            "depth": self.depth.value(),
+            "near_surface": self.near_surface.currentData(),
+        }
+        io.save_user_settings(settings)
+
+    def update_result(self) -> None:
+        """Calculate the factor for the current inputs and describe it;
+        OK is disabled if it cannot be calculated."""
+        optics = {
+            "na": self.na.value(),
+            "n_immersion": self.n_immersion.value(),
+            "n_sample": self.n_sample.value(),
+            "wavelength": self.wavelength.value(),
+            "near_surface": self.near_surface.currentData(),
+        }
+        depth = self.depth.value()
+        ok = self.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        try:
+            self.factor = axial_scaling.magnification_factor(depth, **optics)
+            limit = axial_scaling.near_surface_depth(**optics)
+        except ValueError as error:
+            self.factor = None
+            self.result.setText(str(error))
+            ok.setEnabled(False)
+            return
+        ok.setEnabled(True)
+        text = f"Magnification factor: <b>{self.factor:.4f}</b><br>"
+        if math.isinf(limit):
+            text += "Equal refractive indices: z needs no correction."
+        elif depth <= limit:
+            text += (
+                "Near-surface value, the same for focal plane depths up "
+                f"to {limit:.0f} nm."
+            )
+        else:
+            near = axial_scaling.magnification_factor(0.0, **optics)
+            paraxial = optics["n_sample"] / optics["n_immersion"]
+            text += (
+                f"Depth-dependent: the near-surface value ({near:.4f}) "
+                f"holds up to {limit:.0f} nm; deeper, the factor "
+                f"approaches {paraxial:.4f}."
+            )
+        self.result.setText(text)
+
+    def accept(self) -> None:
+        """Remember the inputs, then close."""
+        self._save_settings()
+        super().accept()
+
+    @staticmethod
+    def getFactor(
+        parent: QtWidgets.QWidget | None = None,
+    ) -> tuple[float, bool]:
+        """Show the dialog and return the calculated magnification factor
+        and whether the dialog was accepted."""
+        dialog = MagnificationFactorDialog(parent)
+        result = dialog.exec()
+        accepted = result == QtWidgets.QDialog.DialogCode.Accepted
+        if not accepted or dialog.factor is None:
+            return 0.0, False
+        return dialog.factor, True
 
 
 class Calibrate3DDialog(lib.Dialog):
@@ -2208,17 +4132,9 @@ class CalibrateSplineDialog(lib.Dialog):
         grid.addWidget(self.model, 4, 1)
 
         # Magnification factor (applied to the fitted z, as in astigmatism)
-        magnification_label = QtWidgets.QLabel("Magnification factor:")
-        magnification_label.setToolTip(
-            "Factor used to correct for z-position abberation due to\n"
-            "refractive index mismatch, see Huang B, et al. Science. 2008."
+        self.magnification_factor = _magnification_factor_widgets(
+            grid, 5, self
         )
-        grid.addWidget(magnification_label, 5, 0)
-        self.magnification_factor = QtWidgets.QDoubleSpinBox()
-        self.magnification_factor.setRange(0, 1e6)
-        self.magnification_factor.setDecimals(4)
-        self.magnification_factor.setValue(0.79)
-        grid.addWidget(self.magnification_factor, 5, 1)
 
         # Optional z-bias correction (astigmatism)
         self.correct_z_bias = QtWidgets.QCheckBox(
@@ -2247,11 +4163,35 @@ class CalibrateSplineDialog(lib.Dialog):
         # How the channels are registered to the reference. Multichannel only:
         # a single-channel calibration has nothing to register.
         self.registration_label = QtWidgets.QLabel("Channel registration:")
+        self.registration_label.setToolTip(
+            "The transform model of the channel registration: one coordinate\n"
+            "transform per channel that maps a position in the reference\n"
+            "(first) channel to where the same molecule appears in that\n"
+            "channel, estimated from matching beads."
+        )
         self.registration_model = _transform_model_combo()
         self.registration_label.setVisible(multichannel)
         self.registration_model.setVisible(multichannel)
         grid.addWidget(self.registration_label, 8, 0)
         grid.addWidget(self.registration_model, 8, 1)
+
+        # Cut the beads' boxes where the spots were identified, instead of
+        # detecting the beads again
+        self.use_identified_beads = QtWidgets.QCheckBox(
+            "Use the identified spots as bead boxes"
+        )
+        self.use_identified_beads.setToolTip(
+            "Cut each bead's box where the spots shown were identified\n"
+            "(the current identification settings, ROIs and filters, e.g.\n"
+            "the PSF filter), instead of detecting the beads again with\n"
+            "the identification threshold alone.\n\n"
+            "Each bead keeps one box over the whole z-scan, taken from the\n"
+            "middle third of the scan. A PSF that lies more than half a\n"
+            "pixel off the center of its box is still moved onto the box\n"
+            "center when the calibration is built."
+        )
+        self.use_identified_beads.setChecked(False)
+        grid.addWidget(self.use_identified_beads, 9, 0, 1, 2)
 
         self.frames_per_step.valueChanged.connect(self._update_order_enabled)
         self._update_order_enabled(self.frames_per_step.value())
@@ -2278,13 +4218,14 @@ class CalibrateSplineDialog(lib.Dialog):
     def getCalibrationSpecs(
         parent: QtWidgets.QWidget | None = None,
         multichannel: bool = False,
-    ) -> tuple[float, int, str, int, str, float, bool, bool, str, bool]:
+    ) -> tuple[float, int, str, int, str, float, bool, bool, str, bool, bool]:
         """Show the dialog and return the chosen step size, number of frames
         per step, frame order, z binning, spline model, magnification factor,
         whether to correct the z bias, whether to link photons across
-        channels, the channel-registration model, and whether it was
-        accepted. ``multichannel`` shows the multichannel-only options (link
-        photons, registration model); they are hidden for a single-channel
+        channels, the channel-registration model, whether to use the
+        identified spots as the bead boxes, and whether it was accepted.
+        ``multichannel`` shows the multichannel-only options (link photons,
+        registration model); they are hidden for a single-channel
         calibration."""
         dialog = CalibrateSplineDialog(parent, multichannel=multichannel)
         result = dialog.exec()
@@ -2297,6 +4238,7 @@ class CalibrateSplineDialog(lib.Dialog):
         correct_z_bias = dialog.correct_z_bias.isChecked()
         link_photons = dialog.link_photons.isChecked()
         registration = _transform_model_of(dialog.registration_model)
+        use_identified_beads = dialog.use_identified_beads.isChecked()
         accepted = result == QtWidgets.QDialog.DialogCode.Accepted
         return (
             step,
@@ -2308,6 +4250,7 @@ class CalibrateSplineDialog(lib.Dialog):
             correct_z_bias,
             link_photons,
             registration,
+            use_identified_beads,
             accepted,
         )
 
@@ -2564,8 +4507,8 @@ class RegisterChannelsDialog(lib.Dialog):
         vbox.addWidget(
             QtWidgets.QLabel(
                 "Beads are detected in the currently loaded channels\n"
-                "(or the drawn regions), with the box size and minimum\n"
-                "net gradient set in the Parameters dialog."
+                "(or the drawn regions), with the box size, identification\n"
+                "method and threshold set in the Parameters dialog."
             )
         )
         grid = QtWidgets.QGridLayout()
@@ -2578,9 +4521,9 @@ class RegisterChannelsDialog(lib.Dialog):
         )
         self.multi_fov.setToolTip(
             "CHECK when the bead movie images a different field of view in\n"
-            "every frame, e.g. a stage scan over several positions. Beads are\n"
-            "then detected frame by frame and only ever paired within the\n"
-            "same frame.\n\n"
+            "every frame, e.g. a stage scan over several positions. Beads\n"
+            "are then detected frame by frame and only ever paired within\n"
+            "the same frame.\n\n"
             "UNCHECK for a plain bead acquisition, where the frames are\n"
             "repeats of one field and are averaged to beat down the noise."
         )
@@ -2805,9 +4748,21 @@ class ROIDialog(lib.Dialog):
         return self.window.parameters.get("Box Size", 7)
 
     def _split_fov(self) -> bool:
-        """Whether the ROIs are split-FOV channels, which get their own
-        per-region minimum net gradient column."""
+        """Whether the ROIs are split-FOV channels."""
         return bool(self.window.view.split_fov_mode)
+
+    def _region_thresholds(self) -> bool:
+        """Whether the ROIs get a per-region threshold column: the minimum
+        net gradient, or the wavelet threshold, of split-FOV channels."""
+        return self._split_fov()
+
+    def _wavelet_method(self) -> bool:
+        """Whether the regions are identified by wavelet segmentation, so
+        the threshold column holds the wavelet threshold."""
+        return (
+            self.window.parameters_dialog.identification_method()
+            == localize.IDENTIFY_METHOD_WAVELET
+        )
 
     def _commit(self, rois: list) -> None:
         """Clip ``rois`` and store them on the view, refreshing the
@@ -2820,7 +4775,10 @@ class ROIDialog(lib.Dialog):
         """Repopulate the table from the view's ROIs."""
         view = self.window.view
         mngs = self.window.region_mngs()
+        wavelets = self.window.region_wavelets()
         split_fov = self._split_fov()
+        thresholds = self._region_thresholds()
+        wavelet_method = self._wavelet_method()
         # the fit settings are per region only when the regions are fitted
         # one at a time; the joint fit uses one calibration for all of them
         per_region_fit = (
@@ -2839,9 +4797,15 @@ class ROIDialog(lib.Dialog):
             "list to analyze the whole frame."
             + (
                 " In split-FOV mode each region is a channel with its own "
-                "min. net gradient (last column); selecting a row also puts "
-                "its value on the slider in the parameters dialog."
-                if split_fov
+                + (
+                    "wavelet settings; selecting a row also puts them on "
+                    "the wavelet settings in the parameters dialog (the "
+                    "column shows the threshold)."
+                    if wavelet_method
+                    else "min. net gradient; selecting a row also puts "
+                    "its value on the slider in the parameters dialog."
+                )
+                if thresholds
                 else ""
             )
             + (
@@ -2853,25 +4817,36 @@ class ROIDialog(lib.Dialog):
             )
         )
         self.table.setColumnCount(
-            4 + (1 if split_fov else 0) + (2 if per_region_fit else 0)
+            4 + (1 if thresholds else 0) + (2 if per_region_fit else 0)
         )
         self.table.setHorizontalHeaderLabels(
             ["y_min", "x_min", "y_max", "x_max"]
-            + (["min_ng"] if split_fov else [])
+            + (
+                ["wavelet thr." if wavelet_method else "min_ng"]
+                if thresholds
+                else []
+            )
             + (["model", "PSF calib."] if per_region_fit else [])
         )
         self.table.setRowCount(len(view.rois))
         for row, ((y_min, x_min), (y_max, x_max)) in enumerate(view.rois):
             values = [y_min, x_min, y_max, x_max]
-            if split_fov:
-                values.append(mngs[row])
+            if thresholds:
+                values.append(
+                    wavelets[row].threshold if wavelet_method else mngs[row]
+                )
             for col, val in enumerate(values):
-                item = QtWidgets.QTableWidgetItem(str(int(val)))
+                # the wavelet threshold is fractional (in units of the noise)
+                if col == 4 and wavelet_method:
+                    text = f"{val:g}"
+                else:
+                    text = str(int(val))
+                item = QtWidgets.QTableWidgetItem(text)
                 item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row, col, item)
             if per_region_fit:
                 for col, (text, tip) in enumerate(
-                    _region_fit_summary(params[row]), start=5
+                    _region_fit_summary(params[row]), start=len(values)
                 ):
                     item = QtWidgets.QTableWidgetItem(text)
                     item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -2893,14 +4868,16 @@ class ROIDialog(lib.Dialog):
         thresholds) from the table, clipping overlaps."""
         if self._updating:
             return
-        split_fov = self._split_fov()
+        thresholds = self._region_thresholds()
+        wavelet_method = self._wavelet_method()
         rois = []
         mngs = []
         for row in range(self.table.rowCount()):
             try:
                 vals = [int(self.table.item(row, c).text()) for c in range(4)]
-                if split_fov:
-                    mngs.append(int(self.table.item(row, 4).text()))
+                if thresholds:
+                    text = self.table.item(row, 4).text()
+                    mngs.append(float(text) if wavelet_method else int(text))
             except (AttributeError, ValueError):
                 return  # incomplete row, wait for the user to finish
             y_min, x_min, y_max, x_max = vals
@@ -2908,8 +4885,24 @@ class ROIDialog(lib.Dialog):
         self._commit(rois)
         # clipping can drop or split rectangles, so only adopt the edited
         # thresholds when the rows still line up with the stored regions
-        if split_fov and len(mngs) == len(self.window.view.rois):
-            self.window.view.roi_mngs = mngs
+        if thresholds and len(mngs) == len(self.window.view.rois):
+            view = self.window.view
+            if wavelet_method:
+                try:
+                    view.roi_wavelets = [
+                        wavelet.WaveletParameters(
+                            threshold=value,
+                            noise=settings.noise,
+                            min_area=settings.min_area,
+                        )
+                        for settings, value in zip(
+                            self.window.region_wavelets(), mngs
+                        )
+                    ]
+                except ValueError:
+                    pass  # a negative threshold; the table is reset below
+            else:
+                view.roi_mngs = mngs
             self.window.parameters_dialog.sync_mng_to_selected_region()
             self.window.draw_frame()
         self.update_table()
@@ -2935,12 +4928,15 @@ class ROIDialog(lib.Dialog):
             reverse=True,
         )
         self.window.region_mngs()  # align the thresholds before deleting
+        self.window.region_wavelets()
         self.window.region_params()  # ... and the per-region fit settings
         for row in rows:
             if 0 <= row < len(view.rois):
                 del view.rois[row]
                 if row < len(view.roi_mngs):
                     del view.roi_mngs[row]
+                if row < len(view.roi_wavelets):
+                    del view.roi_wavelets[row]
                 if row < len(view.roi_params):
                     del view.roi_params[row]
         view.selected_roi = None
@@ -2979,7 +4975,9 @@ class CalibrateAffineDialog(lib.Dialog):
     one after another.
     """
 
-    LATERAL_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#lateral-corrections-of-x-and-y"  # noqa: E501
+    LATERAL_URL = docs_url(
+        "localize/lateral-correction.html#localize-lateral-corrections"
+    )
 
     # Emitted when "Calibrate" is pressed. Not ``accepted``: the dialog
     # stays open so the pairing can be inspected on both bead images.
@@ -3033,30 +5031,74 @@ class CalibrateAffineDialog(lib.Dialog):
         type_row.addWidget(lib.HelpButton(self.LATERAL_URL))
         vbox.addLayout(type_row)
 
+        source_row = QtWidgets.QHBoxLayout()
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItem("Fit from bead images", "fit")
+        self.source_combo.addItem("Enter matrix", "matrix")
+        self.source_combo.setToolTip(
+            "Fit the transform from two bead images, or enter one that\n"
+            "was obtained elsewhere, e.g. with another program."
+        )
+        source_row.addWidget(QtWidgets.QLabel("Source:"))
+        source_row.addWidget(self.source_combo)
+        source_row.addStretch(1)
+        vbox.addLayout(source_row)
+
+        # the widgets of "Fit from bead images"
+        self.fit_box = QtWidgets.QWidget()
+        fit_vbox = QtWidgets.QVBoxLayout(self.fit_box)
+        fit_vbox.setContentsMargins(0, 0, 0, 0)
         model_row = QtWidgets.QHBoxLayout()
         self.model_combo = _transform_model_combo()
         model_row.addWidget(QtWidgets.QLabel("Transform model:"))
         model_row.addWidget(self.model_combo)
         model_row.addStretch(1)
-        vbox.addLayout(model_row)
-
-        grid = QtWidgets.QGridLayout()
-
-        rows = [
-            (self._browse_reference, self._show_reference),
-            (self._browse_target, self._show_target),
-            (self._browse_calibration, None),
-        ]
+        fit_vbox.addLayout(model_row)
+        fit_grid = QtWidgets.QGridLayout()
         self.reference_edit = QtWidgets.QLineEdit()
         self.target_edit = QtWidgets.QLineEdit()
-        self.calibration_edit = QtWidgets.QLineEdit()
-        edits = [
-            self.reference_edit,
-            self.target_edit,
-            self.calibration_edit,
-        ]
         self.reference_label = QtWidgets.QLabel()
         self.target_label = QtWidgets.QLabel()
+        image_rows = [
+            (
+                self.reference_label,
+                self.reference_edit,
+                self._browse_reference,
+                self._show_reference,
+            ),
+            (
+                self.target_label,
+                self.target_edit,
+                self._browse_target,
+                self._show_target,
+            ),
+        ]
+        for row_idx, (label, edit, browse, show) in enumerate(image_rows):
+            edit.setReadOnly(True)
+            edit.setMinimumWidth(400)
+            browse_button = QtWidgets.QPushButton("Browse")
+            browse_button.clicked.connect(browse)
+            show_button = QtWidgets.QPushButton("Show")
+            show_button.setToolTip(
+                "Load this image in the main window and open the"
+                " parameters dialog to tune the identification"
+                " parameters (box size, min. net gradient) with a"
+                " live preview."
+            )
+            show_button.clicked.connect(show)
+            fit_grid.addWidget(label, row_idx, 0)
+            fit_grid.addWidget(edit, row_idx, 1)
+            fit_grid.addWidget(browse_button, row_idx, 2)
+            fit_grid.addWidget(show_button, row_idx, 3)
+        fit_vbox.addLayout(fit_grid)
+        vbox.addWidget(self.fit_box)
+
+        # the widgets of "Enter matrix"
+        self.matrix_box = self._build_matrix_box()
+        vbox.addWidget(self.matrix_box)
+
+        grid = QtWidgets.QGridLayout()
+        self.calibration_edit = QtWidgets.QLineEdit()
         calibration_label = QtWidgets.QLabel("Calibration:")
         calibration_tooltip = (
             "Where the transform is stored. Select an existing calibration\n"
@@ -3066,37 +5108,22 @@ class CalibrateAffineDialog(lib.Dialog):
         )
         calibration_label.setToolTip(calibration_tooltip)
         self.calibration_edit.setToolTip(calibration_tooltip)
-        labels = [self.reference_label, self.target_label, calibration_label]
-        for row_idx, ((slot, show_slot), edit, label) in enumerate(
-            zip(rows, edits, labels)
-        ):
-            edit.setReadOnly(True)
-            edit.setMinimumWidth(400)
-            button = QtWidgets.QPushButton("Browse")
-            button.clicked.connect(slot)
-            grid.addWidget(label, row_idx, 0)
-            grid.addWidget(edit, row_idx, 1)
-            grid.addWidget(button, row_idx, 2)
-            if show_slot is not None:
-                show_button = QtWidgets.QPushButton("Show")
-                show_button.setToolTip(
-                    "Load this image in the main window and open the"
-                    " parameters dialog to tune the identification"
-                    " parameters (box size, min. net gradient) with a"
-                    " live preview."
-                )
-                show_button.clicked.connect(show_slot)
-                grid.addWidget(show_button, row_idx, 3)
-            else:
-                new_button = QtWidgets.QPushButton("New")
-                new_button.setToolTip(
-                    "Create a new standalone lateral calibration file\n"
-                    "(.yaml), holding only lateral corrections. Use it when\n"
-                    "there is no 3D calibration to append to, e.g. a\n"
-                    "chromatic correction for 2D data."
-                )
-                new_button.clicked.connect(self._new_calibration)
-                grid.addWidget(new_button, row_idx, 3)
+        self.calibration_edit.setReadOnly(True)
+        self.calibration_edit.setMinimumWidth(400)
+        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button.clicked.connect(self._browse_calibration)
+        new_button = QtWidgets.QPushButton("New")
+        new_button.setToolTip(
+            "Create a new standalone lateral calibration file\n"
+            "(.yaml), holding only lateral corrections. Use it when\n"
+            "there is no 3D calibration to append to, e.g. a\n"
+            "chromatic correction for 2D data."
+        )
+        new_button.clicked.connect(self._new_calibration)
+        grid.addWidget(calibration_label, 0, 0)
+        grid.addWidget(self.calibration_edit, 0, 1)
+        grid.addWidget(browse_button, 0, 2)
+        grid.addWidget(new_button, 0, 3)
         self._update_labels()
         vbox.addLayout(grid)
 
@@ -3119,15 +5146,188 @@ class CalibrateAffineDialog(lib.Dialog):
             "Calibrate",
             QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole,
         )
-        self.calibrate_button.setToolTip(
-            "Fit the transform and append it to the calibration file.\n"
-            "The dialog stays open so the bead pairing can be inspected\n"
-            "on both images with 'Show'."
-        )
+        # text and tooltip follow the source, see _update_source
         self.calibrate_button.setDefault(True)
         self.calibrate_button.clicked.connect(self.calibrate_requested.emit)
         vbox.addWidget(self.buttons)
         self.buttons.rejected.connect(self.reject)
+        self.source_combo.currentIndexChanged.connect(self._update_source)
+        self.type_combo.currentIndexChanged.connect(
+            self._update_matrix_preview
+        )
+        self._update_source()
+
+    # (label, data) of the matrix conventions, Picasso's own first
+    MATRIX_UNITS = (("nm", "nm"), ("camera pixels", "px"))
+    MATRIX_DIRECTIONS = (
+        ("target \u2192 reference", "target_to_reference"),
+        ("reference \u2192 target", "reference_to_target"),
+    )
+    MATRIX_LAYOUTS = (
+        ("column vectors: [x' y' 1]\u1d40 = M [x y 1]\u1d40", "column"),
+        ("row vectors: [x' y' 1] = [x y 1] M", "row"),
+    )
+
+    def _build_matrix_box(self) -> QtWidgets.QWidget:
+        """The widgets for entering a transform as a matrix, with a live
+        readout of what it does once converted to Picasso's convention."""
+        box = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.matrix_edit = QtWidgets.QPlainTextEdit("1 0 0\n0 1 0\n0 0 1")
+        self.matrix_edit.setFont(
+            QtGui.QFontDatabase.systemFont(
+                QtGui.QFontDatabase.SystemFont.FixedFont
+            )
+        )
+        line = self.matrix_edit.fontMetrics().lineSpacing()
+        self.matrix_edit.setFixedHeight(5 * line)
+        self.matrix_edit.setToolTip(
+            "An affine (2 x 3 or 3 x 3) or a projective transform (3 x 3).\n"
+            "Rows are separated by line breaks or ';', values by spaces,\n"
+            "commas or tabs; brackets are ignored, so a matrix copied from\n"
+            "MATLAB, Python or a text file can be pasted as it is."
+        )
+        form.addRow("Matrix:", self.matrix_edit)
+
+        def combo(items, tooltip):
+            widget = QtWidgets.QComboBox()
+            for label, data in items:
+                widget.addItem(label, data)
+            widget.setToolTip(tooltip)
+            widget.currentIndexChanged.connect(self._update_matrix_preview)
+            return widget
+
+        self.matrix_unit_combo = combo(
+            self.MATRIX_UNITS,
+            "The unit of the coordinates the matrix maps. Only the\n"
+            "translation depends on it.",
+        )
+        form.addRow("Unit:", self.matrix_unit_combo)
+        self.matrix_direction_combo = combo(
+            self.MATRIX_DIRECTIONS,
+            "Which way the matrix maps. Picasso maps the image to be\n"
+            "corrected (target) into the reference; a matrix that maps\n"
+            "the reference into the target is inverted.",
+        )
+        form.addRow("Direction:", self.matrix_direction_combo)
+        self.matrix_layout_combo = combo(
+            self.MATRIX_LAYOUTS,
+            "Column vectors: the convention of Picasso, NumPy and OpenCV.\n"
+            "Row vectors: the convention of MATLAB's affine2d and\n"
+            "projective2d (property T); the matrix is transposed.",
+        )
+        form.addRow("Layout:", self.matrix_layout_combo)
+        self.first_pixel_spin = QtWidgets.QDoubleSpinBox()
+        self.first_pixel_spin.setRange(-10.0, 10.0)
+        self.first_pixel_spin.setSingleStep(0.5)
+        self.first_pixel_spin.setDecimals(2)
+        self.first_pixel_spin.setSuffix(" px")
+        self.first_pixel_spin.setToolTip(
+            "The coordinate of the center of the first pixel in the\n"
+            "program the matrix comes from: 0 in Picasso and Python,\n"
+            "1 in MATLAB's image coordinates, 0.5 where the corner of the\n"
+            "image is the origin."
+        )
+        self.first_pixel_spin.valueChanged.connect(self._update_matrix_preview)
+        form.addRow("First pixel center:", self.first_pixel_spin)
+        self.matrix_pixelsize_spin = QtWidgets.QDoubleSpinBox()
+        self.matrix_pixelsize_spin.setRange(0.01, 1e6)
+        self.matrix_pixelsize_spin.setDecimals(2)
+        self.matrix_pixelsize_spin.setSuffix(" nm")
+        self.matrix_pixelsize_spin.setValue(_default_pixelsize(self.window))
+        self.matrix_pixelsize_spin.setToolTip(
+            "Camera pixel size, recorded in the calibration. Used to\n"
+            "convert a matrix in camera pixels or a first pixel center\n"
+            "other than 0 to nm."
+        )
+        self.matrix_pixelsize_spin.valueChanged.connect(
+            self._update_matrix_preview
+        )
+        form.addRow("Camera pixel size:", self.matrix_pixelsize_spin)
+        self.matrix_preview = QtWidgets.QLabel()
+        self.matrix_preview.setWordWrap(True)
+        self.matrix_preview.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        form.addRow("In Picasso:", self.matrix_preview)
+        self.matrix_edit.textChanged.connect(self._update_matrix_preview)
+        return box
+
+    @property
+    def source(self) -> str:
+        """``"fit"`` (from bead images) or ``"matrix"`` (entered)."""
+        return self.source_combo.currentData()
+
+    @property
+    def matrix_text(self) -> str:
+        return self.matrix_edit.toPlainText()
+
+    def matrix_kwargs(self) -> dict:
+        """How the entered matrix is to be read, as the keyword arguments
+        of ``localize.lateral_transform_from_matrix``."""
+        return {
+            "unit": self.matrix_unit_combo.currentData(),
+            "direction": self.matrix_direction_combo.currentData(),
+            "layout": self.matrix_layout_combo.currentData(),
+            "first_pixel_center": self.first_pixel_spin.value(),
+            "pixelsize": self.matrix_pixelsize_spin.value(),
+        }
+
+    def _update_source(self) -> None:
+        """Show only the widgets of the selected source."""
+        matrix = self.source == "matrix"
+        self.fit_box.setVisible(not matrix)
+        self.matrix_box.setVisible(matrix)
+        if matrix:
+            self.calibrate_button.setText("Save")
+            self.calibrate_button.setToolTip(
+                "Convert the matrix and append it to the calibration file."
+            )
+            self._update_matrix_preview()
+        else:
+            self.calibrate_button.setText("Calibrate")
+            self.calibrate_button.setToolTip(
+                "Fit the transform and append it to the calibration file.\n"
+                "The dialog stays open so the bead pairing can be inspected\n"
+                "on both images with 'Show'."
+            )
+        self.adjustSize()
+
+    def _update_matrix_preview(self) -> None:
+        """Describe the entered matrix as Picasso will apply it, or say why
+        it cannot be used."""
+        if self.source != "matrix":
+            return
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                calibration = localize.lateral_transform_from_matrix(
+                    self.matrix_text,
+                    calibration={},
+                    transform_type=self.transform_type,
+                    **self.matrix_kwargs(),
+                )
+        except ValueError as e:
+            self.matrix_preview.setText(str(e))
+            self.matrix_preview.setStyleSheet("color: #d62728;")
+            self.calibrate_button.setEnabled(False)
+            return
+        (entry,) = lib.lateral_transforms(calibration)
+        d = entry["Decomposition"]
+        text = (
+            f"{entry['Transform']['model']}, rotation "
+            f"{d['rotation_deg']:.4f}\u00b0, scale x {d['scale_x']:.5f} / "
+            f"y {d['scale_y']:.5f}, shear {d['shear_deg']:.4f}\u00b0, "
+            f"shift x {d['tx_nm']:.1f} / y {d['ty_nm']:.1f} nm"
+        )
+        if d.get("mirror"):
+            text += f", mirrored (flip {d['flip_axis']})"
+        if caught:
+            text += "\n" + str(caught[0].message)
+        self.matrix_preview.setText(text)
+        self.matrix_preview.setStyleSheet("color: #d62728;" if caught else "")
+        self.calibrate_button.setEnabled(True)
 
     @property
     def transform_type(self) -> str:
@@ -3260,7 +5460,7 @@ class ParametersDialog(lib.Dialog):
         Combo box for selecting the camera.
     cam_combos : CamSettingComboBoxDict
         Combo boxes for selecting channels.
-    convergence_criterion : QtWidgets.QDoubleSpinBox
+    convergence_criterion : ToleranceSpinBox
         Spin box for setting the convergence criterion. Only used for
         MLE fitting.
     emission_combos : EmissionSettingComboBoxDict
@@ -3294,6 +5494,9 @@ class ParametersDialog(lib.Dialog):
     max_it : QtWidgets.QSpinBox
         Spin box for selecting the max. number of iterations. Only used
         for MLE fitting.
+    mng_estimate_button : QtWidgets.QPushButton
+        Button that estimates the minimum net gradient from the movie
+        and puts it on ``mng_spinbox``.
     mng_min_spinbox : QtWidgets.QSpinBox
         Spin box for selecting the minimum net gradient (lower bound).
     mng_max_spinbox : QtWidgets.QSpinBox
@@ -3315,10 +5518,6 @@ class ParametersDialog(lib.Dialog):
         Sub-dialog (lazily created) for managing several ROIs in a table.
     sensitivity : QtWidgets.QDoubleSpinBox
         Spin box for setting camera sensitivity.
-    qe : QtWidgets.QDoubleSpinBox
-        Spin box for setting camera quantum efficiency (QE). **Note**:
-        QE value is not used in the analysis, only present for
-        backward compatibility.
     quality_check : QtWidgets.QCheckBox
         Checkbox for enabling/disabling quality check (mean bright time,
         drift and NeNA estimation).
@@ -3330,12 +5529,37 @@ class ParametersDialog(lib.Dialog):
         The main window of the application.
     """
 
-    CALIB_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#d-calibration"  # noqa: E501
-    GAUSSIAN_FILTER_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#gaussian-filter"  # noqa: E501
-    IDENT_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#identification-and-fitting-of-single-molecule-spots"  # noqa: E501
-    ROI_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#regions-of-interest-rois"  # noqa: E501
-    SPLINE_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#experimental-psf-cubic-spline-fitting"  # noqa: E501
-    TEMPORAL_MEDIAN_URL = "https://picassosr.readthedocs.io/en/latest/localize.html#temporal-median-filter"  # noqa: E501
+    CALIB_URL = docs_url(
+        "localize/3d-calibration.html#localize-3d-calibration"
+    )
+    GAUSSIAN_FILTER_URL = docs_url(
+        "localize/identification.html#localize-gaussian-filter"
+    )
+    PSF_FILTER_URL = docs_url(
+        "localize/identification.html#localize-psf-filter"
+    )
+    EDGE_SPOTS_URL = docs_url(
+        "localize/identification.html#localize-edge-spots"
+    )
+    IDENT_URL = docs_url(
+        "localize/identification.html#localize-identification"
+    )
+    WAVELET_URL = docs_url("localize/identification.html#localize-wavelet")
+    ROI_URL = docs_url("localize/identification.html#localize-rois")
+    SPLINE_URL = docs_url("localize/spline.html#localize-spline")
+    VECTORFIT_URL = docs_url("localize/vectorfit.html#localize-vectorfit")
+    #: Choices of the VectorFit Aberrations drop-down; the second one sets
+    #: "Estimate aberrations".
+    VECTORFIT_ABERRATION_MODES = (
+        "Define aberrations manually",
+        "Estimate field-dependent aberrations",
+    )
+    MULTI_EMITTER_URL = docs_url(
+        "localize/multi-emitter.html#localize-multi-emitter"
+    )
+    TEMPORAL_MEDIAN_URL = docs_url(
+        "localize/identification.html#localize-temporal-median-filter"
+    )
 
     def __init__(  # noqa: C901
         self, parent: QtWidgets.QMainWindow | None = None
@@ -3369,10 +5593,21 @@ class ParametersDialog(lib.Dialog):
         # further below
         self.z_groupbox = None
         self.spline_groupbox = None
+        self.vectorfit_groupbox = None
         self.channel_registration_groupbox = None
+        self.multi_emitter_groupbox = None
+        # the identification settings the multi-emitter fit does not use;
+        # set up further below
+        self.identification_settings = None
         # last resolved fit code, so the convergence defaults are only
         # reapplied when the method actually changes
         self._last_fit_code = None
+        # "Use GPU" as last set for VectorFit and for the other fit models
+        # (see _gpu_group); VectorFit's defaults to on, the others' to off
+        self._gpu_choice = {"vectorfit": True, "other": False}
+        # set while _update_gpu_checkbox changes the checkbox, which is
+        # not a choice to remember
+        self._updating_gpu_checkbox = False
         # guards the two-way binding between the min. net gradient slider and
         # the selected split-FOV region (see sync_mng_to_selected_region)
         self._syncing_mng = False
@@ -3391,37 +5626,98 @@ class ParametersDialog(lib.Dialog):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.addWidget(self.scroll_area)
 
-        identification_groupbox = QtWidgets.QGroupBox("Identification")
+        identification_groupbox = lib.CollapsibleGroupBox("Identification")
         vbox.addWidget(identification_groupbox)
-        identification_grid = QtWidgets.QGridLayout(identification_groupbox)
+        identification_grid = QtWidgets.QGridLayout(
+            identification_groupbox.content
+        )
+        # The box, the method and the filters, which the multi-emitter fit
+        # does not use: one widget, so that they hide together.
+        self.identification_settings = QtWidgets.QWidget()
+        settings_grid = QtWidgets.QGridLayout(self.identification_settings)
+        settings_grid.setContentsMargins(0, 0, 0, 0)
+        identification_grid.addWidget(self.identification_settings, 0, 0, 1, 3)
+        # Every row of the group has its label in column 0, its control
+        # in column 1 and its help button, if any, in column 2. The method
+        # settings and the filters are grids of their own, aligned with
+        # this one (see _align_identification_columns).
+        self._identification_grids = [identification_grid, settings_grid]
+        self._identification_labels = []
 
         # Box Size
-        first_row = QtWidgets.QHBoxLayout()
-        identification_grid.addLayout(first_row, 0, 0, 1, 2)
-        first_row.addWidget(lib.HelpButton(self.IDENT_URL))
         boxsize_label = QtWidgets.QLabel("Box side length:")
         boxsize_label.setToolTip(
             "Box size in camera pixels for identification."
         )
-        first_row.addWidget(boxsize_label)
         self.box_spinbox = OddSpinBox()
         self.box_spinbox.setKeyboardTracking(False)
         self.box_spinbox.setValue(DEFAULT_PARAMETERS["Box Size"])
         self.box_spinbox.valueChanged.connect(self.on_box_changed)
-        first_row.addWidget(self.box_spinbox)
+        settings_grid.addWidget(boxsize_label, 0, 0)
+        settings_grid.addWidget(self.box_spinbox, 0, 1)
+        settings_grid.addWidget(lib.HelpButton(self.IDENT_URL), 0, 2)
+        self._identification_labels.append(boxsize_label)
+
+        # identification method: net gradient or wavelet segmentation
+        method_tip = (
+            "How spots are found.\n\n"
+            "Net gradient: local maxima whose net gradient (a measure of\n"
+            "brightness) exceeds a threshold.\n\n"
+            "B-spline wavelet: segmentation of the second plane of the a\n"
+            "trous B-spline wavelet transform at a threshold in units of the\n"
+            "noise, with a watershed that splits overlapping spots (Izeddin\n"
+            "et al., Opt. Express, 2012). The threshold does not depend on\n"
+            "the camera gain or the dye brightness, so one value serves all\n"
+            "channels. Its localizations have no net gradient."
+        )
+        method_label = QtWidgets.QLabel("Method:")
+        method_label.setToolTip(method_tip)
+        self.identification_method_combo = QtWidgets.QComboBox()
+        for label in IDENTIFICATION_METHODS:
+            self.identification_method_combo.addItem(label)
+        self.identification_method_combo.setToolTip(method_tip)
+        self.identification_method_combo.currentIndexChanged.connect(
+            self.on_identification_method_changed
+        )
+        settings_grid.addWidget(method_label, 1, 0)
+        settings_grid.addWidget(self.identification_method_combo, 1, 1)
+        self._identification_labels.append(method_label)
+
+        # the net gradient settings, shown for that method only
+        self.mng_widget = QtWidgets.QWidget()
+        mng_grid = QtWidgets.QGridLayout(self.mng_widget)
+        mng_grid.setContentsMargins(0, 0, 0, 0)
+        settings_grid.addWidget(self.mng_widget, 2, 0, 1, 3)
+        self._identification_grids.append(mng_grid)
 
         # Min. Net Gradient
         mng_label = QtWidgets.QLabel("Min. net gradient:")
         mng_label.setToolTip(
             "Threshold (related to brightness) for spot identification."
         )
-        identification_grid.addWidget(mng_label, 1, 0)
+        mng_grid.addWidget(mng_label, 0, 0)
+        self._identification_labels.append(mng_label)
         self.mng_spinbox = QtWidgets.QSpinBox()
         self.mng_spinbox.setRange(0, int(1e9))
         self.mng_spinbox.setValue(DEFAULT_PARAMETERS["Min. Net Gradient"])
         self.mng_spinbox.setKeyboardTracking(False)
         self.mng_spinbox.valueChanged.connect(self.on_mng_spinbox_changed)
-        identification_grid.addWidget(self.mng_spinbox, 1, 1)
+        mng_row = QtWidgets.QHBoxLayout()
+        mng_row.addWidget(self.mng_spinbox, 1)
+        # see localize.estimate_min_net_gradient
+        self.mng_estimate_button = QtWidgets.QPushButton("Estimate")
+        self.mng_estimate_button.setToolTip(
+            "Estimate the min. net gradient from the background of the\n"
+            "movie: the local maxima of 40 frames are identified with a\n"
+            "min. net gradient of -3000, and the threshold is set 5 widths\n"
+            "above the peak their net gradients form without a spot.\n\n"
+            "Searches what the identification searches: the filtered\n"
+            "movie, the ROIs (in split-FOV mode the selected region, or\n"
+            "every region when none is selected) and the frame range."
+        )
+        self.mng_estimate_button.clicked.connect(self.on_estimate_mng_clicked)
+        mng_row.addWidget(self.mng_estimate_button)
+        mng_grid.addLayout(mng_row, 0, 1)
 
         # Slider
         self.mng_slider = QtWidgets.QSlider()
@@ -3439,10 +5735,10 @@ class ParametersDialog(lib.Dialog):
         self.mng_slider.setSingleStep(1)
         self.mng_slider.setPageStep(20)
         self.mng_slider.valueChanged.connect(self.on_mng_slider_changed)
-        identification_grid.addWidget(self.mng_slider, 2, 0, 1, 2)
+        mng_grid.addWidget(self.mng_slider, 1, 0, 1, 2)
 
         hbox = QtWidgets.QHBoxLayout()
-        identification_grid.addLayout(hbox, 3, 0, 1, 2)
+        mng_grid.addLayout(hbox, 2, 0, 1, 2)
 
         # Min SpinBox
         self.mng_min_spinbox = QtWidgets.QSpinBox()
@@ -3468,9 +5764,132 @@ class ParametersDialog(lib.Dialog):
         self.mng_max_spinbox.valueChanged.connect(self.on_mng_max_changed)
         hbox.addWidget(self.mng_max_spinbox)
 
-        # temporal median background subtraction (identification only)
-        tm_row = QtWidgets.QHBoxLayout()
-        tm_row.addWidget(lib.HelpButton(self.TEMPORAL_MEDIAN_URL))
+        # the wavelet settings, shown for that method only
+        self.wavelet_widget = QtWidgets.QWidget()
+        wavelet_grid = QtWidgets.QGridLayout(self.wavelet_widget)
+        wavelet_grid.setContentsMargins(0, 0, 0, 0)
+        settings_grid.addWidget(self.wavelet_widget, 3, 0, 1, 3)
+        self._identification_grids.append(wavelet_grid)
+        threshold_tip = (
+            "Threshold on the second wavelet plane, in units of the\n"
+            "standard deviation of the noise. Izeddin et al. use 0.5 to 2\n"
+            "and 0.5 for their figures, which is the default. Higher values\n"
+            "find fewer, brighter spots.\n\n"
+            "The standard deviation of a frame includes its spots, so it\n"
+            "overestimates the noise, which the low default relies on. In\n"
+            "sparse frames, and with the first wavelet plane estimate,\n"
+            "values around 1 keep noise from being identified as spots.\n"
+            "Check with 'Preview'."
+        )
+        threshold_label = QtWidgets.QLabel("Wavelet threshold:")
+        threshold_label.setToolTip(threshold_tip)
+        wavelet_grid.addWidget(threshold_label, 0, 0)
+        self._identification_labels.append(threshold_label)
+        self.wavelet_threshold_spinbox = QtWidgets.QDoubleSpinBox()
+        self.wavelet_threshold_spinbox.setRange(0.0, 100.0)
+        self.wavelet_threshold_spinbox.setDecimals(3)
+        self.wavelet_threshold_spinbox.setSingleStep(0.05)
+        self.wavelet_threshold_spinbox.setSuffix(" x noise")
+        self.wavelet_threshold_spinbox.setValue(
+            DEFAULT_PARAMETERS["Wavelet Threshold"]
+        )
+        self.wavelet_threshold_spinbox.setKeyboardTracking(False)
+        self.wavelet_threshold_spinbox.setToolTip(threshold_tip)
+        self.wavelet_threshold_spinbox.valueChanged.connect(
+            self.on_wavelet_changed
+        )
+        wavelet_grid.addWidget(self.wavelet_threshold_spinbox, 0, 1)
+        # documents the wavelet identification only, so it is part of (and
+        # shown with) its settings, at the right edge of the dialog
+        self.wavelet_help_button = lib.HelpButton(self.WAVELET_URL)
+        wavelet_grid.addWidget(
+            self.wavelet_help_button,
+            0,
+            2,
+            QtCore.Qt.AlignmentFlag.AlignRight,
+        )
+        noise_tip = (
+            "How the noise is estimated in each frame.\n\n"
+            "Image std: the standard deviation of the frame, a good\n"
+            "estimate when spots are sparse (used by Izeddin et al.).\n\n"
+            "First wavelet plane: the median absolute deviation (MAD) of the\n"
+            "finest wavelet plane, robust to dense spots and to an uneven\n"
+            "background."
+        )
+        noise_label = QtWidgets.QLabel("Noise estimate:")
+        noise_label.setToolTip(noise_tip)
+        wavelet_grid.addWidget(noise_label, 1, 0)
+        self._identification_labels.append(noise_label)
+        self.wavelet_noise_combo = QtWidgets.QComboBox()
+        for label in WAVELET_NOISE_ESTIMATES:
+            self.wavelet_noise_combo.addItem(label)
+        self.wavelet_noise_combo.setToolTip(noise_tip)
+        self.wavelet_noise_combo.currentIndexChanged.connect(
+            self.on_wavelet_changed
+        )
+        wavelet_grid.addWidget(self.wavelet_noise_combo, 1, 1)
+        area_tip = (
+            "Regions of the thresholded wavelet plane with fewer pixels are\n"
+            "discarded as noise (4 in Izeddin et al.)."
+        )
+        area_label = QtWidgets.QLabel("Min. region area:")
+        area_label.setToolTip(area_tip)
+        wavelet_grid.addWidget(area_label, 2, 0)
+        self._identification_labels.append(area_label)
+        self.wavelet_min_area_spinbox = QtWidgets.QSpinBox()
+        self.wavelet_min_area_spinbox.setRange(1, 100)
+        self.wavelet_min_area_spinbox.setSuffix(" px")
+        self.wavelet_min_area_spinbox.setValue(
+            DEFAULT_PARAMETERS["Wavelet Min. Area"]
+        )
+        self.wavelet_min_area_spinbox.setKeyboardTracking(False)
+        self.wavelet_min_area_spinbox.setToolTip(area_tip)
+        self.wavelet_min_area_spinbox.valueChanged.connect(
+            self.on_wavelet_changed
+        )
+        wavelet_grid.addWidget(self.wavelet_min_area_spinbox, 2, 1)
+        self.wavelet_widget.setVisible(False)
+
+        # spots whose box reaches past the frame edge
+        self.edge_spots_checkbox = QtWidgets.QCheckBox(
+            "Identify spots at the frame edge"
+        )
+        self.edge_spots_checkbox.setToolTip(
+            "Also identify spots closer to the edge of the frame than half\n"
+            "a box. Their box is shifted inward until it lies in the frame,\n"
+            "so the spot is fitted off-center, with the pixels it has.\n\n"
+            "The Gaussian fits fit all of them. The spline fits fit those\n"
+            "as far as the calibration reaches beyond the box (calibrate\n"
+            "with a larger box than you fit with). Phasor and Vectorfit\n"
+            "need the spot centered and leave them out.\n\n"
+            "Uncheck to identify only spots whose whole box lies inside\n"
+            "the frame."
+        )
+        self.edge_spots_checkbox.setChecked(DEFAULT_PARAMETERS["Edge Spots"])
+        self.edge_spots_checkbox.stateChanged.connect(
+            self.on_edge_spots_changed
+        )
+        settings_grid.addWidget(self.edge_spots_checkbox, 4, 0, 1, 2)
+        settings_grid.addWidget(lib.HelpButton(self.EDGE_SPOTS_URL), 4, 2)
+
+        # The filters of the frames the spots are searched in, in the
+        # order they are applied. They do not change what is fitted, which
+        # the note at the bottom says, and the header lists the ones that
+        # are on while the section is collapsed (see
+        # _update_filters_summary).
+        self.filters_groupbox = lib.CollapsibleGroupBox(
+            "Filters (identification only)"
+        )
+        self.filters_groupbox.toggle_button.setToolTip(
+            "Filters applied to the frames before spots are identified,\n"
+            "in the order listed. Show or hide them."
+        )
+        settings_grid.addWidget(self.filters_groupbox, 5, 0, 1, 3)
+        filters_grid = QtWidgets.QGridLayout(self.filters_groupbox.content)
+        filters_grid.setContentsMargins(0, 0, 0, 0)
+        self._identification_grids.append(filters_grid)
+
+        # temporal median background subtraction
         self.temporal_median_checkbox = QtWidgets.QCheckBox(
             "Temporal median filter"
         )
@@ -3480,9 +5899,10 @@ class ParametersDialog(lib.Dialog):
             "static structures.\n\n"
             "Only the identification uses the filtered frames: fitting, spot\n"
             "cutting and photon conversion always use the raw movie.\n\n"
-            "Net gradient values change when this is on, so re-tune 'Min.\n"
-            "net gradient' with 'Preview' enabled after switching it on or"
-            "off.\n\nNot applied to bead stacks (3D / spline calibration)."
+            "Net gradient values change when this is on, so re-tune the\n"
+            "identification threshold with 'Preview' enabled after switching\n"
+            "it on or off.\n\nNot applied to bead stacks (3D / spline "
+            "calibration)."
         )
         self.temporal_median_checkbox.setTristate(False)
         self.temporal_median_checkbox.setChecked(False)
@@ -3493,7 +5913,6 @@ class ParametersDialog(lib.Dialog):
         self.temporal_median_checkbox.stateChanged.connect(
             self.on_temporal_median_changed
         )
-        tm_row.addWidget(self.temporal_median_checkbox)
         self.temporal_median_spinbox = QtWidgets.QSpinBox()
         self.temporal_median_spinbox.setRange(3, 100_000)
         self.temporal_median_spinbox.setSingleStep(10)
@@ -3506,14 +5925,13 @@ class ParametersDialog(lib.Dialog):
             "Number of frames in the temporal window used for the median."
         )
         self.temporal_median_spinbox.valueChanged.connect(self.on_box_changed)
-        tm_row.addWidget(self.temporal_median_spinbox)
-        tm_row.addStretch(1)
-        identification_grid.addLayout(tm_row, 4, 0, 1, 2)
+        self.temporal_median_spinbox.setSuffix(" frames")
+        filters_grid.addWidget(self.temporal_median_checkbox, 0, 0)
+        filters_grid.addWidget(self.temporal_median_spinbox, 0, 1)
+        filters_grid.addWidget(lib.HelpButton(self.TEMPORAL_MEDIAN_URL), 0, 2)
 
-        # spatial Gaussian smoothing (identification only). Sits right below
-        # the temporal median filter, in the order the two are applied.
-        gauss_row = QtWidgets.QHBoxLayout()
-        gauss_row.addWidget(lib.HelpButton(self.GAUSSIAN_FILTER_URL))
+        # spatial Gaussian smoothing; its label is indented to start where
+        # the texts of the checkboxes above and below do
         gaussian_tip = (
             "Smooth every frame with a Gaussian of this standard deviation\n"
             "(in camera pixels) before spot identification. 0 turns the\n"
@@ -3524,13 +5942,12 @@ class ParametersDialog(lib.Dialog):
             "Only the identification uses the smoothed frames: fitting, spot\n"
             "cutting and photon conversion always use the raw movie, so\n"
             "photon counts and localization precisions are unaffected.\n\n"
-            "Smoothing requires re-tuning of 'Min. net gradient' with\n"
-            "'Preview' enabled after changing this value.\n\n"
+            "Smoothing requires re-tuning of the identification threshold\n"
+            "with 'Preview' enabled after changing this value.\n\n"
             "Note: large values merge neighboring spots into one."
         )
         gaussian_label = QtWidgets.QLabel("Gaussian filter sigma:")
         gaussian_label.setToolTip(gaussian_tip)
-        gauss_row.addWidget(gaussian_label)
         self.gaussian_filter_spinbox = QtWidgets.QDoubleSpinBox()
         self.gaussian_filter_spinbox.setRange(0.0, 10.0)
         self.gaussian_filter_spinbox.setDecimals(2)
@@ -3546,11 +5963,49 @@ class ParametersDialog(lib.Dialog):
         self.gaussian_filter_spinbox.valueChanged.connect(
             self.on_gaussian_filter_changed
         )
-        gauss_row.addWidget(self.gaussian_filter_spinbox)
-        gauss_row.addStretch(1)
-        identification_grid.addLayout(gauss_row, 5, 0, 1, 2)
+        style = self.style()
+        gaussian_label.setIndent(
+            style.pixelMetric(QtWidgets.QStyle.PixelMetric.PM_IndicatorWidth)
+            + style.pixelMetric(
+                QtWidgets.QStyle.PixelMetric.PM_CheckBoxLabelSpacing
+            )
+        )
+        filters_grid.addWidget(gaussian_label, 1, 0)
+        filters_grid.addWidget(self.gaussian_filter_spinbox, 1, 1)
+        filters_grid.addWidget(lib.HelpButton(self.GAUSSIAN_FILTER_URL), 1, 2)
 
-        # preview identifications + cross-channel link color overlay
+        # matched filter with the loaded spline calibration's PSF
+        self.psf_filter_checkbox = QtWidgets.QCheckBox(
+            "PSF filter (spline calibration)"
+        )
+        self.psf_filter_checkbox.setToolTip(PSF_FILTER_TOOLTIP)
+        self.psf_filter_checkbox.setEnabled(False)
+        self.psf_filter_checkbox.stateChanged.connect(
+            self.on_psf_filter_changed
+        )
+        filters_grid.addWidget(self.psf_filter_checkbox, 2, 0, 1, 2)
+        filters_grid.addWidget(lib.HelpButton(self.PSF_FILTER_URL), 2, 2)
+
+        filters_note = QtWidgets.QLabel(
+            "Only the spot search uses the filtered frames: the fit always "
+            "uses the raw movie."
+        )
+        filters_note.setWordWrap(True)
+        filters_note.setForegroundRole(
+            QtGui.QPalette.ColorRole.PlaceholderText
+        )
+        filters_grid.addWidget(filters_note, 3, 0, 1, 3)
+        for signal in (
+            self.temporal_median_checkbox.stateChanged,
+            self.temporal_median_spinbox.valueChanged,
+            self.gaussian_filter_spinbox.valueChanged,
+            self.psf_filter_checkbox.stateChanged,
+        ):
+            signal.connect(self._update_filters_summary)
+        self._update_filters_summary()
+
+        # preview identifications + cross-channel link color overlay, at
+        # the bottom of the group, below all that they show
         preview_row = QtWidgets.QHBoxLayout()
         self.preview_checkbox = QtWidgets.QCheckBox("Preview")
         self.preview_checkbox.setToolTip(
@@ -3561,12 +6016,13 @@ class ParametersDialog(lib.Dialog):
         preview_row.addWidget(self.preview_checkbox)
         self.link_colors_checkbox = QtWidgets.QCheckBox("Link colors")
         self.link_colors_checkbox.setToolTip(
-            "Color-code the identification boxes by their cross-channel link.\n\n"
-            "Spots paired across channels share a color; unmatched spots are\n"
-            "gray. Pairing uses the loaded multichannel / split-FOV spline\n"
-            "calibration's inter-channel transform. With no calibration\n"
-            "loaded, the transform is estimated from the identifications "
-            "themselves."
+            "Color-code the identification boxes by their cross-channel\n"
+            "link.\n\n"
+            "Spots paired across channels share a color; unmatched spots\n"
+            "are gray. Pairing uses the loaded multichannel / split-FOV\n"
+            "spline calibration's inter-channel transform. With no\n"
+            "calibration loaded, the transform is estimated from the\n"
+            "identifications themselves."
         )
         self.link_colors_checkbox.setTristate(False)
         self.link_colors_checkbox.stateChanged.connect(
@@ -3578,7 +6034,6 @@ class ParametersDialog(lib.Dialog):
         self.link_colors_checkbox.hide()
         preview_row.addWidget(self.link_colors_checkbox)
         preview_row.addStretch(1)
-        identification_grid.addLayout(preview_row, 6, 0)
 
         # Multichannel: identify each channel on its own, or on the channels
         # added together. A row of its own, like the 'Fit' mode below, so
@@ -3615,7 +6070,8 @@ class ParametersDialog(lib.Dialog):
             "identification filters, the same whichever channel is shown;\n"
             "the channels keep their own for identifying them separately.\n"
             "The minimum net gradient has to be re-tuned for the sum: it is\n"
-            "in photons and over all channels."
+            "in photons and over all channels (the wavelet threshold is\n"
+            "relative to the noise of the sum)."
         )
         self.identify_mode_label.setToolTip(identify_mode_tip)
         self.identify_mode_combo = QtWidgets.QComboBox()
@@ -3630,8 +6086,9 @@ class ParametersDialog(lib.Dialog):
         self.identify_mode_combo.currentIndexChanged.connect(
             self.on_identify_mode_changed
         )
-        identification_grid.addWidget(self.identify_mode_label, 7, 0)
-        identification_grid.addWidget(self.identify_mode_combo, 7, 1)
+        identification_grid.addWidget(self.identify_mode_label, 1, 0)
+        identification_grid.addWidget(self.identify_mode_combo, 1, 1)
+        self._identification_labels.append(self.identify_mode_label)
         for widget in (self.identify_mode_label, self.identify_mode_combo):
             _retain_size_when_hidden(widget)
             widget.hide()
@@ -3646,28 +6103,28 @@ class ParametersDialog(lib.Dialog):
             "(y_min, x_min, y_max, x_max, in camera pixels) can be edited\n"
             "directly here. Leave empty to analyze the whole frame."
         )
-        roi_label_layout = QtWidgets.QHBoxLayout()
-        roi_label_layout.addWidget(lib.HelpButton(self.ROI_URL))
-        roi_label_layout.addWidget(label)
-        roi_label_layout.addStretch(1)
+        identification_grid.addWidget(label, 2, 0)
+        self._identification_labels.append(label)
         # Split-FOV: treat the drawn ROIs as separate channels of one movie.
         self.split_fov_checkbox = QtWidgets.QCheckBox("Regions = channels")
         self.split_fov_checkbox.setToolTip(
-            "Split-FOV mode: treat the drawn ROIs as separate channels imaged\n"
-            "side-by-side on one camera (spectral / biplane split\n"
+            "Split-FOV mode: treat the drawn ROIs as separate channels\n"
+            "imaged side-by-side on one camera (spectral / biplane split\n"
             "optics). The first region is the reference channel and all\n"
-            "regions are kept the same size: drag once to set the size, click\n"
-            "to drop more regions, drag a region (or use the arrow keys) to\n"
-            "fine-tune its registration. 'Calibrate spline PSF' and the\n"
-            "spline fit then use these regions as channels of this movie.\n\n"
-            "Each region also carries its own min. net gradient, since the\n"
-            "channels need not share a brightness scale: select a region\n"
-            "and the slider above tunes that region alone."
+            "regions are kept the same size: drag once to set the size,\n"
+            "click to drop more regions, drag a region (or use the arrow\n"
+            "keys) to fine-tune its registration. 'Calibrate spline PSF'\n"
+            "and the spline fit then use these regions as channels of\n"
+            "this movie.\n\n"
+            "Each region also carries its own min. net gradient (or wavelet\n"
+            "settings), since the channels need not share a brightness scale\n"
+            "or noise: select a region and the identification settings above\n"
+            "tune that region alone."
         )
         self.split_fov_checkbox.setTristate(False)
         self.split_fov_checkbox.stateChanged.connect(self.on_split_fov_changed)
-        roi_label_layout.addWidget(self.split_fov_checkbox)
-        identification_grid.addLayout(roi_label_layout, 8, 0)
+        # below the ROIs, which it turns into channels
+        identification_grid.addWidget(self.split_fov_checkbox, 3, 1)
 
         self._updating_roi_field = False
         self.roi_dialog = None
@@ -3685,7 +6142,8 @@ class ParametersDialog(lib.Dialog):
         self.roi_edit_button = QtWidgets.QPushButton("Edit ROIs...")
         self.roi_edit_button.clicked.connect(self.on_edit_rois)
         roi_layout.addWidget(self.roi_edit_button)
-        identification_grid.addLayout(roi_layout, 8, 1)
+        identification_grid.addLayout(roi_layout, 2, 1)
+        identification_grid.addWidget(lib.HelpButton(self.ROI_URL), 2, 2)
 
         # min/max frames
         label = QtWidgets.QLabel("Frames (min,max):")
@@ -3695,7 +6153,8 @@ class ParametersDialog(lib.Dialog):
             "Several disjoint segments can be given as min,max pairs\n"
             "separated by semicolons, e.g. '1,100; 200,300'."
         )
-        identification_grid.addWidget(label, 9, 0)
+        identification_grid.addWidget(label, 4, 0)
+        self._identification_labels.append(label)
         self.frames_edit = QtWidgets.QLineEdit()
         # one or more "min,max" pairs separated by semicolons, with
         # optional surrounding whitespace
@@ -3706,29 +6165,32 @@ class ParametersDialog(lib.Dialog):
         self.frames_edit.setValidator(validator)
         self.frames_edit.editingFinished.connect(self.on_frames_edit_finished)
         self.frames_edit.textChanged.connect(self.on_frames_edit_changed)
-        identification_grid.addWidget(self.frames_edit, 9, 1)
+        identification_grid.addWidget(self.frames_edit, 4, 1)
+
+        identification_grid.addLayout(preview_row, 5, 0, 1, 3)
+        self._align_identification_columns()
 
         # Multichannel: optionally use the same key settings for every channel.
         # Shown only when more than one channel is loaded (see the Window's
         # _populate_channel_combo). Checking a box makes that group shared, so
         # switching channels no longer overwrites it.
-        self.link_groupbox = QtWidgets.QGroupBox(
+        self.link_groupbox = lib.CollapsibleGroupBox(
             "Same settings across channels"
         )
         vbox.addWidget(self.link_groupbox)
-        link_layout = QtWidgets.QHBoxLayout(self.link_groupbox)
+        link_layout = QtWidgets.QHBoxLayout(self.link_groupbox.content)
         self.link_box_checkbox = QtWidgets.QCheckBox("Box size")
         self.link_box_checkbox.setToolTip(
             "Use the same box size for every channel."
         )
-        self.link_mng_checkbox = QtWidgets.QCheckBox("Min. net gradient")
-        self.link_mng_checkbox.setToolTip(
-            "Use the same minimum net gradient for every channel."
-        )
+        # named after the settings of the selected identification method,
+        # see _update_method_widgets; it links the method itself, too
+        self.link_mng_checkbox = QtWidgets.QCheckBox()
+        self._update_link_threshold_checkbox()
         self.link_camera_checkbox = QtWidgets.QCheckBox("Camera settings")
         self.link_camera_checkbox.setToolTip(
             "Use the same camera and photon-conversion settings (camera,\n"
-            "baseline, EM gain, sensitivity, QE, pixel size) for every "
+            "baseline, EM gain, sensitivity, pixel size) for every "
             "channel."
         )
         self.link_calib_checkbox = QtWidgets.QCheckBox("PSF calibration")
@@ -3752,19 +6214,22 @@ class ParametersDialog(lib.Dialog):
         # Camera:
         if "Cameras" in CONFIG:
             # Experiment settings
-            exp_groupbox = QtWidgets.QGroupBox("Experiment Settings")
+            exp_groupbox = lib.CollapsibleGroupBox("Experiment Settings")
             vbox.addWidget(exp_groupbox)
-            exp_grid = QtWidgets.QGridLayout(exp_groupbox)
+            exp_grid = QtWidgets.QGridLayout(exp_groupbox.content)
             exp_grid.addWidget(QtWidgets.QLabel("Camera:"), 0, 0)
             self.camera = QtWidgets.QComboBox()
             exp_grid.addWidget(self.camera, 0, 1)
             cameras = sorted(list(CONFIG["Cameras"].keys()))
             if "CameraPriority" in CONFIG:
-                cam_prio_list = CONFIG["CameraPriority"]
+                # only configured cameras: a listed one missing from
+                # "Cameras" has no settings to show
+                cam_prio_list = [
+                    cam for cam in CONFIG["CameraPriority"] if cam in cameras
+                ]
                 # remove the prio cameras from the sorted list
                 for cam in cam_prio_list:
-                    if cam in cameras:
-                        cameras.remove(cam)
+                    cameras.remove(cam)
                 cameras = cam_prio_list + cameras
             self.camera.addItems(cameras)
             self.camera.currentIndexChanged.connect(self.on_camera_changed)
@@ -3811,26 +6276,21 @@ class ParametersDialog(lib.Dialog):
                         self.cam_combos[cam][-1].currentIndexChanged.connect(
                             self.update_sensitivity
                         )
-                if "Quantum Efficiency" in cam_config:
-                    try:
-                        qes = cam_config["Quantum Efficiency"].keys()
-                    except AttributeError:
-                        pass
-                    else:
-                        row_count = cam_grid.rowCount()
-                        cam_grid.addWidget(
-                            QtWidgets.QLabel("Emission Wavelength:"),
-                            row_count,
-                            0,
-                        )
-                        emission_combo = QtWidgets.QComboBox()
-                        cam_grid.addWidget(emission_combo, row_count, 1)
-                        wavelengths = sorted([str(_) for _ in qes])
-                        emission_combo.addItems(wavelengths)
-                        emission_combo.currentIndexChanged.connect(
-                            self.on_emission_changed
-                        )
-                        self.emission_combos[cam] = emission_combo
+                wavelengths = _camera_wavelengths(cam, cam_config)
+                if wavelengths:
+                    row_count = cam_grid.rowCount()
+                    cam_grid.addWidget(
+                        QtWidgets.QLabel("Emission Wavelength:"),
+                        row_count,
+                        0,
+                    )
+                    emission_combo = QtWidgets.QComboBox()
+                    cam_grid.addWidget(emission_combo, row_count, 1)
+                    emission_combo.addItems(wavelengths)
+                    emission_combo.currentIndexChanged.connect(
+                        self.on_emission_changed
+                    )
+                    self.emission_combos[cam] = emission_combo
                 spacer = QtWidgets.QWidget()
                 spacer.setSizePolicy(
                     QtWidgets.QSizePolicy.Policy.Preferred,
@@ -3839,9 +6299,9 @@ class ParametersDialog(lib.Dialog):
                 cam_grid.addWidget(spacer, cam_grid.rowCount(), 0)
 
         # Photon conversion
-        photon_groupbox = QtWidgets.QGroupBox("Photon Conversion")
+        photon_groupbox = lib.CollapsibleGroupBox("Photon Conversion")
         vbox.addWidget(photon_groupbox)
-        photon_grid = QtWidgets.QGridLayout(photon_groupbox)
+        photon_grid = QtWidgets.QGridLayout(photon_groupbox.content)
 
         # EM Gain
         em_label = QtWidgets.QLabel("EM gain:")
@@ -3883,36 +6343,24 @@ class ParametersDialog(lib.Dialog):
         self.sensitivity.setSingleStep(0.01)
         photon_grid.addWidget(self.sensitivity, 2, 1)
 
-        # QE
-        qe_label = QtWidgets.QLabel("Quantum efficiency:")
-        qe_label.setToolTip(
-            "To be deprecated in v1.0; not used in the analysis."
-        )
-        photon_grid.addWidget(qe_label, 3, 0)
-        self.qe = QtWidgets.QDoubleSpinBox()
-        self.qe.setRange(0, 1)
-        self.qe.setValue(1)
-        self.qe.setDecimals(2)
-        self.qe.setSingleStep(0.1)
-        photon_grid.addWidget(self.qe, 3, 1)
-
         # Camera pixel size
         px_label = QtWidgets.QLabel("Pixel size (nm):")
         px_label.setToolTip(
             "Effective camera pixel size in nm (after magnification)."
         )
-        photon_grid.addWidget(px_label, 4, 0)
-        self.pixelsize = QtWidgets.QSpinBox()
-        self.pixelsize.setRange(0, 10000)
+        photon_grid.addWidget(px_label, 3, 0)
+        self.pixelsize = QtWidgets.QDoubleSpinBox()
+        self.pixelsize.setRange(0.01, 10000)
+        self.pixelsize.setDecimals(2)
         self.pixelsize.setValue(130)
         self.pixelsize.setSingleStep(1)
         self.pixelsize.valueChanged.connect(self.on_pixelsize_changed)
-        photon_grid.addWidget(self.pixelsize, 4, 1)
+        photon_grid.addWidget(self.pixelsize, 3, 1)
 
         # sCMOS per-pixel camera calibration
         camera_calib_label = QtWidgets.QLabel("sCMOS noise maps:")
         camera_calib_label.setToolTip(CAMERA_CALIB_TOOLTIP)
-        photon_grid.addWidget(camera_calib_label, 5, 0)
+        photon_grid.addWidget(camera_calib_label, 4, 0)
         self.camera_calib_label = QtWidgets.QLabel(
             "-- no calibration loaded --"
         )
@@ -3920,7 +6368,7 @@ class ParametersDialog(lib.Dialog):
         self.camera_calib_label.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignCenter
         )
-        photon_grid.addWidget(self.camera_calib_label, 5, 1)
+        photon_grid.addWidget(self.camera_calib_label, 4, 1)
         # The buttons sit in the value column only, under the path label, and
         # take their natural width - spanning both columns made two small
         # buttons as wide as the whole group box.
@@ -3936,21 +6384,30 @@ class ParametersDialog(lib.Dialog):
             lambda: self.update_camera_calib(None)
         )
         camera_calib_buttons.addWidget(clear_camera_calib_button)
-        photon_grid.addLayout(camera_calib_buttons, 6, 1)
+        photon_grid.addLayout(camera_calib_buttons, 5, 1)
 
         # Fit Settings
-        fit_groupbox = QtWidgets.QGroupBox("Fit Settings")
+        fit_groupbox = lib.CollapsibleGroupBox("Fit Settings")
         vbox.addWidget(fit_groupbox)
-        fit_grid = QtWidgets.QGridLayout(fit_groupbox)
+        fit_grid = QtWidgets.QGridLayout(fit_groupbox.content)
 
         model_label = QtWidgets.QLabel("Model:")
-        model_label.setToolTip(MODEL_TOOLTIP)
+        model_label.setToolTip(model_tooltip())
         fit_grid.addWidget(model_label, 1, 0)
         self.fit_model = QtWidgets.QComboBox()
-        self.fit_model.addItems(list(FIT_MODELS.keys()))
+        self.fit_model.addItems(offered_fit_models())
         self.fit_model.setCurrentIndex(0)
-        self.fit_model.setToolTip(MODEL_TOOLTIP)
-        fit_grid.addWidget(self.fit_model, 1, 1)
+        self.fit_model.setToolTip(model_tooltip())
+        # the help button opens the selected model's documentation
+        self.fit_model_help = lib.HelpButton(self.fit_model_docs_url())
+        self.fit_model_help.setToolTip(
+            "Open the documentation of the selected model"
+        )
+        model_row = QtWidgets.QHBoxLayout()
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.addWidget(self.fit_model, 1)
+        model_row.addWidget(self.fit_model_help)
+        fit_grid.addLayout(model_row, 1, 1)
 
         self.optimizer_label = QtWidgets.QLabel("Optimizer:")
         self.optimizer_label.setToolTip(OPTIMIZER_TOOLTIP)
@@ -3974,13 +6431,11 @@ class ParametersDialog(lib.Dialog):
             " its own magnitude."
         )
         mle_grid.addWidget(cc_label, 0, 0)
-        self.convergence_criterion = QtWidgets.QDoubleSpinBox()
-        # Never 0: fit requires a positive tolerance, and below ~1e-6 the
-        # test is answering noise in the chi-square rather than convergence.
-        self.convergence_criterion.setRange(1e-6, 1e6)
-        self.convergence_criterion.setDecimals(6)
+        self.convergence_criterion = ToleranceSpinBox()
+        # Never 0: fit requires a positive tolerance. The minimum depends on
+        # the method, see _CONVERGENCE_MINIMUM.
+        self.convergence_criterion.setRange(_CONVERGENCE_MINIMUM, 1e6)
         self.convergence_criterion.setValue(0.001)
-        self.convergence_criterion.setSingleStep(0.0001)
         mle_grid.addWidget(self.convergence_criterion, 0, 1)
         mi_label = QtWidgets.QLabel("Max. iterations:")
         mi_label.setToolTip("Maximum number of iterations per spot.")
@@ -4002,17 +6457,11 @@ class ParametersDialog(lib.Dialog):
         # GPU, so the checkbox applies to both optimizers and sits below
         # the optimizer parameter stack.
         self.gpu_checkbox = QtWidgets.QCheckBox("Use GPU")
-        self.gpu_checkbox.setToolTip(
-            "Perform fitting on a CUDA-capable GPU.\n\n"
-            "The algorithm is a port of Gpufit; the kernels are compiled "
-            "at run time by Numba.\n\n"
-            "Przybylski, A., Thiel, B., Keller-Findeisen, J. et al. "
-            "Gpufit: An open-source toolkit for GPU-accelerated curve "
-            "fitting. Sci Rep 7, 15722 (2017). "
-        )
+        self.gpu_checkbox.setToolTip(GPU_TOOLTIP)
         self.gpu_checkbox.setTristate(False)
         self.gpu_checkbox.setDisabled(True)
         self.gpu_checkbox.stateChanged.connect(self.on_gpu_fitting_changed)
+        self.gpu_checkbox.toggled.connect(self._remember_gpu_choice)
 
         if not CUDA_AVAILABLE:
             self.gpu_checkbox.hide()
@@ -4046,18 +6495,212 @@ class ParametersDialog(lib.Dialog):
         # model.
         self.on_fit_model_changed()
 
+        # Overlapping emitters; shown while that fit model is selected
+        self.multi_emitter_groupbox = me_groupbox = lib.CollapsibleGroupBox(
+            "Overlapping emitters"
+        )
+        me_groupbox.setToolTip(
+            "Fits all emitters of a frame at once: in cycles, peaks are\n"
+            "found where the fit leaves photons unexplained, fitted with\n"
+            "every other emitter in place, and subtracted. Of two emitters\n"
+            "closer than 1 PSF sigma, only the brighter is kept.\n\n"
+            "Babcock, H., Sigal, Y. M. & Zhuang, X. A high-density 3D\n"
+            "localization algorithm for stochastic optical reconstruction\n"
+            "microscopy. Optical Nanoscopy 1, 6 (2012), ported from its\n"
+            "implementation in storm-analysis (Zhuang Lab).\n\n"
+            "The spline PSF: Babcock, H. P. & Zhuang, X. Analyzing single\n"
+            "molecule localization microscopy data using cubic splines.\n"
+            "Sci. Rep., 2017, implemented from the paper."
+        )
+        vbox.addWidget(me_groupbox)
+        me_grid = QtWidgets.QGridLayout(me_groupbox.content)
+        me_grid.addWidget(lib.HelpButton(self.MULTI_EMITTER_URL), 0, 2)
+        psf_model_label = QtWidgets.QLabel("PSF model:")
+        psf_model_tip = (
+            "The PSF of each emitter:\n"
+            "Fixed sigma: a Gaussian with the same sigma for every\n"
+            "emitter, the PSF sigma below. Resolves close pairs best.\n"
+            "Fitted sigma: one sigma per emitter, the same in x and y,\n"
+            "e.g., for emitters not all in focus.\n"
+            "Fitted sx and sy: a sigma in x and one in y per emitter, for\n"
+            "astigmatic 3D data; z is read from them with the 3D\n"
+            "calibration loaded under '3D via Astigmatism'.\n"
+            "A fitted sigma starts at, and stays within 0.5 to 5 times,\n"
+            "the PSF sigma below. A free sigma can take a close pair for\n"
+            "one wide emitter.\n"
+            "Experimental PSF (cubic spline): the PSF of the spline\n"
+            "calibration loaded under 'Experimental PSF (spline)', which\n"
+            "gives z directly for a 3D calibration (Babcock & Zhuang,\n"
+            "Sci. Rep. 2017)."
+        )
+        psf_model_label.setToolTip(psf_model_tip)
+        me_grid.addWidget(psf_model_label, 0, 0)
+        self.psf_model_combo = QtWidgets.QComboBox()
+        self.psf_model_combo.addItems(list(MULTI_EMITTER_PSF_MODELS))
+        self.psf_model_combo.setToolTip(psf_model_tip)
+        self.psf_model_combo.currentIndexChanged.connect(
+            self.on_psf_model_changed
+        )
+        me_grid.addWidget(self.psf_model_combo, 0, 1)
+        snr_label = QtWidgets.QLabel("SNR threshold:")
+        snr_tip = (
+            "Peaks are found where the fit's residual, smoothed with the\n"
+            "PSF, exceeds this many times its noise, and an emitter is\n"
+            "kept only if its significance exceeds it too. The noise is\n"
+            "that of photon counting; EMCCD data are noisier by the excess\n"
+            "noise factor, so raise it for them."
+        )
+        snr_label.setToolTip(snr_tip)
+        me_grid.addWidget(snr_label, 1, 0)
+        self.snr_threshold_spinbox = QtWidgets.QDoubleSpinBox()
+        self.snr_threshold_spinbox.setRange(0.5, 1000.0)
+        self.snr_threshold_spinbox.setDecimals(1)
+        self.snr_threshold_spinbox.setSingleStep(0.5)
+        self.snr_threshold_spinbox.setValue(residualfit.THRESHOLD)
+        # the preview fits once the value is typed, not per keystroke
+        self.snr_threshold_spinbox.setKeyboardTracking(False)
+        self.snr_threshold_spinbox.setToolTip(snr_tip)
+        self.snr_threshold_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.snr_threshold_spinbox, 1, 1)
+        self.psf_sigma_label = sigma_label = QtWidgets.QLabel(
+            "PSF sigma (nm):"
+        )
+        sigma_tip = (
+            "Standard deviation of the PSF: fixed in the fit, or the start\n"
+            "of a fitted one; peaks are found with it. Estimated from the\n"
+            "movie unless unticked: the median sigma of isolated emitters\n"
+            "fitted with a free sigma. The last estimate is shown and used\n"
+            "by the preview."
+        )
+        sigma_label.setToolTip(sigma_tip)
+        me_grid.addWidget(sigma_label, 2, 0)
+        self.psf_sigma_spinbox = QtWidgets.QDoubleSpinBox()
+        self.psf_sigma_spinbox.setRange(10.0, 2000.0)
+        self.psf_sigma_spinbox.setDecimals(1)
+        # 0.9 camera pixels of 130 nm
+        self.psf_sigma_spinbox.setValue(117.0)
+        self.psf_sigma_spinbox.setKeyboardTracking(False)
+        self.psf_sigma_spinbox.setToolTip(sigma_tip)
+        self.psf_sigma_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.psf_sigma_spinbox, 2, 1)
+        self.psf_sigma_estimate_checkbox = QtWidgets.QCheckBox("Estimate")
+        self.psf_sigma_estimate_checkbox.setToolTip(sigma_tip)
+        self.psf_sigma_estimate_checkbox.setChecked(True)
+        self.psf_sigma_estimate_checkbox.stateChanged.connect(
+            self.on_psf_sigma_estimate_changed
+        )
+        me_grid.addWidget(self.psf_sigma_estimate_checkbox, 2, 2)
+        cycles_label = QtWidgets.QLabel("Max. cycles:")
+        cycles_tip = (
+            "Most cycles of finding, fitting and subtracting per frame."
+        )
+        cycles_label.setToolTip(cycles_tip)
+        me_grid.addWidget(cycles_label, 3, 0)
+        self.max_cycles_spinbox = QtWidgets.QSpinBox()
+        self.max_cycles_spinbox.setRange(1, 1000)
+        self.max_cycles_spinbox.setValue(residualfit.N_CYCLES)
+        self.max_cycles_spinbox.setToolTip(cycles_tip)
+        self.max_cycles_spinbox.setKeyboardTracking(False)
+        self.max_cycles_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.max_cycles_spinbox, 3, 1)
+        radius_label = QtWidgets.QLabel("Peak search radius:")
+        radius_tip = (
+            "Radius (camera pixels) within which a new peak must be the\n"
+            "maximum of the residual."
+        )
+        radius_label.setToolTip(radius_tip)
+        me_grid.addWidget(radius_label, 4, 0)
+        self.peak_radius_spinbox = QtWidgets.QDoubleSpinBox()
+        self.peak_radius_spinbox.setRange(1.0, 50.0)
+        self.peak_radius_spinbox.setDecimals(1)
+        self.peak_radius_spinbox.setValue(residualfit.PEAK_RADIUS)
+        self.peak_radius_spinbox.setKeyboardTracking(False)
+        self.peak_radius_spinbox.setToolTip(radius_tip)
+        self.peak_radius_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.peak_radius_spinbox, 4, 1)
+        background_label = QtWidgets.QLabel("Background filter sigma:")
+        background_tip = (
+            "Sigma (camera pixels) of the Gaussian low pass that estimates\n"
+            "the background from the frame minus the fit."
+        )
+        background_label.setToolTip(background_tip)
+        me_grid.addWidget(background_label, 5, 0)
+        self.background_sigma_spinbox = QtWidgets.QDoubleSpinBox()
+        self.background_sigma_spinbox.setRange(1.0, 100.0)
+        self.background_sigma_spinbox.setDecimals(1)
+        self.background_sigma_spinbox.setValue(residualfit.BACKGROUND_SIGMA)
+        self.background_sigma_spinbox.setKeyboardTracking(False)
+        self.background_sigma_spinbox.setToolTip(background_tip)
+        self.background_sigma_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.background_sigma_spinbox, 5, 1)
+        self.peak_search_z_label = QtWidgets.QLabel("Peak search z (nm):")
+        search_z_tip = (
+            "z at which the spline PSF filters the residual to find peaks,\n"
+            "separated by commas; a new emitter starts at the z where it\n"
+            "is brightest. More than one helps only for PSFs that change\n"
+            "shape with z beyond a blur, e.g., the double helix."
+        )
+        self.peak_search_z_label.setToolTip(search_z_tip)
+        me_grid.addWidget(self.peak_search_z_label, 6, 0)
+        self.peak_search_z_edit = QtWidgets.QLineEdit("0")
+        # numbers separated by commas, with optional whitespace
+        number = r"\s*-?\d+(\.\d*)?\s*"
+        self.peak_search_z_edit.setValidator(
+            QtGui.QRegularExpressionValidator(
+                QtCore.QRegularExpression(f"{number}(,{number})*")
+            )
+        )
+        self.peak_search_z_edit.setToolTip(search_z_tip)
+        self.peak_search_z_edit.editingFinished.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.peak_search_z_edit, 6, 1)
+        self.fit_region_label = QtWidgets.QLabel("Fit region:")
+        fit_region_tip = (
+            "Side length of the disc each emitter is fitted in, cropped\n"
+            "from the spline calibration as the box of the single-emitter\n"
+            "fit is: at most the calibration box less 2. Auto takes it\n"
+            "from the calibration's PSF sigma: 8 sigma, 12 sigma for a 3D\n"
+            "calibration."
+        )
+        self.fit_region_label.setToolTip(fit_region_tip)
+        me_grid.addWidget(self.fit_region_label, 7, 0)
+        self.fit_region_spinbox = QtWidgets.QSpinBox()
+        # 2 reads as "Auto"; a region has at least 3 pixels
+        self.fit_region_spinbox.setRange(2, 99)
+        self.fit_region_spinbox.setSuffix(" px")
+        self.fit_region_spinbox.setSpecialValueText("Auto")
+        self.fit_region_spinbox.setValue(2)
+        self.fit_region_spinbox.setKeyboardTracking(False)
+        self.fit_region_spinbox.setToolTip(fit_region_tip)
+        self.fit_region_spinbox.valueChanged.connect(
+            self.on_multi_emitter_changed
+        )
+        me_grid.addWidget(self.fit_region_spinbox, 7, 1)
+        self.on_psf_sigma_estimate_changed()
+
         # 3D via astigmatism (Gaussian models); shown for non-spline fits
-        self.z_groupbox = z_groupbox = QtWidgets.QGroupBox(
+        self.z_groupbox = z_groupbox = lib.CollapsibleGroupBox(
             "3D via Astigmatism"
         )
         vbox.addWidget(z_groupbox)
 
-        z_grid = QtWidgets.QGridLayout(z_groupbox)
+        z_grid = QtWidgets.QGridLayout(z_groupbox.content)
         load_z_calib = QtWidgets.QPushButton("Load calibration")
         load_z_calib.setToolTip(
             "Load a 3D calibration file (.yaml).\n"
             "Please visit the documentation:\n"
-            "https://picassosr.readthedocs.io/en/latest/\n"
+            f"{docs_url()}\n"
             "for instructions on how to obtain it."
         )
         load_z_calib.setAutoDefault(False)
@@ -4073,17 +6716,9 @@ class ParametersDialog(lib.Dialog):
             QtWidgets.QSizePolicy.Policy.Fixed,
         )
         z_grid.addWidget(self.z_calib_label, 0, 0)
-        magnification_label = QtWidgets.QLabel("Magnification factor:")
-        magnification_label.setToolTip(
-            "Factor used to correct for z-position abberation due to\n"
-            "refractive index mismatch, see Huang B, et al. Science. 2008."
+        self.magnification_factor = _magnification_factor_widgets(
+            z_grid, 1, self
         )
-        z_grid.addWidget(magnification_label, 1, 0)
-        self.magnification_factor = QtWidgets.QDoubleSpinBox()
-        self.magnification_factor.setRange(0, 1e6)
-        self.magnification_factor.setDecimals(4)
-        self.magnification_factor.setValue(0.79)
-        z_grid.addWidget(self.magnification_factor, 1, 1)
 
         # The astigmatism z fit runs on whichever device the fit box's
         # 'Use GPU' checkbox selects
@@ -4097,7 +6732,7 @@ class ParametersDialog(lib.Dialog):
         # is chosen. Always available: the fit runs on the CPU
         # (picasso.fitting.splinefit) and, with a CUDA GPU, on the GPU
         # (picasso.fitting.splinefit_cuda).
-        self.spline_groupbox = spline_groupbox = QtWidgets.QGroupBox(
+        self.spline_groupbox = spline_groupbox = lib.CollapsibleGroupBox(
             "Experimental PSF (spline)"
         )
         spline_groupbox.setToolTip(
@@ -4123,12 +6758,12 @@ class ParametersDialog(lib.Dialog):
             "https://doi.org/10.1038/s41467-022-30719-4"
         )
         vbox.addWidget(spline_groupbox)
-        spline_grid = QtWidgets.QGridLayout(spline_groupbox)
+        spline_grid = QtWidgets.QGridLayout(spline_groupbox.content)
         load_spline_calib = QtWidgets.QPushButton("Load calibration")
         load_spline_calib.setToolTip(
             "Load a cubic-spline PSF calibration (.hdf5), built via\n"
-            "3D > Calibrate spline PSF. Used by the 'Experimental PSF\n"
-            "(cubic spline)' fit model."
+            "Calibration > Calibrate spline PSF. Used by the\n"
+            "'Experimental PSF (cubic spline)' fit model."
         )
         load_spline_calib.setAutoDefault(False)
         load_spline_calib.clicked.connect(self.load_spline_calib)
@@ -4155,18 +6790,286 @@ class ParametersDialog(lib.Dialog):
         self.link_photons_checkbox.hide()  # shown for 2-6 channel calibs
         spline_grid.addWidget(self.link_photons_checkbox, 1, 0, 1, 3)
 
+        # Vectorial PSF (VectorFit). The PSF is computed from the optics
+        # set here, so no calibration is loaded; the pixel size comes from
+        # the camera settings above.
+        self.vectorfit_groupbox = vectorfit_groupbox = lib.CollapsibleGroupBox(
+            "Vectorial PSF (VectorFit)"
+        )
+        vectorfit_groupbox.setToolTip(
+            "Optics of the vectorial PSF model fitted by VectorFit.\n"
+            "Runs on the CPU, or on the GPU with Use GPU; requires the\n"
+            "optional VectorFit library (pip install picassosr[vectorfit],\n"
+            "or picassosr[vectorfit-gpu] for the GPU, which needs CUDA 12).\n"
+            "Supported box sizes are\n"
+            f"{vectorfit.supported_boxes_text()}."
+        )
+        vbox.addWidget(vectorfit_groupbox)
+        vectorfit_grid = QtWidgets.QGridLayout(vectorfit_groupbox.content)
+        defaults = vectorfit.DEFAULT_PARAMETERS
+        self.vectorfit_model = QtWidgets.QComboBox()
+        self.vectorfit_model.addItems(["2D", "3D"])
+        self.vectorfit_model.setCurrentText(defaults["Fit model"])
+        self.vectorfit_model.setToolTip(
+            "2D fits x, y, photons and background; 3D also fits z.\n"
+            "3D needs the astigmatism or the spherical aberration below:\n"
+            "without them the PSF is the same above and below focus."
+        )
+        # (key, label, range, decimals, step, tooltip)
+        spinboxes = [
+            (
+                "Wavelength",
+                "Emission wavelength (nm):",
+                (100, 2000),
+                0,
+                10,
+                "Peak emission wavelength of the fluorophore.",
+            ),
+            (
+                "NA",
+                "Numerical aperture:",
+                (0.1, 2),
+                3,
+                0.01,
+                "Of the objective (e.g. 1.49 for a TIRF oil objective).",
+            ),
+            (
+                "Refractive index medium",
+                "Refractive index medium:",
+                (1, 3),
+                3,
+                0.01,
+                "Of the sample medium (e.g. 1.33 for water).",
+            ),
+            (
+                "Refractive index cover slip",
+                "Refractive index cover slip:",
+                (1, 3),
+                3,
+                0.01,
+                "Of the cover slip glass (e.g. 1.525 for #1.5 borosilicate).",
+            ),
+            (
+                "Refractive index immersion",
+                "Refractive index immersion:",
+                (1, 3),
+                3,
+                0.01,
+                "Of the immersion fluid (e.g. 1.515 for oil).",
+            ),
+        ]
+        # fixed primary aberrations (nm)
+        for key, zernike in (
+            ("Vertical astigmatism", "Z<sub>2</sub><sup>2</sup>"),
+            ("Oblique astigmatism", "Z<sub>2</sub><sup>−2</sup>"),
+            ("Horizontal coma", "Z<sub>3</sub><sup>1</sup>"),
+            ("Vertical coma", "Z<sub>3</sub><sup>−1</sup>"),
+            ("Spherical aberration", "Z<sub>4</sub><sup>0</sup>"),
+        ):
+            spinboxes.append(
+                (
+                    key,
+                    f"{key} {zernike} (nm):",
+                    (-1000, 1000),
+                    3,
+                    1,
+                    "Fixed aberration of the PSF model; it is not fitted.",
+                )
+            )
+        vectorfit_grid.addWidget(QtWidgets.QLabel("Fit model:"), 0, 0)
+        vectorfit_grid.addWidget(self.vectorfit_model, 0, 1)
+        vectorfit_grid.addWidget(lib.HelpButton(self.VECTORFIT_URL), 0, 2)
+        self.vectorfit_spinboxes = {}
+        self.vectorfit_labels = {}
+        row = 1
+
+        def add_spinbox(key, text, low, high, decimals, step, tip):
+            nonlocal row
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tip)
+            self.vectorfit_labels[key] = label
+            vectorfit_grid.addWidget(label, row, 0)
+            spinbox = QtWidgets.QDoubleSpinBox()
+            spinbox.setRange(low, high)
+            spinbox.setDecimals(decimals)
+            spinbox.setSingleStep(step)
+            spinbox.setValue(defaults[key])
+            spinbox.setToolTip(tip)
+            vectorfit_grid.addWidget(spinbox, row, 1)
+            self.vectorfit_spinboxes[key] = spinbox
+            if key in vectorfit.Z_ABERRATIONS:
+                spinbox.valueChanged.connect(self.update_vectorfit_3d)
+            row += 1
+
+        # optics
+        for key, text, (low, high), decimals, step, tip in spinboxes:
+            if key not in vectorfit._PRIMARY_ABERRATIONS:
+                add_spinbox(key, text, low, high, decimals, step, tip)
+
+        # aberrations: set by hand, or estimated from the data (VectorFit's
+        # nodal aberration theory estimation), see update_vectorfit_estimate
+        self.vectorfit_aberrations = QtWidgets.QComboBox()
+        self.vectorfit_aberrations.addItems(self.VECTORFIT_ABERRATION_MODES)
+        self.vectorfit_aberrations.setCurrentIndex(
+            int(defaults["Estimate aberrations"])
+        )
+        aberrations_tip = (
+            "Define aberrations manually: the primary aberrations below,\n"
+            "the same over the whole field of view.\n\n"
+            "Estimate field-dependent aberrations: before\n"
+            "the fit, estimate how the aberrations vary over the field of\n"
+            "view from a selection of the spots (Droste et al., Optica\n"
+            "2025), then fit every spot with the aberrations at its\n"
+            "position. The estimate is saved in the metadata."
+        )
+        self.vectorfit_aberrations.setToolTip(aberrations_tip)
+        aberrations_label = QtWidgets.QLabel("Aberrations:")
+        aberrations_label.setToolTip(aberrations_tip)
+        self.vectorfit_aberrations.currentIndexChanged.connect(
+            self.update_vectorfit_estimate
+        )
+        # the drop-down on a row of its own, below its label: next to it,
+        # its long choices would widen the dialog
+        vectorfit_grid.addWidget(aberrations_label, row, 0, 1, 3)
+        row += 1
+        vectorfit_grid.addWidget(self.vectorfit_aberrations, row, 0, 1, 3)
+        row += 1
+
+        # second choice: the number of spots of the estimation
+        self.vectorfit_estimate_spots_label = QtWidgets.QLabel(
+            "Spots for the estimation:"
+        )
+        self.vectorfit_estimate_spots = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_spots.setRange(50, 10_000_000)
+        self.vectorfit_estimate_spots.setSingleStep(100)
+        self.vectorfit_estimate_spots.setValue(
+            defaults["Aberration estimation spots"]
+        )
+        spots_tip = (
+            "Number of spots, selected uniformly over the field of view,\n"
+            "the aberrations are estimated from. More spots give a more\n"
+            "precise estimate, at the cost of time. Each fit of the\n"
+            "aberrations (global update) uses a random fifth of them."
+        )
+        self.vectorfit_estimate_spots_label.setToolTip(spots_tip)
+        self.vectorfit_estimate_spots.setToolTip(spots_tip)
+        vectorfit_grid.addWidget(self.vectorfit_estimate_spots_label, row, 0)
+        vectorfit_grid.addWidget(self.vectorfit_estimate_spots, row, 1)
+        row += 1
+        # convergence schedule of the estimation; the fits of the spots
+        # take the Convergence criterion and Max. iterations above
+        local_note = (
+            "\n\nThe fits of the spots during the estimation use the\n"
+            "Convergence criterion and Max. iterations of the fit."
+        )
+        self.vectorfit_estimate_total_iterations = QtWidgets.QSpinBox()
+        self.vectorfit_estimate_total_iterations.setRange(1, 1000)
+        self.vectorfit_estimate_total_iterations.setValue(
+            defaults["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance = ToleranceSpinBox()
+        self.vectorfit_estimate_total_tolerance.setRange(1e-15, 0.999)
+        self.vectorfit_estimate_total_tolerance.setValue(
+            defaults["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations = QtWidgets.QSpinBox()
+        # the first iteration evaluates the starting aberrations
+        self.vectorfit_estimate_global_iterations.setRange(2, 1000)
+        self.vectorfit_estimate_global_iterations.setValue(
+            defaults["Aberration estimation max global iterations"]
+        )
+        self.vectorfit_estimate_schedule_labels = []
+        for text, widget, tip in (
+            (
+                "Max. total iterations:",
+                self.vectorfit_estimate_total_iterations,
+                "The estimation alternates between fitting the spots and\n"
+                "fitting the aberrations; this is the most alternations.",
+            ),
+            (
+                "Total tolerance:",
+                self.vectorfit_estimate_total_tolerance,
+                "The alternation stops once the summed log-likelihood of\n"
+                "the spots changes by less than this, relative to its\n"
+                "magnitude (after at least 5 alternations).",
+            ),
+            (
+                "Max. global iterations:",
+                self.vectorfit_estimate_global_iterations,
+                "Most iterations of each fit of the aberrations (global\n"
+                "update), at least 2: the first one evaluates the starting\n"
+                "aberrations. It stops earlier once its log-likelihood\n"
+                "changes by less than the Convergence criterion of the fit.",
+            ),
+        ):
+            label = QtWidgets.QLabel(text)
+            label.setToolTip(tip + local_note)
+            widget.setToolTip(tip + local_note)
+            vectorfit_grid.addWidget(label, row, 0)
+            vectorfit_grid.addWidget(widget, row, 1)
+            self.vectorfit_estimate_schedule_labels.append(label)
+            row += 1
+
+        # first choice: the fixed primary aberrations
+        for key, text, (low, high), decimals, step, tip in spinboxes:
+            if key in vectorfit._PRIMARY_ABERRATIONS:
+                add_spinbox(key, text, low, high, decimals, step, tip)
+
+        self.vectorfit_outliers_checkbox = QtWidgets.QCheckBox(
+            "Discard outliers"
+        )
+        self.vectorfit_outliers_checkbox.setToolTip(
+            "Drop the spots VectorFit flags as outliers: not converged,\n"
+            "a likelihood far below the others' or a position far from\n"
+            "the box center."
+        )
+        self.vectorfit_outliers_checkbox.setChecked(
+            defaults["Discard outliers"]
+        )
+        vectorfit_grid.addWidget(
+            self.vectorfit_outliers_checkbox, row, 0, 1, 2
+        )
+        row += 1
+        self.vectorfit_mirror_z_checkbox = QtWidgets.QCheckBox(
+            "Mirror z after fitting"
+        )
+        self.vectorfit_mirror_z_checkbox.setToolTip(
+            "Multiply the fitted z by -1 (3D only).\n\n"
+            "The PSF of a molecule at z with a given astigmatism and\n"
+            "spherical aberration is the same as at -z with the opposite\n"
+            "ones, so the fit has two equally good solutions. Which one is\n"
+            "the real orientation of the sample depends on the setup (e.g.\n"
+            "the cylindrical lens and the camera); check your data, e.g.\n"
+            "the side of the cell on the cover slip, and tick this box if\n"
+            "z comes out upside down."
+        )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            defaults["Mirror z after fitting"]
+        )
+        vectorfit_grid.addWidget(
+            self.vectorfit_mirror_z_checkbox, row, 0, 1, 2
+        )
+        self.vectorfit_model.currentTextChanged.connect(
+            self.update_vectorfit_mirror_z
+        )
+        self.update_vectorfit_3d()
+        self.update_vectorfit_estimate()
+        self.update_vectorfit_mirror_z()
+
         # Channel registration for the multichannel (joint) 2D spherical
         # Gaussian fit. Shown only for that model; unlike the spline path this
         # needs no measured PSF, only where each channel sits.
         self.channel_registration_groupbox = reg_groupbox = (
-            QtWidgets.QGroupBox("Multichannel: channel registration")
+            lib.CollapsibleGroupBox("Multichannel: channel registration")
         )
         reg_groupbox.setToolTip(
             "Fit all loaded channels at once with one shared position and\n"
             "width (a global fit, as in globLoc), instead of fitting the\n"
             "active channel alone.\n\n"
-            "Needs a channel registration built with\n"
-            "Calibration > Register channels, from beads or from the\n"
+            "Needs a channel registration: one coordinate transform per\n"
+            "channel that maps a position in the reference (first) channel\n"
+            "to where the same molecule appears in that channel. Build it\n"
+            "with Calibration > Register channels, from beads or from the\n"
             "blinking signal itself. Without one the fit stays\n"
             "single-channel.\n\n"
             "Li, Y., Shi, W., Liu, S. et al. Global fitting for "
@@ -4175,7 +7078,7 @@ class ParametersDialog(lib.Dialog):
             "https://doi.org/10.1038/s41467-022-30719-4"
         )
         vbox.addWidget(reg_groupbox)
-        reg_grid = QtWidgets.QGridLayout(reg_groupbox)
+        reg_grid = QtWidgets.QGridLayout(reg_groupbox.content)
         load_registration = QtWidgets.QPushButton("Load registration")
         load_registration.setToolTip(
             "Load a channel registration (.yaml) built via\n"
@@ -4218,11 +7121,11 @@ class ParametersDialog(lib.Dialog):
         # fitting, applied after it. For 2D data this is the only route;
         # for 3D it is the alternative to appending the correction to the
         # 3D / spline calibration, and gives the same coordinates.
-        affine_groupbox = QtWidgets.QGroupBox("Lateral correction (x, y)")
+        affine_groupbox = lib.CollapsibleGroupBox("Lateral correction (x, y)")
         affine_groupbox.setToolTip(
             "Corrections applied to the fitted x/y, typically a\n"
             "chromatic-aberration correction. Build one with\n"
-            "3D > Calibrate lateral transform and load it here.\n\n"
+            "Calibration > Calibrate lateral transform and load it here.\n\n"
             "Works with 2D and 3D fits alike. With astigmatic 3D fitting\n"
             "these are applied after the z fit, on top of any correction\n"
             "the 3D calibration carries - so keeping a correction in its\n"
@@ -4237,7 +7140,7 @@ class ParametersDialog(lib.Dialog):
             "channels itself and ignores these."
         )
         vbox.addWidget(affine_groupbox)
-        affine_grid = QtWidgets.QGridLayout(affine_groupbox)
+        affine_grid = QtWidgets.QGridLayout(affine_groupbox.content)
         load_affine_calib = QtWidgets.QPushButton("Load correction")
         load_affine_calib.setToolTip(
             "Load a standalone lateral calibration (.yaml) to apply to\n"
@@ -4279,14 +7182,14 @@ class ParametersDialog(lib.Dialog):
                     self.update_sensitivity()
 
         # Sample quality
-        quality_groupbox = QtWidgets.QGroupBox(
+        quality_groupbox = lib.CollapsibleGroupBox(
             "Postprocessing and Sample Quality"
         )
         quality_groupbox.setToolTip(
             "Drift correction + drift, bright time and NeNA estimates."
         )
         vbox.addWidget(quality_groupbox)
-        quality_grid = QtWidgets.QGridLayout(quality_groupbox)
+        quality_grid = QtWidgets.QGridLayout(quality_groupbox.content)
 
         # drift correction
         self.aim_undrift_checkbox = QtWidgets.QCheckBox("Apply AIM")
@@ -4352,6 +7255,9 @@ class ParametersDialog(lib.Dialog):
         self.reset_quality_check()
         vbox.addStretch(1)
 
+        lib.remember_expanded_sections(self, "Localize", "Parameters")
+        lib.resize_with_sections(self, self.scroll_area)
+
         # adjust the size of the dialog to fit its contents, but cap the
         # height so the dialog stays a reasonable size even on very tall
         # screens - the scroll area (set up above) takes care of the rest
@@ -4371,7 +7277,10 @@ class ParametersDialog(lib.Dialog):
             _.setText("")
 
     def on_pixelsize_changed(self) -> None:
-        """If the movie is loaded and scale bar is shown, update it."""
+        """Convert the loaded calibrations written before Picasso 1.0
+        again, now with the new pixel size, and update the scale bar if
+        the movie is loaded and it is shown."""
+        self._reconvert_legacy_calibrations()
         if (
             hasattr(self.window, "movie")
             and self.window.movie is not None
@@ -4379,6 +7288,23 @@ class ParametersDialog(lib.Dialog):
             and self.window.scalebar_action.isChecked()
         ):
             self.window.draw_frame()
+
+    def _reconvert_legacy_calibrations(self) -> None:
+        """Load the 3D calibration and the lateral corrections again if
+        they were written before Picasso 1.0: their camera pixels were
+        converted to nm with the pixel size shown when they were loaded,
+        e.g., before the camera's pixel size was set."""
+        path = getattr(self, "z_calibration_path", None)
+        if path and os.path.exists(path) and legacy.needs_conversion(path):
+            fit_z = self.fit_z_checkbox.isChecked()
+            self.update_z_calib(path)
+            self.fit_z_checkbox.setChecked(fit_z)
+        paths = list(getattr(self, "affine_calibration_paths", None) or [])
+        if any(
+            os.path.exists(path) and legacy.needs_conversion(path)
+            for path in paths
+        ):
+            self.update_affine_calib(paths)
 
     def update_roi_display(self, skip_dialog: bool = False) -> None:
         """Refresh the compact ROI field (and the ROI sub-dialog) from
@@ -4413,6 +7339,7 @@ class ParametersDialog(lib.Dialog):
         # split-FOV: keep the per-region thresholds aligned with the regions
         # and put the selected region's on the slider
         self.window.region_mngs()
+        self._region_wavelets()
         self.sync_mng_to_selected_region()
         # ... and the selected region's own fit settings on the fit widgets
         self.window.sync_region_fit_params()
@@ -4465,18 +7392,38 @@ class ParametersDialog(lib.Dialog):
     def on_fit_model_changed(self) -> None:
         """Repopulate the optimizer combobox for the selected model and
         show/hide the optimizer controls. Models without an optimizer
-        (e.g. averaging) hide the optimizer row and its parameters."""
+        (e.g. averaging) hide the optimizer row and its parameters. The
+        dialog grows or shrinks with the settings shown. The frame is
+        redrawn, since the multi-emitter fit shows neither the
+        identifications nor, with its preview, the localizations."""
+        lib.resize_with_contents(self, self.scroll_area, self._show_fit_model)
+        # this dialog is created before the window's movie attribute
+        if getattr(self.window, "movie", None) is not None:
+            self.window.draw_frame()
+
+    def _show_fit_model(self) -> None:
+        """Show the optimizers and settings of the selected fit model,
+        see ``on_fit_model_changed``."""
         model = self.fit_model.currentText()
+        if getattr(self, "fit_model_help", None) is not None:
+            self.fit_model_help.help_url = self.fit_model_docs_url()
+        if FIT_MODELS[model].get("multi_emitter") and not getattr(
+            ParametersDialog, "_multi_emitter_compiling", False
+        ):
+            # once per session, see _compile_multi_emitter_fit
+            ParametersDialog._multi_emitter_compiling = True
+            threading.Thread(
+                target=_compile_multi_emitter_fit, daemon=True
+            ).start()
         optimizers = FIT_MODELS[model]["optimizers"]
         if optimizers is None:
             self.optimizer_label.hide()
             self.fit_optimizer.hide()
-            self.fit_stack.hide()
+            self._update_gpu_checkbox()
             self._apply_convergence_defaults()
         else:
             self.optimizer_label.show()
             self.fit_optimizer.show()
-            self.fit_stack.show()
             self.fit_optimizer.blockSignals(True)
             self.fit_optimizer.clear()
             self.fit_optimizer.addItems(list(optimizers.keys()))
@@ -4485,22 +7432,316 @@ class ParametersDialog(lib.Dialog):
             self.on_fit_optimizer_changed()
         self._update_calib_group_visibility()
 
+    def fit_model_docs_url(self) -> str:
+        """The documentation of the selected fit model, see the ``docs``
+        entries of ``FIT_MODELS``."""
+        return docs_url(FIT_MODELS[self.fit_model.currentText()]["docs"])
+
+    def _has_multichannel_data(self) -> bool:
+        """Whether the window holds several channels: several movies
+        loaded as separate channels, or split-FOV mode."""
+        window = self.window
+        view = getattr(window, "view", None)
+        return len(getattr(window, "channels", ())) > 1 or bool(
+            getattr(view, "split_fov_mode", False)
+        )
+
     def _update_calib_group_visibility(self) -> None:
         """Show only the calibration box relevant to the selected fit model:
         the astigmatism z-calibration for Gaussian models, the spline PSF
-        calibration for the experimental-PSF (spline) model, and the channel
-        registration for the model that has a multichannel fit. Guarded so the
-        initial ``on_fit_model_changed`` call (before the boxes exist) is a
+        calibration for the experimental-PSF (spline) model, the optics for
+        the vectorial PSF model, and the channel registration for the model
+        that has a multichannel fit (and only when several channels or
+        split-FOV regions are loaded). Guarded so the initial
+        ``on_fit_model_changed`` call (before the boxes exist) is a
         no-op."""
         entry = FIT_MODELS[self.fit_model.currentText()]
         needs_spline = entry.get("needs_spline_calibration", False)
+        needs_vectorfit = entry.get("needs_vectorfit_parameters", False)
         needs_registration = entry.get("needs_channel_registration", False)
+        multi_emitter = entry.get("multi_emitter", False)
         if self.z_groupbox is not None:
-            self.z_groupbox.setVisible(not needs_spline)
+            # the multi-emitter fit gives z only with sigmas in x and y
+            astigmatic = (
+                not multi_emitter
+                or self.multi_emitter_psf_model() == "elliptical"
+            )
+            self.z_groupbox.setVisible(
+                not (needs_spline or needs_vectorfit) and astigmatic
+            )
+        spline_psf = (
+            multi_emitter and self.multi_emitter_psf_model() == "spline"
+        )
         if self.spline_groupbox is not None:
-            self.spline_groupbox.setVisible(needs_spline)
+            self.spline_groupbox.setVisible(needs_spline or spline_psf)
+        if self.vectorfit_groupbox is not None:
+            self.vectorfit_groupbox.setVisible(needs_vectorfit)
+        if getattr(self, "peak_search_z_edit", None) is not None:
+            self._update_spline_psf_widgets(spline_psf)
         if self.channel_registration_groupbox is not None:
-            self.channel_registration_groupbox.setVisible(needs_registration)
+            # only meaningful with several channels to register
+            self.channel_registration_groupbox.setVisible(
+                needs_registration and self._has_multichannel_data()
+            )
+        if self.multi_emitter_groupbox is not None:
+            self.multi_emitter_groupbox.setVisible(multi_emitter)
+        if getattr(self, "gpu_checkbox", None) is not None:
+            # the multi-emitter fit runs on the CPU, its z fit on a GPU
+            # whenever there is one (see MultiEmitterFitWorker)
+            self.gpu_checkbox.setVisible(CUDA_AVAILABLE and not multi_emitter)
+        if self.identification_settings is not None:
+            # it finds the spots itself
+            self.identification_settings.setVisible(not multi_emitter)
+        if multi_emitter:
+            self._switch_off_movie_filters()
+        # The multichannel rows keep their space while hidden (see
+        # _retain_size_when_hidden), but the multi-emitter fit takes one
+        # channel, so it does not reserve it.
+        self._retain_multichannel_rows(not multi_emitter)
+
+    def _switch_off_movie_filters(self) -> None:
+        """Untick the temporal median filter and set the Gaussian filter
+        sigma to 0. The multi-emitter fit runs on the raw frames and hides
+        the identification settings, so the display must not show (and the
+        hidden controls must not keep) filtered frames. Guarded for the
+        dialog under construction."""
+        checkbox = getattr(self, "temporal_median_checkbox", None)
+        if checkbox is not None:
+            checkbox.setChecked(False)
+        spinbox = getattr(self, "gaussian_filter_spinbox", None)
+        if spinbox is not None:
+            spinbox.setValue(0.0)
+
+    def _update_spline_psf_widgets(self, spline_psf: bool) -> None:
+        """Show the PSF sigma, or for the spline PSF of the multi-emitter
+        fit the fit region and, with a 3D calibration, the peak search in
+        z: the spline takes its PSF from the calibration, and searches in z
+        with a 3D one."""
+        for widget in (
+            self.psf_sigma_label,
+            self.psf_sigma_spinbox,
+            self.psf_sigma_estimate_checkbox,
+        ):
+            widget.setVisible(not spline_psf)
+        search_z = spline_psf and (
+            (self.spline_calibration or {}).get("model") == "spline-3d"
+        )
+        self.peak_search_z_label.setVisible(search_z)
+        self.peak_search_z_edit.setVisible(search_z)
+        self.fit_region_label.setVisible(spline_psf)
+        self.fit_region_spinbox.setVisible(spline_psf)
+
+    def _retain_multichannel_rows(self, retain: bool) -> None:
+        """Whether the rows of the multichannel settings (identify on,
+        fit mode) keep their space while hidden."""
+        for widget in (
+            getattr(self, "identify_mode_label", None),
+            getattr(self, "identify_mode_combo", None),
+            getattr(self, "fit_mode_label", None),
+            getattr(self, "fit_mode_combo", None),
+        ):
+            if widget is not None:
+                policy = widget.sizePolicy()
+                policy.setRetainSizeWhenHidden(retain)
+                widget.setSizePolicy(policy)
+
+    def multi_emitter_psf_model(self) -> str:
+        """The PSF model of the multi-emitter fit selected on the dialog
+        (see ``localize.MultiEmitterParameters.psf_model``)."""
+        combo = getattr(self, "psf_model_combo", None)
+        if combo is None:  # while the dialog is built
+            return "fixed"
+        return MULTI_EMITTER_PSF_MODELS[combo.currentText()]
+
+    def on_psf_model_changed(self) -> None:
+        """Show '3D via Astigmatism' for the fit that gives z, the spline
+        calibration and its settings for the spline instead of the PSF
+        sigma, and refresh the preview. The dialog grows or shrinks with
+        it."""
+        lib.resize_with_contents(
+            self, self.scroll_area, self._update_calib_group_visibility
+        )
+        self.on_multi_emitter_changed()
+
+    def is_multi_emitter(self) -> bool:
+        """Whether the selected fit model is the multi-emitter fit."""
+        return bool(
+            FIT_MODELS[self.fit_model.currentText()].get("multi_emitter")
+        )
+
+    def multi_emitter_parameters(
+        self, estimate: bool | None = None
+    ) -> localize.MultiEmitterParameters:
+        """The multi-emitter settings on the dialog. The PSF sigma is left
+        to the estimate while "Estimate" is ticked, unless ``estimate`` is
+        False (the preview, which uses the sigma shown)."""
+        if estimate is None:
+            estimate = self.psf_sigma_estimate_checkbox.isChecked()
+        psf_model = self.multi_emitter_psf_model()
+        fit_region_size = None
+        if psf_model == "spline":
+            # its PSF comes from the calibration
+            estimate = True
+            if self.fit_region_spinbox.value() > 2:  # not "Auto"
+                fit_region_size = self.fit_region_spinbox.value()
+        return localize.MultiEmitterParameters(
+            psf_model=psf_model,
+            snr_threshold=self.snr_threshold_spinbox.value(),
+            psf_sigma=None if estimate else self.psf_sigma_spinbox.value(),
+            max_cycles=self.max_cycles_spinbox.value(),
+            peak_radius=self.peak_radius_spinbox.value(),
+            background_sigma=self.background_sigma_spinbox.value(),
+            peak_search_z=self.peak_search_z(),
+            fit_region_size=fit_region_size,
+        )
+
+    def peak_search_z(self) -> tuple[float, ...]:
+        """The z (nm) of the spline's peak search, typed as a list
+        separated by commas; 0 where nothing usable is typed."""
+        values = []
+        for part in self.peak_search_z_edit.text().split(","):
+            try:
+                values.append(float(part))
+            except ValueError:
+                pass
+        return tuple(values) or (0.0,)
+
+    def on_psf_sigma_estimate_changed(self) -> None:
+        """The PSF sigma is typed in only when it is not estimated."""
+        self.psf_sigma_spinbox.setEnabled(
+            not self.psf_sigma_estimate_checkbox.isChecked()
+        )
+
+    def on_multi_emitter_changed(self) -> None:
+        """Refresh the preview, which fits the current frame with the new
+        settings."""
+        if self.preview_checkbox.isChecked() and self.is_multi_emitter():
+            self.window.draw_frame()
+
+    def vectorfit_parameters(self) -> dict:
+        """The VectorFit settings on the dialog, keyed as
+        ``vectorfit.DEFAULT_PARAMETERS``."""
+        parameters = {"Fit model": self.vectorfit_model.currentText()}
+        for key, spinbox in self.vectorfit_spinboxes.items():
+            parameters[key] = spinbox.value()
+        parameters["Discard outliers"] = (
+            self.vectorfit_outliers_checkbox.isChecked()
+        )
+        parameters["Mirror z after fitting"] = (
+            self.vectorfit_mirror_z_checkbox.isChecked()
+        )
+        parameters["Estimate aberrations"] = self.vectorfit_estimating()
+        parameters["Aberration estimation spots"] = (
+            self.vectorfit_estimate_spots.value()
+        )
+        parameters["Aberration estimation max total iterations"] = (
+            self.vectorfit_estimate_total_iterations.value()
+        )
+        parameters["Aberration estimation total tolerance"] = (
+            self.vectorfit_estimate_total_tolerance.value()
+        )
+        parameters["Aberration estimation max global iterations"] = (
+            self.vectorfit_estimate_global_iterations.value()
+        )
+        return parameters
+
+    def set_vectorfit_parameters(self, parameters: dict | None) -> None:
+        """Put VectorFit settings on the dialog; missing ones take their
+        defaults. A 3D set with manual aberrations, none of which makes
+        ``z`` measurable, falls back to 2D, as the dialog offers 3D only
+        then (see ``update_vectorfit_3d``)."""
+        parameters = dict(parameters or {})
+        if (
+            parameters.get("Fit model") == "3D"
+            and not parameters.get("Estimate aberrations", False)
+            and not vectorfit.z_measurable(parameters)
+        ):
+            parameters["Fit model"] = "2D"
+        parameters = vectorfit.parameters_with_defaults(parameters)
+        # the aberrations first: they decide whether 3D can be selected
+        for key, spinbox in self.vectorfit_spinboxes.items():
+            spinbox.setValue(parameters[key])
+        self.vectorfit_aberrations.setCurrentIndex(
+            int(parameters["Estimate aberrations"])
+        )
+        self.vectorfit_estimate_spots.setValue(
+            parameters["Aberration estimation spots"]
+        )
+        self.vectorfit_estimate_total_iterations.setValue(
+            parameters["Aberration estimation max total iterations"]
+        )
+        self.vectorfit_estimate_total_tolerance.setValue(
+            parameters["Aberration estimation total tolerance"]
+        )
+        self.vectorfit_estimate_global_iterations.setValue(
+            parameters["Aberration estimation max global iterations"]
+        )
+        self.update_vectorfit_estimate()
+        self.vectorfit_model.setCurrentText(parameters["Fit model"])
+        self.update_vectorfit_3d()
+        self.vectorfit_outliers_checkbox.setChecked(
+            parameters["Discard outliers"]
+        )
+        self.vectorfit_mirror_z_checkbox.setChecked(
+            parameters["Mirror z after fitting"]
+        )
+        self.update_vectorfit_mirror_z()
+
+    def update_vectorfit_mirror_z(self, _text: str = "") -> None:
+        """Enable "Mirror z after fitting" only for the 3D model."""
+        self.vectorfit_mirror_z_checkbox.setEnabled(
+            self.vectorfit_model.currentText() == "3D"
+        )
+
+    def vectorfit_estimating(self) -> bool:
+        """Whether the aberrations are to be estimated from the data
+        (second choice of the Aberrations drop-down)."""
+        return self.vectorfit_aberrations.currentIndex() == 1
+
+    def update_vectorfit_estimate(self, _index: int = 0) -> None:
+        """Show the primary aberrations when they are defined manually,
+        and the number of spots of the estimation when the aberrations
+        are estimated from the data (3D then needs no aberration)."""
+        estimate = self.vectorfit_estimating()
+        for key in vectorfit._PRIMARY_ABERRATIONS:
+            self.vectorfit_spinboxes[key].setVisible(not estimate)
+            self.vectorfit_labels[key].setVisible(not estimate)
+        for widget in (
+            self.vectorfit_estimate_spots,
+            self.vectorfit_estimate_spots_label,
+            self.vectorfit_estimate_total_iterations,
+            self.vectorfit_estimate_total_tolerance,
+            self.vectorfit_estimate_global_iterations,
+            *self.vectorfit_estimate_schedule_labels,
+        ):
+            widget.setVisible(estimate)
+        self.update_vectorfit_3d()
+
+    def update_vectorfit_3d(self, _value: float = 0.0) -> None:
+        """Enable the 3D VectorFit model only while the aberrations are
+        estimated from the data or an aberration that makes ``z``
+        measurable is set (see ``vectorfit.Z_ABERRATIONS``); otherwise
+        select 2D."""
+        allowed = self.vectorfit_estimating() or vectorfit.z_measurable(
+            {
+                key: spinbox.value()
+                for key, spinbox in self.vectorfit_spinboxes.items()
+            }
+        )
+        item = self.vectorfit_model.model().item(
+            self.vectorfit_model.findText("3D")
+        )
+        item.setEnabled(allowed)
+        item.setToolTip(
+            ""
+            if allowed
+            else "Set the astigmatism or the spherical aberration first,\n"
+            "or estimate the aberrations from the data: without them the\n"
+            "PSF is the same above and below focus, so z cannot be\n"
+            "measured."
+        )
+        if not allowed and self.vectorfit_model.currentText() == "3D":
+            self.vectorfit_model.setCurrentText("2D")
 
     def current_fit_code(self) -> str:
         """The ``fit`` code the current selection would run."""
@@ -4517,7 +7758,14 @@ class ParametersDialog(lib.Dialog):
         code = self.current_fit_code()
         if not code:
             return
-        self.fit_stack.setCurrentIndex(1 if code in _CONVERGENCE_CODES else 0)
+        iterates = code in _CONVERGENCE_CODES
+        self.fit_stack.setCurrentIndex(1 if iterates else 0)
+        # the stack is as tall as its tallest page: hidden, the empty page
+        # leaves no gap
+        self.fit_stack.setVisible(iterates)
+        self.convergence_criterion.setMinimum(
+            _CONVERGENCE_MINIMUMS.get(code, _CONVERGENCE_MINIMUM)
+        )
         if code == self._last_fit_code:
             return
         self._last_fit_code = code
@@ -4526,17 +7774,63 @@ class ParametersDialog(lib.Dialog):
             self.convergence_criterion.setValue(defaults[0])
             self.max_it.setValue(defaults[1])
 
+    def _selected_cpu_code(self) -> str:
+        """The ``fit`` code of the selected model and optimizer, before
+        "Use GPU" applies; empty without an optimizer."""
+        model = self.fit_model.currentText()
+        if FIT_MODELS[model]["optimizers"] is None:
+            return FIT_MODELS[model]["code"]
+        optimizer = self.fit_optimizer.currentText()
+        return _fit_code(model, optimizer) if optimizer else ""
+
+    def _gpu_group(self) -> str:
+        """The key of ``_gpu_choice`` for the selected fit model: VectorFit
+        remembers "Use GPU" on its own, the other models share it."""
+        if self._selected_cpu_code() in _VECTORFIT_CODES:
+            return "vectorfit"
+        return "other"
+
+    def _remember_gpu_choice(self, checked: bool) -> None:
+        """Remember "Use GPU" for the selected fit model, when the user
+        (or a loaded parameter set) changed it."""
+        if self._updating_gpu_checkbox or not self.gpu_checkbox.isEnabled():
+            return
+        self._gpu_choice[self._gpu_group()] = checked
+
+    def _update_gpu_checkbox(self) -> None:
+        """Enable the GPU fitting checkbox if the selected model and
+        optimizer have a GPU implementation that can run here, ticked as
+        last set for that model; otherwise untick and disable it.
+        VectorFit's needs its GPU build and a recent enough driver, so its
+        tooltip says why it cannot run."""
+        if getattr(self, "gpu_checkbox", None) is None:
+            return  # still building the dialog
+        code = self._selected_cpu_code()
+        tooltip = GPU_TOOLTIP
+        if code not in _GPU_CAPABLE_CODES:
+            available = False
+        elif code in _VECTORFIT_CODES:
+            reason = vectorfit.gpu_unavailable_reason()
+            available = reason is None
+            tooltip = VECTORFIT_GPU_TOOLTIP + (
+                "" if available else f"\n\nNot available: {reason}"
+            )
+        else:
+            available = CUDA_AVAILABLE
+        self._updating_gpu_checkbox = True
+        try:
+            self.gpu_checkbox.setChecked(
+                available and self._gpu_choice[self._gpu_group()]
+            )
+        finally:
+            self._updating_gpu_checkbox = False
+        self.gpu_checkbox.setDisabled(not available)
+        self.gpu_checkbox.setToolTip(tooltip)
+
     def on_fit_optimizer_changed(self) -> None:
         """Enable/disable the GPU fitting checkbox based on the selected
         model and optimizer, then show that method's convergence schedule."""
-        model = self.fit_model.currentText()
-        optimizer = self.fit_optimizer.currentText()
-        code = _fit_code(model, optimizer) if optimizer else ""
-        if code in _GPU_CAPABLE_CODES:
-            self.gpu_checkbox.setDisabled(not CUDA_AVAILABLE)
-        else:
-            self.gpu_checkbox.setChecked(False)
-            self.gpu_checkbox.setDisabled(True)
+        self._update_gpu_checkbox()
         self.on_gpu_fitting_changed()
 
     def on_frames_edit_changed(self) -> None:
@@ -4549,7 +7843,9 @@ class ParametersDialog(lib.Dialog):
         semicolon-separated ``min,max`` segments (1-indexed, inclusive),
         clamps each to the movie length, and stores them as a list of
         0-indexed ``[lo, hi]`` segments in ``window.frame_range``."""
-        if not self.window.movie or self.frames_edit.text() == "":
+        # not ``not movie``: a .raw movie is a NumPy memory map, whose truth
+        # value is ambiguous
+        if self.window.movie is None or self.frames_edit.text() == "":
             return
         n_frames = len(self.window.movie)
         segments = []
@@ -4622,7 +7918,7 @@ class ParametersDialog(lib.Dialog):
             em_combo = self.emission_combos.get(camera)
             if em_combo is None:
                 # wavelength-keyed, but this camera has no emission combo
-                # (no Quantum Efficiency mapping): nothing selects an entry
+                # (no known wavelengths): nothing selects an entry
                 return None
             text = em_combo.currentText()
             try:
@@ -4770,8 +8066,7 @@ class ParametersDialog(lib.Dialog):
         self.sensitivity.setToolTip(
             "Replaced by the per-pixel gain map; showing 1 / its median."
             if has_gain
-            else "Camera sensitivity in counts per photon (conversion "
-            "factor)."
+            else "Camera sensitivity in counts per photon (conversion factor)."
         )
         self.gain.setEnabled(not loaded)
         self.gain.setToolTip(
@@ -4834,10 +8129,14 @@ class ParametersDialog(lib.Dialog):
             self.affine_calib_label.setToolTip("")
             return
 
-        transforms, loaded, empty, already = [], [], [], []
+        transforms, loaded, empty, already, repeated = [], [], [], [], []
         for path in paths:
             try:
-                calibration = io.load_any_calibration(path)
+                # a calibration from before Picasso 1.0 (camera pixels) is
+                # converted to nm with the camera pixel size of this dialog
+                calibration = io.load_any_calibration(
+                    path, pixelsize=self.pixelsize.value()
+                )
             except Exception as e:
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -4859,17 +8158,37 @@ class ParametersDialog(lib.Dialog):
                 found, self._calibration_lateral_transforms()
             )
             already.extend(duplicates)
+            # the same correction picked twice (the same file or a copy of
+            # it) counts once, as with a repeated --affine-calibration
+            found, duplicates = lib.drop_duplicate_lateral_transforms(
+                found, transforms
+            )
+            repeated.extend(duplicates)
             if not found:
                 continue
             transforms.extend(found)
             loaded.append(path)
+        self._warn_skipped_lateral_transforms(empty, already, repeated)
+        if not transforms:
+            self.update_affine_calib(None)
+            return
+        self._set_affine_state(transforms, loaded)
+
+    def _warn_skipped_lateral_transforms(
+        self, empty: list[str], already: list[dict], repeated: list[dict]
+    ) -> None:
+        """Warn about the lateral corrections ``update_affine_calib`` did
+        not load: files without any (``empty``, file names), corrections
+        the loaded 3D / spline calibration carries (``already``) and ones
+        selected more than once (``repeated``)."""
         if empty:
             QtWidgets.QMessageBox.warning(
                 self,
                 "Load lateral correction",
                 "No affine corrections found in: "
                 + ", ".join(empty)
-                + ".\nBuild one with 3D > Calibrate lateral transform.",
+                + ".\nBuild one with Calibration > Calibrate lateral "
+                "transform.",
             )
         if already:
             QtWidgets.QMessageBox.warning(
@@ -4881,10 +8200,16 @@ class ParametersDialog(lib.Dialog):
                 "this correction and applies it during the fit. Loading it "
                 "here as well would correct the coordinates twice.",
             )
-        if not transforms:
-            self.update_affine_calib(None)
-            return
-        self._set_affine_state(transforms, loaded)
+        if repeated:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Load lateral correction",
+                "Loaded once: "
+                + ", ".join(lib.describe_lateral_transforms(repeated))
+                + ".\n\nThe same correction was selected more than once "
+                "(the same file or a copy of it). Applying it twice would "
+                "correct the coordinates twice.",
+            )
 
     def _calibration_lateral_transforms(self) -> list[dict]:
         """The affine corrections the currently loaded 3D and spline
@@ -4938,6 +8263,7 @@ class ParametersDialog(lib.Dialog):
             self.spline_calib_label.setText("-- no calibration loaded --")
             self.spline_calib_label.setToolTip("")
         self._update_link_photons_visibility()
+        self._update_psf_filter_state()
 
     def update_spline_calib_with_config_path(self) -> None:
         """Retrieve the spline PSF calibration path that corresponds to the
@@ -4981,26 +8307,8 @@ class ParametersDialog(lib.Dialog):
             )
             self.spline_calib_label.setText(os.path.basename(path))
             self.spline_calib_label.setToolTip(path)
-            # split-FOV: drop the calibration's channel regions into the view
-            # and enter split-FOV mode, so the registration can be inspected and
-            # fine-tuned on this data (arrow-key nudge / drag) and re-drawn if
-            # the split moved. The fit then uses whatever regions are shown.
             if self.spline_calibration.get("split_fov"):
-                regions = self.spline_calibration.get("regions") or []
-                self.window.view.rois = [
-                    [
-                        [int(r[0][0]), int(r[0][1])],
-                        [int(r[1][0]), int(r[1][1])],
-                    ]
-                    for r in regions
-                ]
-                self.window.view.selected_roi = None
-                self.split_fov_checkbox.blockSignals(True)
-                self.split_fov_checkbox.setChecked(True)
-                self.split_fov_checkbox.blockSignals(False)
-                self.window.set_split_fov_mode(True)
-                self.update_roi_display()
-                self.window.draw_frame()
+                self._show_spline_calib_regions()
         else:
             nothing_loaded = not (
                 self.spline_calibration or self.spline_calibration_path
@@ -5018,18 +8326,51 @@ class ParametersDialog(lib.Dialog):
             self.spline_calib_label.setText("-- no calibration loaded --")
             self.spline_calib_label.setToolTip("")
         self._update_link_photons_visibility()
+        self._update_psf_filter_state()
+        if getattr(self, "peak_search_z_edit", None) is not None:
+            # the peak search in z needs a 3D calibration
+            lib.resize_with_contents(
+                self, self.scroll_area, self._update_calib_group_visibility
+            )
         # The channel sum may have been registered from the calibration that
         # has just been replaced. Dropping it re-registers it from the new one
         # on the next draw, which is also what brings the summed view up when
         # a calibration is loaded while 'Identify on' is set to the sum (see
         # ``Window.ensure_channel_sum``).
         self.window.drop_channel_sum()
+        self._redraw_for_new_calib()
+
+    def _redraw_for_new_calib(self) -> None:
+        """Reset the contrast and redraw the frame of the loaded movie
+        after a calibration changed (see ``update_spline_calib``)."""
         try:
             if self.window.movie is not None:
                 self.window._reset_contrast_to_frame()
                 self.window.draw_frame()
         except (AttributeError, RuntimeError):
             pass  # called during startup, before the window is fully built
+
+    def _show_spline_calib_regions(self) -> None:
+        """Split-FOV: drop the channel regions of the spline calibration
+        into the view and enter split-FOV mode, so the registration can be
+        inspected and fine-tuned on this data (arrow-key nudge / drag) and
+        re-drawn if the split moved. The fit then uses whatever regions
+        are shown."""
+        regions = self.spline_calibration.get("regions") or []
+        self.window.view.rois = [
+            [
+                [int(r[0][0]), int(r[0][1])],
+                [int(r[1][0]), int(r[1][1])],
+            ]
+            for r in regions
+        ]
+        self.window.view.selected_roi = None
+        self.split_fov_checkbox.blockSignals(True)
+        self.split_fov_checkbox.setChecked(True)
+        self.split_fov_checkbox.blockSignals(False)
+        self.window.set_split_fov_mode(True)
+        self.update_roi_display()
+        self.window.draw_frame()
 
     def _update_link_photons_visibility(self) -> None:
         """Show the 'Link photons across channels' checkbox only for a
@@ -5106,7 +8447,9 @@ class ParametersDialog(lib.Dialog):
                 )
                 return
             try:
-                calibration = io.load_any_calibration(path)
+                calibration = io.load_any_calibration(
+                    path, pixelsize=self.pixelsize.value()
+                )
             except Exception as e:
                 self.update_channel_registration(None)
                 self.channel_registration_label.setText(
@@ -5229,7 +8572,16 @@ class ParametersDialog(lib.Dialog):
         file."""
         if path:
             if os.path.exists(path):
-                self.z_calibration = io.load_calibration(path)
+                # a calibration from before Picasso 1.0 (spot widths in
+                # camera pixels) is converted to nm with this pixel size
+                try:
+                    self.z_calibration = io.load_calibration(
+                        path, pixelsize=self.pixelsize.value()
+                    )
+                except lib.FILE_LOAD_ERRORS as error:
+                    lib.show_load_error(self, path, error)
+                    self.update_z_calib(None)
+                    return
                 self.z_calibration_path = path
             else:
                 self.update_z_calib(None)
@@ -5237,7 +8589,13 @@ class ParametersDialog(lib.Dialog):
                 self.z_calib_label.setToolTip("")
                 return
             self.z_calib_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
-            self.z_calib_label.setText(os.path.basename(path))
+            # the two kinds are not interchangeable (see PHASOR_MODEL)
+            kind = (
+                " (phasor)"
+                if zfit._is_phasor_calibration(self.z_calibration)
+                else ""
+            )
+            self.z_calib_label.setText(os.path.basename(path) + kind)
             self.z_calib_label.setToolTip(path)
             self.fit_z_checkbox.setEnabled(True)
             self.fit_z_checkbox.setChecked(True)
@@ -5274,11 +8632,11 @@ class ParametersDialog(lib.Dialog):
             self.window.locs,
             self.window.info,
             self.window.movie_path,
-            self.pixelsize,
+            self.pixelsize.value(),
         )
         self.q_worker.progressMade.connect(self.quality_progress)
         self.q_worker.finished.connect(self.quality_progress_finished)
-        self.q_worker.start()
+        self.window._start_worker(self.q_worker)
 
     def on_aim_undrift_changed(self, state: int) -> None:
         """Enable/disable AIM segmentation spinbox."""
@@ -5302,6 +8660,76 @@ class ParametersDialog(lib.Dialog):
         """Refresh the display, which shows the smoothed frames whenever
         sigma is non-zero."""
         self._reset_contrast_and_refresh()
+
+    def on_psf_filter_changed(self, _state: int = 0) -> None:
+        """Refresh the display, which shows the PSF-filtered frames while
+        the filter is on."""
+        self._reset_contrast_and_refresh()
+
+    def psf_filter_path(self) -> str:
+        """The spline calibration whose PSF filters the frames, "" when the
+        PSF filter is off or no spline calibration is loaded."""
+        checkbox = getattr(self, "psf_filter_checkbox", None)
+        if checkbox is None or not checkbox.isChecked():
+            return ""
+        return self.spline_calibration_path or ""
+
+    def _update_psf_filter_state(self) -> None:
+        """Offer the PSF filter only while a spline calibration is loaded:
+        its PSF is the filter."""
+        checkbox = getattr(self, "psf_filter_checkbox", None)
+        if checkbox is None:
+            return
+        path = self.spline_calibration_path
+        checkbox.setEnabled(bool(path))
+        checkbox.setToolTip(
+            PSF_FILTER_TOOLTIP
+            + (
+                f"\n\nFilter: {path}"
+                if path
+                else "\n\nLoad a spline calibration (Experimental PSF\n"
+                "(spline)) to use it."
+            )
+        )
+        self._update_filters_summary()
+
+    def _align_identification_columns(self) -> None:
+        """Line up the label, control and help-button columns of the
+        grids of the Identification group, which the method settings and
+        the filters, shown or hidden on their own, nest in each other."""
+        labels = [
+            label.sizeHint().width() for label in self._identification_labels
+        ]
+        helps = [
+            button.sizeHint().width()
+            for button in self.identification_settings.parentWidget().findChildren(
+                lib.HelpButton
+            )
+        ]
+        for grid in self._identification_grids:
+            grid.setColumnMinimumWidth(0, max(labels))
+            grid.setColumnStretch(1, 1)
+            grid.setColumnMinimumWidth(2, max(helps))
+
+    def _update_filters_summary(self, *_args) -> None:
+        """List the identification filters that are on in the header of
+        their section, so that they can be seen while it is collapsed."""
+        parts = []
+        temporal_median = self.temporal_median_checkbox
+        if temporal_median.isChecked() and temporal_median.isEnabled():
+            parts.append(f"median {self.temporal_median_spinbox.value()}")
+        sigma = self.gaussian_filter_spinbox.value()
+        if sigma > 0:
+            parts.append(f"Gauss {sigma:g} px")
+        psf = self.psf_filter_checkbox
+        if psf.isChecked() and psf.isEnabled():
+            parts.append("PSF")
+        summary = ", ".join(parts) if parts else "none"
+        self.filters_groupbox.setSummary(summary[0].upper() + summary[1:])
+
+    def on_edge_spots_changed(self, _state: int = 0) -> None:
+        """Refresh the preview: spots at the frame edge appear or go."""
+        self.window.on_parameters_changed()
 
     def _reset_contrast_and_refresh(self) -> None:
         """Re-derive the contrast and redraw after an identification
@@ -5330,6 +8758,125 @@ class ParametersDialog(lib.Dialog):
         """Handle changes to the parameter boxes."""
         self.window.on_parameters_changed()
 
+    def on_identification_method_changed(self, _index: int = 0) -> None:
+        """Show only the settings of the selected identification method and
+        refresh the preview."""
+        self._update_method_widgets()
+        self.window.on_parameters_changed()
+
+    def _update_method_widgets(self) -> None:
+        """Show the widgets that belong to the selected identification
+        method and hide those of the other one: the threshold settings, the
+        'Same across channels' threshold link and, in split-FOV mode, the
+        per-region threshold column of the ROI table (the regions on the
+        image are relabeled by the next redraw)."""
+        is_wavelet = (
+            self.identification_method() == localize.IDENTIFY_METHOD_WAVELET
+        )
+        self.mng_widget.setVisible(not is_wavelet)
+        self.wavelet_widget.setVisible(is_wavelet)
+        self._update_link_threshold_checkbox()
+        roi_dialog = getattr(self, "roi_dialog", None)
+        if roi_dialog is not None:
+            roi_dialog.update_table()
+
+    def _update_link_threshold_checkbox(self) -> None:
+        """Name the 'Same across channels' threshold link after the
+        settings of the selected identification method."""
+        checkbox = getattr(self, "link_mng_checkbox", None)
+        if checkbox is None:  # built after the identification widgets
+            return
+        if self.identification_method() == localize.IDENTIFY_METHOD_WAVELET:
+            checkbox.setText("Wavelet settings")
+            checkbox.setToolTip(
+                "Use the same identification method and wavelet settings for"
+                "\nevery channel."
+            )
+        else:
+            checkbox.setText("Min. net gradient")
+            checkbox.setToolTip(
+                "Use the same identification method and minimum net gradient"
+                "\nfor every channel."
+            )
+
+    def on_wavelet_changed(self, _value: float = 0.0) -> None:
+        """Store a changed wavelet setting in the split-FOV regions it
+        belongs to and refresh the preview."""
+        # as for the min. net gradient: in split-FOV mode the widgets edit
+        # the selected region's own settings, unless they are only being
+        # synced to a region or hold the channel sum's own settings
+        if not self._syncing_mng and not self._sum_settings_on_dialog():
+            self._store_wavelet_for_regions()
+        if self.identification_method() == localize.IDENTIFY_METHOD_WAVELET:
+            self.window.on_parameters_changed()
+
+    def _store_wavelet_for_regions(self) -> None:
+        """Write the dialog's wavelet settings into the split-FOV region
+        they belong to: the selected one, or every region with none
+        selected (see ``_store_mng_for_regions``). A no-op outside
+        split-FOV mode."""
+        window = self.window
+        settings = self._region_wavelets()
+        if not settings:
+            return
+        current = self.wavelet_settings()
+        index = window.view.selected_roi
+        if index is None or index >= len(settings):
+            window.view.roi_wavelets = [current] * len(settings)
+        else:
+            window.view.roi_wavelets[index] = current
+        if self.roi_dialog is not None:
+            self.roi_dialog.update_table()
+        if not self.preview_checkbox.isChecked():
+            window.draw_frame()  # the region labels carry the threshold
+
+    def identification_method(self) -> str:
+        """The selected identification method, one of
+        ``localize.IDENTIFY_METHODS``."""
+        return IDENTIFICATION_METHODS[
+            self.identification_method_combo.currentText()
+        ]
+
+    def set_identification_method(self, method: str) -> None:
+        """Select an identification method (one of
+        ``localize.IDENTIFY_METHODS``); unknown values select the net
+        gradient."""
+        for label, value in IDENTIFICATION_METHODS.items():
+            if value == method:
+                self.identification_method_combo.setCurrentText(label)
+                return
+        self.identification_method_combo.setCurrentIndex(0)
+
+    def wavelet_noise(self) -> str:
+        """The selected wavelet noise estimate, one of
+        ``wavelet.NOISE_ESTIMATES``."""
+        return WAVELET_NOISE_ESTIMATES[self.wavelet_noise_combo.currentText()]
+
+    def wavelet_settings(self) -> wavelet.WaveletParameters:
+        """The wavelet settings currently on the dialog."""
+        return wavelet.WaveletParameters(
+            threshold=self.wavelet_threshold_spinbox.value(),
+            noise=self.wavelet_noise(),
+            min_area=self.wavelet_min_area_spinbox.value(),
+        )
+
+    def set_wavelet_settings(
+        self, settings: wavelet.WaveletParameters
+    ) -> None:
+        """Put wavelet settings on the dialog's widgets."""
+        self.wavelet_threshold_spinbox.setValue(settings.threshold)
+        self.set_wavelet_noise(settings.noise)
+        self.wavelet_min_area_spinbox.setValue(settings.min_area)
+
+    def set_wavelet_noise(self, noise: str) -> None:
+        """Select a wavelet noise estimate (one of
+        ``wavelet.NOISE_ESTIMATES``); unknown values select the default."""
+        for label, value in WAVELET_NOISE_ESTIMATES.items():
+            if value == noise:
+                self.wavelet_noise_combo.setCurrentText(label)
+                return
+        self.wavelet_noise_combo.setCurrentIndex(0)
+
     def on_camera_changed(self, index: int) -> None:
         """Handle changes to the camera selection."""
         self.set_photon_scalar("gain", 1)
@@ -5343,7 +8890,6 @@ class ParametersDialog(lib.Dialog):
         if "Pixelsize" in cam_config:
             self.pixelsize.setValue(cam_config["Pixelsize"])
         self.update_sensitivity()
-        self.update_qe()
 
         # load 3D calibration
         self.update_z_calib_with_config_path()
@@ -5352,25 +8898,9 @@ class ParametersDialog(lib.Dialog):
         # load the per-pixel sCMOS calibration
         self.update_camera_calib_with_config_path()
 
-    def update_qe(self) -> None:
-        """Update QE. Note that QE is not used in the analysis, the
-        method is kept for backward compatibility."""
-        camera = self.camera.currentText()
-        cam_config = CONFIG["Cameras"][camera]
-        if "Quantum Efficiency" in cam_config:
-            qe = cam_config["Quantum Efficiency"]
-            try:
-                self.qe.setValue(qe)
-            except TypeError:
-                # qe is not a number
-                em_combo = self.emission_combos[camera]
-                wavelength = float(em_combo.currentText())
-                qe = cam_config["Quantum Efficiency"][wavelength]
-                self.qe.setValue(qe)
-
     def on_emission_changed(self) -> None:
-        """Update QE due to change in emission wavelength."""
-        self.update_qe()
+        """Load the calibrations configured for the new emission
+        wavelength."""
         self.update_z_calib_with_config_path()
         self.update_spline_calib_with_config_path()
         self.update_camera_calib_with_config_path()
@@ -5382,6 +8912,11 @@ class ParametersDialog(lib.Dialog):
         if value > self.mng_slider.maximum():
             self.mng_max_spinbox.setValue(value)
         self.mng_slider.setValue(value)
+
+    def on_estimate_mng_clicked(self) -> None:
+        """Estimate the min. net gradient, see
+        ``Window.estimate_min_net_gradient``."""
+        self.window.estimate_min_net_gradient()
 
     def on_mng_slider_changed(self, value: int) -> None:
         """Handle change to the min. net gradient slider."""
@@ -5425,6 +8960,13 @@ class ParametersDialog(lib.Dialog):
             # redraw comes from on_parameters_changed instead
             window.draw_frame()
 
+    def _region_wavelets(self) -> list:
+        """The window's per-region wavelet settings (see
+        ``Window.region_wavelets``); empty for a window that has no
+        split-FOV regions at all, such as the dialog's own tests."""
+        region_wavelets = getattr(self.window, "region_wavelets", None)
+        return region_wavelets() if region_wavelets is not None else []
+
     def _sum_settings_on_dialog(self) -> bool:
         """Whether the dialog holds the channel sum's identification settings
         (see ``Window.show_sum_settings``). The dialog is also built for
@@ -5435,11 +8977,13 @@ class ParametersDialog(lib.Dialog):
 
     def sync_mng_to_selected_region(self) -> None:
         """Show the selected split-FOV region's own threshold on the min.
-        net gradient slider/spinbox, so selecting a region tunes that
-        region. A no-op outside split-FOV mode, with nothing selected or
-        while the slider holds the channel sum's own threshold."""
+        net gradient slider/spinbox, and its own wavelet settings on the
+        wavelet widgets, so selecting a region tunes that region. A no-op
+        outside split-FOV mode, with nothing selected or while the dialog
+        holds the channel sum's own settings."""
         if self._syncing_mng or self._sum_settings_on_dialog():
             return
+        self._sync_wavelet_to_selected_region()
         window = self.window
         mngs = window.region_mngs()
         index = window.view.selected_roi
@@ -5453,6 +8997,25 @@ class ParametersDialog(lib.Dialog):
             # via the spinbox: its handler widens the slider range when the
             # region's value falls outside it
             self.mng_spinbox.setValue(value)
+        finally:
+            self._syncing_mng = False
+
+    def _sync_wavelet_to_selected_region(self) -> None:
+        """Put the selected split-FOV region's wavelet settings on the
+        wavelet widgets (see ``sync_mng_to_selected_region``)."""
+        window = self.window
+        settings = self._region_wavelets()
+        if not settings:
+            return
+        index = window.view.selected_roi
+        if index is None or index >= len(settings):
+            return
+        if settings[index] == self.wavelet_settings():
+            return
+        # the widgets' own handlers refresh the preview
+        self._syncing_mng = True
+        try:
+            self.set_wavelet_settings(settings[index])
         finally:
             self._syncing_mng = False
 
@@ -5612,13 +9175,23 @@ class ParametersDialog(lib.Dialog):
                 return
             channel = mm_info[channel_device_name]
             channels = cam_config["Channel Device"]["Emission Wavelengths"]
-            if channel in channels:
+            if channel in channels and camera in self.emission_combos:
                 wavelength = str(channels[channel])
                 em_combo = self.emission_combos[camera]
                 for index in range(em_combo.count()):
                     if em_combo.itemText(index) == wavelength:
                         em_combo.setCurrentIndex(index)
                         break
+
+    def set_photon_counting(self) -> None:
+        """Set the photon conversion of a photon-counting movie (e.g., a
+        PicoQuant .ptu scan), whose pixel values are photons already: no
+        baseline, sensitivity 1 and no EM gain. sCMOS noise maps describe
+        a camera and are cleared."""
+        self.update_camera_calib(None)
+        self.set_photon_scalar("baseline", 0.0)
+        self.set_photon_scalar("sensitivity", 1.0)
+        self.set_photon_scalar("gain", 1)
 
     def set_camera_parameters(self, info: dict) -> None:
         """Set the camera parameters based on the provided camera
@@ -5640,8 +9213,8 @@ class ParametersDialog(lib.Dialog):
         """Update the sensitivity settings for the current camera."""
         camera = self.camera.currentText()
         cam_config = CONFIG["Cameras"][camera]
-        sensitivity = cam_config["Sensitivity"]
         if "Sensitivity" in cam_config:
+            sensitivity = cam_config["Sensitivity"]
             if not isinstance(sensitivity, dict):
                 self.set_photon_scalar("sensitivity", sensitivity)
             else:
@@ -5849,6 +9422,205 @@ class LocColumnSelectionDialog(lib.Dialog):
             checkbox.setChecked(is_checked)
 
 
+class TaskStatusWidget(QtWidgets.QWidget):
+    """The running task in the status bar: a progress bar, the time
+    left and, if switched on in the user settings, "Play a minigame"
+    (``picasso.gui.minigame``); hidden while nothing runs.
+
+    The window starts its workers with ``Window._start_worker``, which
+    registers them here. Workers that run back to back, e.g., the
+    identification and the fit that follows it, or the channels of a
+    batch, are one task. The progress handlers report the progress
+    (``set_progress``) and the abort and failure handlers how the task
+    ended (``set_outcome``).
+
+    Parameters
+    ----------
+    window : Window
+        The Localize window, whose status bar shows the widget.
+    """
+
+    def __init__(self, window: Window) -> None:
+        super().__init__(window)
+        self._window = window
+        # the animal (if switched on) walks above a thin bar, to keep
+        # the status bar low
+        self.bar = lib_qt.AnimalProgressBar(animal_height=14, bar_height=6)
+        self.bar.set_animal_shown(False)  # read anew for each task
+        self.bar.setTextVisible(False)
+        self.bar.setFixedWidth(120)
+        self.remaining = QtWidgets.QLabel()
+        # room for the usual text, so the message next to it does not
+        # jump with every update
+        self.remaining.setMinimumWidth(
+            self.remaining.fontMetrics().horizontalAdvance(
+                "100 %, 00m:00s left"
+            )
+        )
+        self.play_button = QtWidgets.QToolButton()
+        self.play_button.setIcon(minigame.play_icon())
+        self.play_button.setText(minigame.play_button_text())
+        self.play_button.setToolTip(minigame.play_button_text())
+        self.play_button.setToolButtonStyle(
+            QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.play_button.setAutoRaise(True)
+        self.play_button.clicked.connect(self.play)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        for widget in (self.bar, self.remaining, self.play_button):
+            layout.addWidget(widget)
+        # as wide as its contents: the rest is the message's
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        self._workers: list[QtCore.QThread] = []
+        self._outcome: str | None = None
+        self._message = ""
+        self.link: minigame.TaskLink | None = None
+        window.status_bar.messageChanged.connect(self._on_message)
+        window.status_bar.installEventFilter(self)
+        self.hide()
+
+    #: The message left of the widget keeps at least this many average
+    #: characters; with less room, the Play button shows only its icon.
+    MIN_MESSAGE_CHARS = 45
+
+    def eventFilter(
+        self, watched: QtCore.QObject, event: QtCore.QEvent
+    ) -> bool:
+        """Fit the Play button to the status bar's new width."""
+        if event.type() == QtCore.QEvent.Type.Resize:
+            self._fit_play_button()
+        return False
+
+    def _set_play_text(self, text: str) -> None:
+        self.play_button.setText(text)
+        self.play_button.setToolTip(text)
+        self._fit_play_button()
+
+    def _fit_play_button(self) -> None:
+        """Show the Play button's text only if the message keeps room
+        for ``MIN_MESSAGE_CHARS`` characters; otherwise only its icon,
+        with the text as the tooltip."""
+        window = self._window
+        status_bar = getattr(window, "status_bar", None)
+        if status_bar is None:
+            return
+        button = self.play_button
+        metrics = button.fontMetrics()
+        text_width = metrics.horizontalAdvance(button.text()) + 8
+        compact = (
+            button.toolButtonStyle()
+            == QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        # the permanent widgets as wide as with the text on the button
+        used = self.sizeHint().width() + (text_width if compact else 0)
+        for name in (
+            "pixel_value_label",
+            "batch_label",
+            "status_bar_frame_indicator",
+        ):
+            widget = getattr(window, name, None)
+            if widget is not None and not widget.isHidden():
+                used += widget.sizeHint().width() + 6
+        room = status_bar.width() - used - 24  # margins, size grip
+        wanted = self.MIN_MESSAGE_CHARS * metrics.averageCharWidth()
+        style = (
+            QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly
+            if room < wanted
+            else QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        if button.toolButtonStyle() != style:
+            button.setToolButtonStyle(style)
+
+    def track(self, worker: QtCore.QThread) -> None:
+        """Show the task of ``worker`` until it and the workers started
+        after it finished. Call before ``worker.start()``. Only a
+        ``QThread`` can be followed; anything else (e.g., a stand-in for
+        a worker) runs without the status bar."""
+        if not isinstance(worker, QtCore.QThread):
+            return
+        # the base class's signal: the workers declare a ``finished``
+        # signal of their own
+        QtCore.QThread.finished.__get__(worker, QtCore.QThread).connect(
+            functools.partial(self._on_worker_finished, worker)
+        )
+        self._workers.append(worker)
+        if self.link is None:
+            self._begin()
+
+    def _begin(self) -> None:
+        window = self._window
+        self._outcome = None
+        self._message = window.status_bar.currentMessage()
+        self.link = minigame.TaskLink("Localize", window=window)
+        if self._message:
+            self.link.set_label(self._message)
+        self._set_play_text(minigame.play_button_text())
+        # read anew for every task: the user settings may have changed
+        self.play_button.setVisible(minigame.offered())
+        self.bar.set_animal_shown(lib_qt.progress_animal_shown())
+        self._update_bar()
+        self.show()
+        minigame.follow(self.link)
+
+    def set_progress(self, value: int, maximum: int) -> None:
+        """Show the progress of the current step: ``value`` of
+        ``maximum`` items (0 if unknown) done."""
+        if self.link is None:
+            return
+        self.link.set_progress(value, maximum)
+        self._update_bar()
+
+    def set_outcome(self, outcome: str) -> None:
+        """Report how the task ended, "canceled" or "failed"; default
+        "finished"."""
+        self._outcome = outcome
+
+    def _update_bar(self) -> None:
+        link = self.link
+        maximum = max(link.maximum, 0)
+        self.bar.setRange(0, maximum)
+        text = ""
+        if maximum:
+            value = min(link.value, maximum)
+            self.bar.setValue(value)
+            text = f"{100 * value // maximum} %"
+            remaining = link.time_remaining()
+            if remaining:
+                text += f", {remaining} left"
+        self.remaining.setText(text)
+
+    def _on_message(self, message: str) -> None:
+        # an empty message clears the status bar, e.g., on menu hover
+        if self.link is not None and message:
+            self._message = message
+            self.link.set_label(message)
+
+    def _on_worker_finished(self, worker: QtCore.QThread) -> None:
+        if worker in self._workers:
+            self._workers.remove(worker)
+        if not self._workers:
+            # the finished handlers may start the next worker of the
+            # task from the event loop
+            QtCore.QTimer.singleShot(0, self._end_if_idle)
+
+    def _end_if_idle(self) -> None:
+        if self._workers or self.link is None:
+            return
+        link, self.link = self.link, None
+        self.hide()
+        link.end(self._outcome or "finished", self._message)
+
+    def play(self) -> None:
+        """Open the minigame, showing the running task."""
+        minigame.play(self.link)
+        self._set_play_text(minigame.play_button_text())
+
+
 class Window(QtWidgets.QMainWindow):
     """The main window.
 
@@ -5868,9 +9640,13 @@ class Window(QtWidgets.QMainWindow):
     current_channel : int
         Index of the active channel within ``channels``.
     extra_info : list of dict
-        Movie metadata in a format of a dictionary, with Localize info.
+        Metadata of ``locs``, as returned by the fit (and the steps after
+        it, e.g., the z fit and the drift correction).
     identifications : pd.DataFrame
         Identified spots - frame, position, net gradient.
+    identifications_info : list of dict
+        Metadata of ``identifications``, as returned by
+        ``localize.identify`` or loaded with them.
     last_identification_info : dict
         A dictionary of analysis parameters used for the last operation.
         Used to save user settings when closing the application.
@@ -5892,11 +9668,38 @@ class Window(QtWidgets.QMainWindow):
         The scene for displaying the image.
     status_bar : QtWidgets.QStatusBar
         Status bar displayed in the bottom of the window.
+    toolbar : QtWidgets.QToolBar
+        The most used actions of the menus, see ``toolbars.add_toolbar``.
     view : View
         The main view for displaying the image.
     """
 
-    DOCS_URL = "https://picassosr.readthedocs.io/en/latest/localize.html"
+    DOCS_URL = docs_url("localize.html")
+
+    @property
+    def identifications(self) -> pd.DataFrame | None:
+        """The active channel's identifications, or None."""
+        return self._identifications
+
+    @identifications.setter
+    def identifications(self, value: pd.DataFrame | None) -> None:
+        # the cut spots go with the identifications they were cut for
+        if value is not self.__dict__.get("_identifications"):
+            self.spots = None
+        self._identifications = value
+
+    @property
+    def ready_for_fit(self) -> bool:
+        """Whether spots were identified and are ready to be fitted."""
+        return self._ready_for_fit
+
+    @ready_for_fit.setter
+    def ready_for_fit(self, value: bool) -> None:
+        self._ready_for_fit = value
+        # identifications that may not be fitted any more (e.g. after the
+        # identification parameters changed) need no spots
+        if not value:
+            self.spots = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -5908,11 +9711,24 @@ class Window(QtWidgets.QMainWindow):
         icon = QtGui.QIcon(icon_path)
         self.setWindowIcon(icon)
         self.resize(768, 768)
+        # lifetime display: photon delays of the latest frames, keyed by
+        # (movie, frame, microtime range), and the decay of each movie
+        self._lifetime_cache = {}
+        self._lifetime_decays = {}
         self.parameters_dialog = ParametersDialog(self)
         self.contrast_dialog = ContrastDialog(self)
+        self.lifetime_dialog = LifetimeDialog(self)
+        # the look of the scale bar is shared with SPINNA
+        self.scalebar_options = ScaleBarOptions(
+            "Localize", "Print scale bar length", True, parent=self
+        )
+        self.scalebar_options.changed.connect(self._update_scalebar)
         self.columns_dialog = LocColumnSelectionDialog(self)
         self.metadata_dialog = lib.MetadataDialog(self)
         self.user_settings_dialog = lib.UserSettingsDialog(self)
+        self.user_settings_dialog.saved.connect(
+            self.apply_contrast_slider_setting
+        )
         self.init_menu_bar()
         self.view = View(self)
         self.scene = Scene(self)
@@ -5923,17 +9739,20 @@ class Window(QtWidgets.QMainWindow):
         self.frame_slider.setMaximum(0)
         self.frame_slider.setEnabled(False)
         self.frame_slider.setMaximumHeight(15)
+        self.frame_slider.setToolTip("Frame of the movie shown above.")
         # lay out by the widget's full rect: macOS insets a QSlider's
         # layout rect, which let the contrast row below overlap (and the
         # Auto button paint over) the bottom of the handle
         self.frame_slider.setAttribute(
             QtCore.Qt.WidgetAttribute.WA_LayoutUsesWidgetRect
         )
+        # slim to fit the row; colors from the palette, so that the
+        # slider follows the theme
         self.frame_slider.setStyleSheet(
             """
             QSlider::groove:horizontal {
                 height: 4px;
-                background: #b0b0b0;
+                background: palette(mid);
                 border-radius: 2px;
             }
             QSlider::handle:horizontal {
@@ -5941,7 +9760,10 @@ class Window(QtWidgets.QMainWindow):
                 height: 12px;
                 margin: -5px 0;
                 border-radius: 3px;
-                background: #5a5a5a;
+                background: palette(highlight);
+            }
+            QSlider::handle:horizontal:disabled {
+                background: palette(mid);
             }
             """
         )
@@ -5962,36 +9784,8 @@ class Window(QtWidgets.QMainWindow):
         # Auto toggle at the slider's side, a second view onto the contrast
         # dialog's Auto checkbox. Connected both ways; ``setChecked`` with
         # an unchanged state emits nothing, so the pair does not loop.
-        self.contrast_auto_button = QtWidgets.QToolButton()
-        self.contrast_auto_button.setText("Auto")
-        self.contrast_auto_button.setToolTip(
-            "Set the contrast automatically for each frame?"
-        )
-        self.contrast_auto_button.setCheckable(True)
-        font = self.contrast_auto_button.font()
-        font.setPointSizeF(font.pointSizeF() * 0.8)
-        self.contrast_auto_button.setFont(font)
-        self.contrast_auto_button.setStyleSheet(
-            """
-            QToolButton {
-                border: 1px solid #b0b0b0;
-                border-radius: 3px;
-                padding: 0px 4px;
-                background: transparent;
-            }
-            QToolButton:checked {
-                border-color: #5a5a5a;
-                background: #5a5a5a;
-                color: white;
-            }
-            QToolButton:disabled {
-                border-color: #d8d8d8;
-                color: #b8b8b8;
-            }
-            """
-        )
-        self.contrast_auto_button.setFixedHeight(
-            max(15, self.contrast_auto_button.fontMetrics().height() + 2)
+        self.contrast_auto_button = _bar_toggle_button(
+            "Auto", "Set the contrast automatically for each frame?"
         )
         self.contrast_auto_button.setChecked(
             self.contrast_dialog.auto_checkbox.isChecked()
@@ -6003,13 +9797,27 @@ class Window(QtWidgets.QMainWindow):
         self.contrast_dialog.auto_checkbox.toggled.connect(
             self.contrast_auto_button.setChecked
         )
-        contrast_layout = QtWidgets.QHBoxLayout()
+        # in a widget of their own so that the user settings can hide
+        # them (``contrast_slider``, see ``apply_contrast_slider_setting``)
+        self.contrast_bar = QtWidgets.QWidget()
+        contrast_layout = QtWidgets.QHBoxLayout(self.contrast_bar)
         contrast_layout.setContentsMargins(0, 0, 0, 0)
         contrast_layout.setSpacing(4)
         contrast_layout.addWidget(self.contrast_slider)
         contrast_layout.addWidget(self.contrast_auto_button)
+        # display switch of photon-counting movies, a second view onto
+        # View > Show lifetime (shown for such movies only)
+        self.lifetime_button = _bar_toggle_button(
+            "Lifetime",
+            "Color the pixels by the lifetime of their photons?\n"
+            "Settings: View > Lifetime display...",
+        )
+        self.lifetime_button.setVisible(False)
+        self.lifetime_button.toggled.connect(self.set_lifetime_shown)
+        contrast_layout.addWidget(self.lifetime_button)
         # Channel selector (hidden unless several channels are loaded).
         self.channel_combo = QtWidgets.QComboBox()
+        self.channel_combo.setToolTip("Channel of the movie shown below.")
         self.channel_combo.setVisible(False)
         self.channel_combo.currentIndexChanged.connect(
             self.on_channel_combo_changed
@@ -6021,13 +9829,40 @@ class Window(QtWidgets.QMainWindow):
         central_layout.addWidget(self.channel_combo)
         central_layout.addWidget(self.view)
         central_layout.addWidget(self.frame_slider)
-        central_layout.addLayout(contrast_layout)
+        central_layout.addWidget(self.contrast_bar)
         self.setCentralWidget(central_widget)
-        self.status_bar = self.statusBar()
+        # long messages end with "..." instead of being cut off
+        self.status_bar = lib_qt.use_elided_status_bar(self)
+        # the value of the pixel under the cursor, see update_pixel_value;
+        # shown once a movie is open
+        self.pixel_value_label = QtWidgets.QLabel()
+        self.pixel_value_label.setToolTip(
+            "Position (x, y) and value of the movie pixel under the cursor,"
+            "\nindependent of the contrast. With an identification filter"
+            "\n(or a channel sum) on, the displayed value follows the raw one."
+        )
+        self.pixel_value_label.setVisible(False)
+        # wide enough for a typical value, so that the status message
+        # does not jump while the cursor moves
+        self.pixel_value_label.setMinimumWidth(
+            self.pixel_value_label.fontMetrics().horizontalAdvance(
+                "Pixel x 0000, y 0000: 00,000"
+            )
+        )
+        self.status_bar.addPermanentWidget(self.pixel_value_label)
+        # (frame number, raw frame) of the last raw value read, so that
+        # hovering does not read the frame from disk on every move
+        self._pixel_raw_frame = None
+        self.task_status = TaskStatusWidget(self)
+        self.status_bar.addPermanentWidget(self.task_status)
+        # the movie a batch localization is at, see start_batch_localize
+        self.batch_label = QtWidgets.QLabel()
+        self.batch_label.setVisible(False)
+        self.status_bar.addPermanentWidget(self.batch_label)
         self.status_bar_frame_indicator = QtWidgets.QLabel()
         self.status_bar.addPermanentWidget(self.status_bar_frame_indicator)
 
-        # re-entrancy guard for draw_frame (see on_scroll)
+        # re-entrancy guard for draw_frame
         self._drawing_frame = False
         # Holds the curr movie as a numpy memmap in the format
         # (frame, y, x)
@@ -6036,10 +9871,15 @@ class Window(QtWidgets.QMainWindow):
         # ``identification_movie``. Never used for fitting.
         self._temporal_movie = None
         self._gaussian_movie = None
+        self._psf_movie = None
+        # A split-FOV channel sum is filtered on its reference region alone
+        # and put back in place on the canvas for the display: the
+        # ``[cropped, embedded]`` views of ``identification_movie``.
+        self._sum_region_views = [None, None]
         # The same filter stacks for the channels that are *not* on screen,
         # built for the link-color preview only (see
         # ``channel_identification_movie``): {channel index: [temporal,
-        # gaussian]}.
+        # gaussian, psf]}.
         self._channel_filter_cache = {}
         # This frame's detections per channel while the identification
         # preview draws them, so the link colors can pair spots that have
@@ -6054,8 +9894,15 @@ class Window(QtWidgets.QMainWindow):
         self._link_box_counts = None
         # Dictionary of analysis parameters used for the last operation
         self.last_identification_info = None
+        # Spots (camera counts) cut by the last fit of the active channel's
+        # identifications, which the next fit of them reuses (see
+        # localize.fit). None whenever the identifications are replaced or
+        # go stale (see the identifications and ready_for_fit properties)
+        # and when a movie is loaded.
+        self.spots = None
         # Dataframe of identifcations with fields frame, x and y
         self.identifications = None
+        self.identifications_info = []
         self.ready_for_fit = False
         self.locs = None
         # Snapshot of ``self.locs`` used to draw the FitMarker overlay.
@@ -6073,9 +9920,6 @@ class Window(QtWidgets.QMainWindow):
         self.bead_diagnostics = []
         self.bead_calibration_path = None
         self._active_worker = None
-        # Lateral corrections the last fit applied, as descriptions, for the
-        # saved metadata (see _record_applied_lateral).
-        self._applied_lateral = []
         # Affine-transform (astigmatism) calibration dialog and its worker;
         # both created lazily when the calibration is first opened/run.
         self._affine_dialog = None
@@ -6089,6 +9933,16 @@ class Window(QtWidgets.QMainWindow):
         # ... and for a "Fit" batch that fits every channel (or split-FOV
         # region) on its own, see ``_fit_independent``.
         self._multi_fit = None
+        # Start (time.time()) of the run the user asked for (Identify, Fit,
+        # Localize, a calibration); its sound notification plays once, at
+        # the end of the run's last step (see _notify_job_finished).
+        self._job_t0 = None
+        # Bookkeeping for "Batch localize", which opens and localizes
+        # several movies in turn; None when not running.
+        self._batch = None
+        self._batch_timer = QtCore.QTimer(self)
+        self._batch_timer.setInterval(BATCH_POLL_INTERVAL)
+        self._batch_timer.timeout.connect(self._batch_poll)
         # Split-FOV region currently being fitted on its own: its label is
         # appended to every file that fit writes (see channel_output_base).
         self._region_suffix = ""
@@ -6130,6 +9984,14 @@ class Window(QtWidgets.QMainWindow):
         self._load_worker = None
         self._load_progress = None
         self._load_filename = ""
+        self._load_index = 0
+        self._load_slot = (0.0, 1.0)
+        self._load_phase_busy = True
+        # label of the running fit's current phase (see ``on_fit_phase``)
+        self._fit_phase = ""
+        # the estimated PSF sigma of a running multi-emitter fit, shown
+        # before its progress (see ``on_multi_emitter_psf_sigma``)
+        self._fit_status_prefix = ""
         # Canceled loads, winding down on their own (see
         # ``_on_load_canceled``); kept referenced until their thread ends.
         self._detached_loads = []
@@ -6144,10 +10006,16 @@ class Window(QtWidgets.QMainWindow):
             app.aboutToQuit.connect(self._stop_movie_load)
 
         self.load_user_settings()
+        lib.notify_config_load_error(self)
 
-    def load_user_settings(self) -> None:
-        """Load user settings based on the last-used parameters."""
-        settings = io.load_user_settings()
+    def _load_pwd_box_gradient(self, settings: dict) -> list:
+        """Restore the last-used working directory, box size and gradient.
+
+        Returns
+        -------
+        list
+            The working directory (``pwd``), for storing on ``self``.
+        """
         pwd = []
         box_size = []
         gradient = []
@@ -6164,7 +10032,10 @@ class Window(QtWidgets.QMainWindow):
             self.parameters_dialog.box_spinbox.setValue(box_size)
         if type(gradient) is int:
             self.parameters_dialog.mng_slider.setValue(gradient)
+        return pwd
 
+    def _load_filter_settings(self, settings: dict) -> None:
+        """Restore the last-used temporal median and Gaussian filter."""
         temporal_median = settings["Localize"].get("temporal_median", None)
         if type(temporal_median) is int and temporal_median > 0:
             self.parameters_dialog.temporal_median_spinbox.setValue(
@@ -6181,9 +10052,53 @@ class Window(QtWidgets.QMainWindow):
             self.parameters_dialog.gaussian_filter_spinbox.setValue(
                 float(gaussian_sigma)
             )
+        edge_spots = settings["Localize"].get("edge_spots", None)
+        if isinstance(edge_spots, bool):
+            self.parameters_dialog.edge_spots_checkbox.setChecked(edge_spots)
+        psf_filter_on = settings["Localize"].get("psf_filter_on", None)
+        if isinstance(psf_filter_on, bool):
+            self.parameters_dialog.psf_filter_checkbox.setChecked(
+                psf_filter_on
+            )
+        self._load_identification_method_settings(settings)
 
-        # Restore the last-used fitting model and optimizer. The model must
-        # be set first, since it repopulates the optimizer combobox.
+    def _load_identification_method_settings(self, settings: dict) -> None:
+        """Restore the last-used identification method and wavelet
+        settings; invalid stored values keep the defaults."""
+        dialog = self.parameters_dialog
+        stored = settings["Localize"]
+        try:
+            params = wavelet.WaveletParameters(
+                threshold=stored.get(
+                    "wavelet_threshold",
+                    DEFAULT_PARAMETERS["Wavelet Threshold"],
+                ),
+                noise=stored.get(
+                    "wavelet_noise",
+                    DEFAULT_PARAMETERS["Wavelet Noise Estimate"],
+                ),
+                min_area=stored.get(
+                    "wavelet_min_area", DEFAULT_PARAMETERS["Wavelet Min. Area"]
+                ),
+            )
+        except (TypeError, ValueError):
+            params = wavelet.WaveletParameters()
+        dialog.wavelet_threshold_spinbox.setValue(params.threshold)
+        dialog.set_wavelet_noise(params.noise)
+        dialog.wavelet_min_area_spinbox.setValue(params.min_area)
+        dialog.set_identification_method(
+            stored.get(
+                "identification_method",
+                DEFAULT_PARAMETERS["Identification Method"],
+            )
+        )
+
+    def _load_fit_settings(self, settings: dict) -> None:
+        """Restore the last-used fitting model, optimizer and fit mode.
+
+        The model must be set first, since it repopulates the optimizer
+        combobox.
+        """
         fit_model = settings["Localize"].get("fit_model", None)
         if fit_model is not None:
             index = self.parameters_dialog.fit_model.findText(fit_model)
@@ -6201,38 +10116,140 @@ class Window(QtWidgets.QMainWindow):
             index = self.parameters_dialog.fit_mode_combo.findText(fit_mode)
             if index >= 0:
                 self.parameters_dialog.fit_mode_combo.setCurrentIndex(index)
+        self._load_multi_emitter_settings(
+            settings["Localize"].get("multi_emitter")
+        )
+        self._load_vectorfit_settings(settings["Localize"].get("vectorfit"))
 
+    def _load_vectorfit_settings(self, saved: dict | None) -> None:
+        """Put the saved VectorFit settings on the dialog. Unknown keys are
+        ignored and missing ones take their defaults; if a value is invalid,
+        the dialog keeps what it had."""
+        if not isinstance(saved, dict):
+            return
+        known = {
+            key: value
+            for key, value in saved.items()
+            if key in vectorfit.DEFAULT_PARAMETERS
+        }
+        dialog = self.parameters_dialog
+        previous = dialog.vectorfit_parameters()
+        try:
+            dialog.set_vectorfit_parameters(known)
+        except (TypeError, ValueError):
+            # a hand-edited file: a value of the wrong type or out of range
+            dialog.set_vectorfit_parameters(previous)
+
+    def _load_multi_emitter_settings(self, saved: dict | None) -> None:
+        """Put the saved multi-emitter settings on the dialog; values that
+        are missing or invalid keep the defaults."""
+        if not isinstance(saved, dict):
+            return
+        dialog = self.parameters_dialog
+        for key, spinbox in (
+            ("snr_threshold", dialog.snr_threshold_spinbox),
+            ("psf_sigma", dialog.psf_sigma_spinbox),
+            ("max_cycles", dialog.max_cycles_spinbox),
+            ("peak_radius", dialog.peak_radius_spinbox),
+            ("background_sigma", dialog.background_sigma_spinbox),
+            ("fit_region_size", dialog.fit_region_spinbox),
+        ):
+            value = saved.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                spinbox.setValue(value)
+        estimate = saved.get("estimate_psf_sigma")
+        if isinstance(estimate, bool):
+            dialog.psf_sigma_estimate_checkbox.setChecked(estimate)
+        search_z = saved.get("peak_search_z")
+        if isinstance(search_z, str):
+            dialog.peak_search_z_edit.setText(search_z)
+        model = saved.get("psf_model")
+        for name, value in MULTI_EMITTER_PSF_MODELS.items():
+            if value == model:
+                dialog.psf_model_combo.setCurrentText(name)
+
+    def load_user_settings(self) -> None:
+        """Load user settings based on the last-used parameters."""
+        settings = io.load_user_settings()
+        pwd = self._load_pwd_box_gradient(settings)
+        self._load_filter_settings(settings)
+        self._load_fit_settings(settings)
         self.pwd = pwd
+        self.apply_contrast_slider_setting()
+
+    def apply_contrast_slider_setting(self) -> None:
+        """Show or hide the contrast slider below the movie, as set by
+        ``contrast_slider`` in the user settings (shown by default)."""
+        self.contrast_bar.setVisible(
+            lib.contrast_slider_setting("Localize", True)
+        )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Close the application, save user settings."""
         settings = io.load_user_settings()
+        settings["Localize"][LifetimeDialog.SETTINGS_KEY] = (
+            self.lifetime_dialog.settings()
+        )
         if self.movie_path != []:
             settings["Localize"]["PWD"] = os.path.dirname(self.movie_path)
-            settings["Localize"][
-                "box_size"
-            ] = self.parameters_dialog.box_spinbox.value()
-            settings["Localize"][
-                "gradient"
-            ] = self.parameters_dialog.mng_slider.value()
-        settings["Localize"][
-            "temporal_median"
-        ] = self.parameters_dialog.temporal_median_spinbox.value()
-        settings["Localize"][
-            "temporal_median_on"
-        ] = self.parameters_dialog.temporal_median_checkbox.isChecked()
-        settings["Localize"][
-            "gaussian_filter_sigma"
-        ] = self.parameters_dialog.gaussian_filter_spinbox.value()
-        settings["Localize"][
-            "fit_model"
-        ] = self.parameters_dialog.fit_model.currentText()
-        settings["Localize"][
-            "fit_optimizer"
-        ] = self.parameters_dialog.fit_optimizer.currentText()
-        settings["Localize"][
-            "fit_mode"
-        ] = self.parameters_dialog.fit_mode_combo.currentText()
+            settings["Localize"]["box_size"] = (
+                self.parameters_dialog.box_spinbox.value()
+            )
+            settings["Localize"]["gradient"] = (
+                self.parameters_dialog.mng_slider.value()
+            )
+        settings["Localize"]["temporal_median"] = (
+            self.parameters_dialog.temporal_median_spinbox.value()
+        )
+        settings["Localize"]["temporal_median_on"] = (
+            self.parameters_dialog.temporal_median_checkbox.isChecked()
+        )
+        settings["Localize"]["gaussian_filter_sigma"] = (
+            self.parameters_dialog.gaussian_filter_spinbox.value()
+        )
+        settings["Localize"]["edge_spots"] = (
+            self.parameters_dialog.edge_spots_checkbox.isChecked()
+        )
+        settings["Localize"]["psf_filter_on"] = (
+            self.parameters_dialog.psf_filter_checkbox.isChecked()
+        )
+        settings["Localize"]["identification_method"] = (
+            self.parameters_dialog.identification_method()
+        )
+        settings["Localize"]["wavelet_threshold"] = (
+            self.parameters_dialog.wavelet_threshold_spinbox.value()
+        )
+        settings["Localize"]["wavelet_noise"] = (
+            self.parameters_dialog.wavelet_noise()
+        )
+        settings["Localize"]["wavelet_min_area"] = (
+            self.parameters_dialog.wavelet_min_area_spinbox.value()
+        )
+        settings["Localize"]["fit_model"] = (
+            self.parameters_dialog.fit_model.currentText()
+        )
+        settings["Localize"]["fit_optimizer"] = (
+            self.parameters_dialog.fit_optimizer.currentText()
+        )
+        settings["Localize"]["fit_mode"] = (
+            self.parameters_dialog.fit_mode_combo.currentText()
+        )
+        dialog = self.parameters_dialog
+        settings["Localize"]["multi_emitter"] = {
+            "psf_model": dialog.multi_emitter_psf_model(),
+            "snr_threshold": dialog.snr_threshold_spinbox.value(),
+            "psf_sigma": dialog.psf_sigma_spinbox.value(),
+            "estimate_psf_sigma": (
+                dialog.psf_sigma_estimate_checkbox.isChecked()
+            ),
+            "max_cycles": dialog.max_cycles_spinbox.value(),
+            "peak_radius": dialog.peak_radius_spinbox.value(),
+            "background_sigma": dialog.background_sigma_spinbox.value(),
+            "peak_search_z": dialog.peak_search_z_edit.text(),
+            # 2 is "Auto"
+            "fit_region_size": dialog.fit_region_spinbox.value(),
+        }
+        settings["Localize"]["vectorfit"] = dialog.vectorfit_parameters()
         settings["Localize"]["Columns to save"] = {
             column: checkbox.isChecked()
             for column, checkbox in (
@@ -6323,44 +10340,31 @@ class Window(QtWidgets.QMainWindow):
         file_menu.addAction(select_columns_action)
         file_menu.addSeparator()
         export_current_action = file_menu.addAction("Export current view...")
+        export_current_action.setIcon(theme.icon("export-view"))
         export_current_action.setShortcut("Ctrl+E")
         export_current_action.triggered.connect(self.export_current)
         metadata_action = file_menu.addAction("Show metadata...")
+        metadata_action.setIcon(theme.icon("metadata"))
         metadata_action.setShortcut("Ctrl+M")
         metadata_action.triggered.connect(self.show_metadata)
         file_menu.addAction(metadata_action)
 
         file_menu.addSeparator()
-        sounds_menu = file_menu.addMenu("Sound notifications")
-        sounds_actiongroup = QtGui.QActionGroup(file_menu)
-        default_sound_path = lib.get_sound_notification_path()  # last used
-        default_sound_name = os.path.basename(str(default_sound_path))
-        for sound in lib.get_available_sound_notifications():
-            sound_name = os.path.splitext(str(sound))[0].replace("_", " ")
-            action = sounds_actiongroup.addAction(
-                QtGui.QAction(sound_name, sounds_menu, checkable=True)
-            )
-            action.setObjectName(sound)  # store full name
-            if default_sound_name == sound:
-                action.setChecked(True)
-            sounds_menu.addAction(action)
-        sounds_actiongroup.triggered.connect(lib.set_sound_notification)
-        sounds_menu.addSeparator()
-        open_sounds_action = sounds_menu.addAction(
-            "Open notification sounds folder..."
-        )
-        open_sounds_action.triggered.connect(
-            lib.open_sound_notifications_folder
-        )
+        lib.add_sound_notifications_menu(file_menu)
         picasso_settings_action = file_menu.addAction("Picasso settings...")
+        picasso_settings_action.setIcon(theme.icon("picasso-settings"))
         picasso_settings_action.triggered.connect(
             self.user_settings_dialog.show
         )
+        theme.add_menu_action(file_menu)
+        shortcuts.add_menu_action(file_menu)
         open_config_action = file_menu.addAction(
             "Open camera config file location"
         )
+        open_config_action.setIcon(theme.icon("open"))
         open_config_action.triggered.connect(self.open_config_location)
         help_action = file_menu.addAction("Help")
+        help_action.setIcon(theme.icon("help"))
         help_action.triggered.connect(
             lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.DOCS_URL))
         )
@@ -6407,6 +10411,7 @@ class Window(QtWidgets.QMainWindow):
         last_frame_action.triggered.connect(self.last_frame)
         view_menu.addAction(last_frame_action)
         go_to_frame_action = view_menu.addAction("Go to frame...")
+        go_to_frame_action.setIcon(theme.icon("go-to"))
         go_to_frame_action.setShortcut("Ctrl+G")
         go_to_frame_action.triggered.connect(self.to_frame)
         view_menu.addAction(go_to_frame_action)
@@ -6426,14 +10431,16 @@ class Window(QtWidgets.QMainWindow):
         self.next_channel_action.setEnabled(False)
         view_menu.addAction(self.next_channel_action)
         view_menu.addSeparator()
-        zoom_in_action = view_menu.addAction("Zoom in")
-        zoom_in_action.setShortcuts(["Ctrl++", "Ctrl+="])
-        zoom_in_action.triggered.connect(self.zoom_in)
-        view_menu.addAction(zoom_in_action)
-        zoom_out_action = view_menu.addAction("Zoom out")
-        zoom_out_action.setShortcut("Ctrl+-")
-        zoom_out_action.triggered.connect(self.zoom_out)
-        view_menu.addAction(zoom_out_action)
+        # zooming is not in the menu (the mouse does it), but its
+        # shortcuts work in the whole window
+        for text, keys, slot in (
+            ("Zoom in", ["Ctrl++", "Ctrl+="], self.zoom_in),
+            ("Zoom out", ["Ctrl+-"], self.zoom_out),
+        ):
+            action = QtGui.QAction(text, self)
+            action.setShortcuts(keys)
+            action.triggered.connect(slot)
+            self.addAction(shortcuts.register(action, text))
         fit_in_view_action = view_menu.addAction("Fit image to window")
         fit_in_view_action.setShortcut("Ctrl+W")
         fit_in_view_action.triggered.connect(self.fit_in_view)
@@ -6442,12 +10449,30 @@ class Window(QtWidgets.QMainWindow):
         constract_action = view_menu.addAction("Contrast...")
         constract_action.setShortcut("Ctrl+C")
         constract_action.triggered.connect(self.contrast_dialog.show)
+        # in the menu only, not on the toolbar
+        constract_action.setIcon(theme.icon("contrast"))
         view_menu.addAction(constract_action)
+        # photon-counting movies only (shown in update_lifetime_controls)
+        self.lifetime_action = view_menu.addAction("Show lifetime")
+        self.lifetime_action.setCheckable(True)
+        self.lifetime_action.setVisible(False)
+        self.lifetime_action.toggled.connect(self.set_lifetime_shown)
+        self.lifetime_settings_action = view_menu.addAction(
+            "Lifetime display..."
+        )
+        self.lifetime_settings_action.setVisible(False)
+        self.lifetime_settings_action.triggered.connect(
+            self.lifetime_dialog.show
+        )
         self.scalebar_action = view_menu.addAction("Show scale bar")
         self.scalebar_action.setCheckable(True)
         self.scalebar_action.setChecked(False)
-        self.scalebar_action.triggered.connect(self.draw_frame)
+        self.scalebar_action.triggered.connect(self._update_scalebar)
         view_menu.addAction(self.scalebar_action)
+        scalebar_settings_action = view_menu.addAction("Scale bar settings...")
+        scalebar_settings_action.triggered.connect(
+            lambda: self.scalebar_options.show_dialog(self)
+        )
 
         """ Analyze """
         analyze_menu = menu_bar.addMenu("Analyze")
@@ -6458,16 +10483,23 @@ class Window(QtWidgets.QMainWindow):
         analyze_menu.addSeparator()
         identify_action = analyze_menu.addAction("Identify")
         identify_action.setShortcut("Ctrl+I")
-        identify_action.triggered.connect(self.identify)
+        identify_action.triggered.connect(
+            lambda *_: self._run_job(self.identify)
+        )
         analyze_menu.addAction(identify_action)
         fit_action = analyze_menu.addAction("Fit")
         fit_action.setShortcut("Ctrl+F")
-        fit_action.triggered.connect(self.fit)
+        fit_action.triggered.connect(lambda *_: self._run_job(self.fit))
         analyze_menu.addAction(fit_action)
         localize_action = analyze_menu.addAction("Localize (Identify && Fit)")
         localize_action.setShortcut("Ctrl+L")
-        localize_action.triggered.connect(self.localize)
+        localize_action.triggered.connect(
+            lambda *_: self._run_job(self.localize)
+        )
         analyze_menu.addAction(localize_action)
+        batch_localize_action = analyze_menu.addAction("Batch localize...")
+        batch_localize_action.triggered.connect(self.batch_localize_dialog)
+        analyze_menu.addAction(batch_localize_action)
         analyze_menu.addSeparator()
         self.abort_action = analyze_menu.addAction("Abort")
         self.abort_action.setShortcut("Ctrl+.")
@@ -6482,14 +10514,24 @@ class Window(QtWidgets.QMainWindow):
             "Calibrate astigmatism (Gaussian)"
         )
         calibrate_z_action.triggered.connect(self.calibrate_z)
+        calibrate_z_phasor_action = threed_menu.addAction(
+            "Calibrate astigmatism (phasor)"
+        )
+        calibrate_z_phasor_action.setToolTip(
+            "Calibrate astigmatic z for the phasor model from a bead z\n"
+            "stack: the ratio of the x and y phasor magnitudes against z\n"
+            "(Martens et al., J. Chem. Phys. 2018)."
+        )
+        calibrate_z_phasor_action.triggered.connect(self.calibrate_z_phasor)
 
         calibrate_affine_action = threed_menu.addAction(
             "Calibrate lateral transform (astigmatism / chromatic)..."
         )
         calibrate_affine_action.setToolTip(
-            "Fit a lateral correction from two bead images and append\n"
-            "it to any calibration (Gaussian, spline, or a new\n"
-            "standalone lateral calibration). Several corrections stack\n"
+            "Fit a lateral correction from two bead images, or enter a\n"
+            "matrix from other software, and append it to any\n"
+            "calibration (Gaussian, spline, or a new standalone\n"
+            "lateral calibration). Several corrections stack\n"
             "and are applied one after another."
         )
         calibrate_affine_action.triggered.connect(self.calibrate_affine)
@@ -6499,9 +10541,13 @@ class Window(QtWidgets.QMainWindow):
 
         register_menu = threed_menu.addMenu("Register channels (2D)")
         register_menu.setToolTip(
-            "Measure where each loaded channel sits relative to the first,\n"
-            "and save it as a standalone registration for the multichannel\n"
-            "2D spherical Gaussian fit."
+            "Measure the channel registration - one coordinate transform per\n"
+            "channel that maps a position in the reference (first) channel "
+            "to\n"
+            "where the same molecule appears in that channel - and save it "
+            "as\n"
+            "a standalone registration for the multichannel 2D spherical\n"
+            "Gaussian fit."
         )
         register_beads_action = register_menu.addAction("From bead data...")
         register_beads_action.setToolTip(
@@ -6566,6 +10612,25 @@ class Window(QtWidgets.QMainWindow):
 
         self.plugin_menu = menu_bar.addMenu("Plugins")  # do not delete
 
+        # toolbar of the most used actions, shared with the menus
+        self.toolbar = toolbars.add_toolbar(
+            self,
+            "Localize toolbar",
+            [
+                (open_action, "open-movie", "Open movie"),
+                (save_action, "save", "Save"),
+                None,
+                (parameters_action, "parameters", "Parameters"),
+                (identify_action, "identify"),
+                (fit_action, "fit"),
+                (localize_action, "localize", "Localize"),
+                (self.abort_action, "abort"),
+                None,
+                (fit_in_view_action, "fit-view", "Fit view"),
+            ],
+        )
+        shortcuts.install(self, "Localize")
+
     def open_config_location(self) -> None:
         """Open the folder holding the camera config file in the system
         file browser."""
@@ -6581,19 +10646,26 @@ class Window(QtWidgets.QMainWindow):
 
     @property
     def camera_info(self) -> dict[str, float]:
-        """Camera information, baseline, EM gain, sensitivity and QE."""
+        """Camera information, baseline, EM gain, sensitivity and pixel
+        size."""
         camera_info = {}
         camera_info["Baseline"] = self.parameters_dialog.baseline.value()
         camera_info["Gain"] = self.parameters_dialog.gain.value()
         camera_info["Sensitivity"] = self.parameters_dialog.sensitivity.value()
-        camera_info["Qe"] = self.parameters_dialog.qe.value()
         camera_info["Pixelsize"] = self.parameters_dialog.pixelsize.value()
         return camera_info
 
     def calibrate_z(self) -> None:
         """Use the loaded movie to obtain z-calibration data for 3D
         fitting using astigmatism."""
+        self._job_t0 = time.time()
         self.localize(calibrate_z=True)
+
+    def calibrate_z_phasor(self) -> None:
+        """Use the loaded movie to obtain an astigmatic z calibration for
+        the phasor model."""
+        self._job_t0 = time.time()
+        self.localize(calibrate_z=True, calibration_model=PHASOR_MODEL)
 
     def calibrate_affine(self) -> None:
         """Open the affine-transform calibration dialog (astigmatism or
@@ -6620,6 +10692,9 @@ class Window(QtWidgets.QMainWindow):
         the result to the selected calibration file. Called when the
         affine-transform calibration dialog is accepted."""
         dialog = self._affine_dialog
+        if dialog.source == "matrix":
+            self._save_lateral_matrix(dialog)
+            return
         ref_path = dialog.reference_path
         target_path = dialog.target_path
         calib_path = dialog.calibration_path
@@ -6645,12 +10720,14 @@ class Window(QtWidgets.QMainWindow):
         def _pixelsize_prompt() -> float | None:
             """Ask for the camera pixel size (GUI thread). ``None`` on
             cancel, which aborts the calibration."""
-            pixelsize, ok = QtWidgets.QInputDialog.getInt(
+            pixelsize, ok = QtWidgets.QInputDialog.getDouble(
                 self,
                 "Camera pixel size (nm)",
                 "Enter camera pixel size in nm:",
-                130,
-                min=0,
+                _default_pixelsize(self),
+                0.01,
+                1e6,
+                2,
             )
             return float(pixelsize) if ok else None
 
@@ -6661,7 +10738,9 @@ class Window(QtWidgets.QMainWindow):
             transform_type=transform_type,
             model=model,
             box=self.parameters["Box Size"],
-            minimum_ng=self.parameters_dialog.mng_slider.value(),
+            # the bead images are no split-FOV regions, so the dialog's
+            # single settings apply
+            identification_method=self._shared_identification_method(),
             prompt_for_path=self._prompt_for_path,
             pixelsize_prompt=_pixelsize_prompt,
         )
@@ -6672,7 +10751,49 @@ class Window(QtWidgets.QMainWindow):
         worker.canceled.connect(self.on_affine_calibration_canceled)
         self.affine_calibration_worker = worker
         self.status_bar.showMessage("Calibrating lateral transform ...")
-        worker.start()
+        self._start_worker(worker)
+
+    def _save_lateral_matrix(self, dialog: CalibrateAffineDialog) -> None:
+        """Append the matrix entered in the lateral-transform dialog to the
+        selected calibration file. Instant, so it runs on the GUI thread."""
+        calib_path = dialog.calibration_path
+        if not calib_path:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Calibrate lateral transform",
+                "Select a calibration file, or 'New' to start one.",
+            )
+            return
+        kwargs = dialog.matrix_kwargs()
+        try:
+            # one from before Picasso 1.0 (camera pixels) is converted to
+            # nm with the pixel size entered in the dialog
+            calibration = (
+                io.load_any_calibration(
+                    calib_path, pixelsize=kwargs["pixelsize"]
+                )
+                if os.path.exists(calib_path)
+                else {}
+            )
+            with warnings.catch_warnings():
+                # the dialog's readout already shows the warning
+                warnings.simplefilter("ignore")
+                calibration = localize.lateral_transform_from_matrix(
+                    dialog.matrix_text,
+                    calibration=calibration,
+                    transform_type=dialog.transform_type,
+                    **kwargs,
+                )
+            io.save_any_calibration(calib_path, calibration)
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            QtWidgets.QMessageBox.warning(
+                self, "Calibrate lateral transform", str(e)
+            )
+            return
+        self.status_bar.showMessage(
+            f"{dialog.transform_type.capitalize()} correction appended to "
+            f"{os.path.basename(calib_path)}."
+        )
 
     def _on_affine_prompt_requested(
         self, callback, args_kwargs, holder: dict
@@ -6734,79 +10855,36 @@ class Window(QtWidgets.QMainWindow):
         self.affine_calibration_worker = None
         self.status_bar.showMessage("Lateral calibration canceled.")
 
-    def calibrate_camera(self) -> None:
-        """Characterize the sCMOS camera from a dark movie.
+    @staticmethod
+    def _load_camera_calibration_movies(
+        dark_path: str, light_paths: list[str]
+    ) -> tuple:
+        """Load the dark movie and any bright movies for a calibration.
 
-        Optionally also a bright series, which is what makes a per-pixel gain
-        map possible; without it the scalar Sensitivity keeps being used.
-        The dark movie is a separate acquisition from the data, so this never
-        reuses the currently loaded movie.
+        Returns
+        -------
+        tuple
+            ``(dark_movie, light_movies)``.
         """
+        dark_movie, _ = io.load_movie(dark_path)
+        light_movies = []
+        for path in light_paths:
+            movie, _ = io.load_movie(path)
+            light_movies.append(movie)
+        return dark_movie, light_movies
 
-        (
-            dark_path,
-            light_paths,
-            light_levels,
-            level_unit,
-            out_path,
-            accepted,
-        ) = CameraCalibrationDialog.getCalibrationSpecs(self)
-        if not accepted or not dark_path or not out_path:
-            return
-
-        try:
-            dark_movie, _ = io.load_movie(dark_path)
-            light_movies = []
-            for path in light_paths:
-                movie, _ = io.load_movie(path)
-                light_movies.append(movie)
-            total = len(dark_movie) + sum(len(m) for m in light_movies)
-        except Exception as error:
-            QtWidgets.QMessageBox.critical(
-                self, "Camera calibration", str(error)
-            )
-            return
-        progress = lib.ProgressDialog("Characterizing camera", 0, total, self)
-        progress.init()
-        try:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                calibration = scmos.calibrate_scmos(
-                    dark_movie,
-                    light_movies or None,
-                    progress_callback=progress.set_value,
-                    dark_path=dark_path,
-                    bright_paths=light_paths,
-                    bright_levels=light_levels,
-                    level_unit=level_unit,
-                )
-        except Exception as error:
-            progress.close()
-            QtWidgets.QMessageBox.critical(
-                self, "Camera calibration", str(error)
-            )
-            return
-        finally:
-            progress.close()
-        if calibration is None:
-            return
-
-        calibration["Path"] = out_path
-        io.save_camera_calibration(out_path, calibration)
-        self.update_camera_calib_from_worker(out_path)
-        # A few summary numbers cannot show a dead column, a bright corner or
-        # a cluster of hot pixels, so the maps go next to the calibration as
-        # a diagnostic image.
-        plot_path = scmos.plot_path(out_path)
-        try:
-            scmos.save_calibration_plot(calibration, plot_path)
-        except Exception as error:
-            plot_path = None
-            plot_error = str(error)
-
+    @staticmethod
+    def _camera_calibration_summary_lines(
+        calibration: dict,
+        out_path: str,
+        caught: list,
+        plot_path: str | None,
+        plot_error: str | None,
+    ) -> list[str]:
+        """Build the informational message shown after a calibration run."""
         lines = [
             f"Frames used: {calibration['Frames']}",
-            "Offset: median " f"{calibration['Offset median (ADU)']:.2f} ADU",
+            f"Offset: median {calibration['Offset median (ADU)']:.2f} ADU",
             "Readout variance: median "
             f"{calibration['Variance median (ADU^2)']:.2f}, max "
             f"{calibration['Variance max (ADU^2)']:.1f} ADU^2",
@@ -6834,6 +10912,81 @@ class Window(QtWidgets.QMainWindow):
             )
         else:
             lines.append(f"Maps and histograms: {plot_path}")
+        return lines
+
+    def calibrate_camera(self) -> None:
+        """Characterize the sCMOS camera from a dark movie.
+
+        Optionally also a bright series, which is what makes a per-pixel gain
+        map possible; without it the scalar Sensitivity keeps being used.
+        The dark movie is a separate acquisition from the data, so this never
+        reuses the currently loaded movie.
+        """
+
+        (
+            dark_path,
+            light_paths,
+            light_levels,
+            level_unit,
+            out_path,
+            accepted,
+        ) = CameraCalibrationDialog.getCalibrationSpecs(self)
+        if not accepted or not dark_path or not out_path:
+            return
+
+        try:
+            dark_movie, light_movies = self._load_camera_calibration_movies(
+                dark_path, light_paths
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self, "Camera calibration", str(error)
+            )
+            return
+        # calibrate_scmos reports one phase per movie, each with its own
+        # maximum
+        progress = lib.ProgressDialog("Characterizing camera", 0, 0, self)
+        progress.init()
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                calibration = scmos.calibrate_scmos(
+                    dark_movie,
+                    light_movies or None,
+                    progress=progress,
+                    dark_path=dark_path,
+                    bright_paths=light_paths,
+                    bright_levels=light_levels,
+                    level_unit=level_unit,
+                )
+        except Exception as error:
+            progress.close()
+            QtWidgets.QMessageBox.critical(
+                self, "Camera calibration", str(error)
+            )
+            return
+        finally:
+            progress.close()
+        if calibration is None:
+            return
+
+        calibration["Path"] = out_path
+        io.save_camera_calibration(out_path, calibration)
+        self.update_camera_calib_from_worker(out_path)
+        # A few summary numbers cannot show a dead column, a bright corner or
+        # a cluster of hot pixels, so the maps go next to the calibration as
+        # a diagnostic image.
+        plot_path = scmos.plot_path(out_path)
+        plot_error = None
+        try:
+            scmos.save_calibration_plot(calibration, plot_path)
+        except Exception as error:
+            plot_path = None
+            plot_error = str(error)
+
+        lines = self._camera_calibration_summary_lines(
+            calibration, out_path, caught, plot_path, plot_error
+        )
         QtWidgets.QMessageBox.information(
             self, "Camera calibration", "\n".join(lines)
         )
@@ -6869,13 +11022,11 @@ class Window(QtWidgets.QMainWindow):
                 self, "Camera calibration", str(error)
             )
             return
-        progress = lib.ProgressDialog(
-            "Checking calibration", 0, len(movie), self
-        )
+        progress = lib.ProgressDialog("Checking calibration", 0, 0, self)
         progress.init()
         try:
             report = scmos.validate_calibration(
-                calibration, movie, progress_callback=progress.set_value
+                calibration, movie, progress=progress
             )
         except Exception as error:
             progress.close()
@@ -6935,7 +11086,9 @@ class Window(QtWidgets.QMainWindow):
             source=source,
             movies=movies,
             box=self.parameters["Box Size"],
-            minimum_ng=self.parameters["Min. Net Gradient"],
+            identification_method=localize.IdentificationParameters.from_info(
+                self.parameters
+            ).method,
             channel_paths=channel_paths,
             regions=regions,
             path=path,
@@ -6951,7 +11104,7 @@ class Window(QtWidgets.QMainWindow):
             self.on_channel_registration_failed
         )
         self.status_bar.showMessage("Registering channels...")
-        self.registration_worker.start()
+        self._start_worker(self.registration_worker)
 
     def _registration_regions(self) -> list | None:
         """The drawn ROIs as channel regions, or None for separate movies."""
@@ -6959,8 +11112,27 @@ class Window(QtWidgets.QMainWindow):
             return None
         return [list(map(list, r)) for r in self.view.rois]
 
+    def _still_running(self, worker_name: str, title: str, what: str) -> bool:
+        """Whether the worker stored as ``worker_name`` has not finished yet,
+        in which case the user is told so.
+
+        Starting another one would drop the last reference to the running
+        thread, and a QThread destroyed while it runs aborts the
+        application."""
+        worker = getattr(self, worker_name, None)
+        if worker is None or not worker.isRunning():
+            return False
+        QtWidgets.QMessageBox.information(
+            self, title, f"A {what} is already running."
+        )
+        return True
+
     def _check_registration_channels(self) -> bool:
         """Whether enough channels are loaded to register anything."""
+        if self._still_running(
+            "registration_worker", "Register channels", "channel registration"
+        ):
+            return False
         if self._registration_regions() is not None:
             return True
         if len(self.channels) < 2:
@@ -7052,7 +11224,7 @@ class Window(QtWidgets.QMainWindow):
         rms = calibration.get("rms") or []
         pairs = calibration.get("n_pairs") or []
         detail = "\n".join(
-            f"Channel {c + 1}: {n} correspondences, {r:.2f} px RMS"
+            f"Channel {c + 1}: {n} correspondences, {r:.2f} camera px RMS"
             for c, (n, r) in enumerate(zip(pairs, rms))
         )
         QtWidgets.QMessageBox.information(
@@ -7083,9 +11255,16 @@ class Window(QtWidgets.QMainWindow):
                 self, "Spline PSF Calibration", "No file loaded."
             )
             return
+        if self._still_running(
+            "spline_calibration_worker",
+            "Spline PSF Calibration",
+            "spline PSF calibration",
+        ):
+            return
 
         # identify spots first so the beads are displayed (like the
         # astigmatic 3D calibration); the calibration is built afterwards.
+        self._job_t0 = time.time()
         self.identify(calibrate_spline=True)
 
     def set_split_fov_mode(self, enabled: bool) -> None:
@@ -7170,10 +11349,19 @@ class Window(QtWidgets.QMainWindow):
             fit_combo.blockSignals(False)
         pdialog.fit_mode_label.setVisible(multichannel)
         fit_combo.setVisible(multichannel)
+        # the channel registration box (shown for the multichannel fit
+        # model only)
+        pdialog._update_calib_group_visibility()
 
     def build_spline_calibration(self) -> None:
         """Prompt for the spline PSF calibration parameters and build the
         calibration from the loaded bead z-stack in a background thread."""
+        if self._still_running(
+            "spline_calibration_worker",
+            "Spline PSF Calibration",
+            "spline PSF calibration",
+        ):
+            return
         split_fov = self.view.split_fov_mode
         regions = list(self.view.rois) if split_fov else None
         if split_fov and len(regions) < 2:
@@ -7215,10 +11403,21 @@ class Window(QtWidgets.QMainWindow):
             correct_z_bias,
             link_photons,
             registration_model,
+            use_identified_beads,
             accepted,
         ) = specs
         if not accepted:
             return
+        bead_positions = None
+        if use_identified_beads:
+            if self.identifications is None or not len(self.identifications):
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Spline PSF Calibration",
+                    "No spots are identified to take the bead boxes from.",
+                )
+                return
+            bead_positions = self.identifications[["frame", "x", "y"]].copy()
 
         base = os.path.splitext(self.movie_path)[0] if self.movie_path else ""
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -7247,7 +11446,9 @@ class Window(QtWidgets.QMainWindow):
             info=self.info,
             camera_info=self.camera_info,
             box=parameters["Box Size"],
-            minimum_ng=parameters["Min. Net Gradient"],
+            identification_method=localize.IdentificationParameters.from_info(
+                parameters
+            ).method,
             step=step,
             frames_per_step=frames_per_step,
             frame_order=frame_order,
@@ -7264,6 +11465,7 @@ class Window(QtWidgets.QMainWindow):
             infos=infos,
             camera_infos=camera_infos,
             path=path,
+            bead_positions=bead_positions,
         )
         self.spline_calibration_worker.statusChanged.connect(
             self.status_bar.showMessage
@@ -7288,7 +11490,7 @@ class Window(QtWidgets.QMainWindow):
         else:
             msg = "Building spline PSF calibration ..."
         self.status_bar.showMessage(msg)
-        self.spline_calibration_worker.start()
+        self._start_worker(self.spline_calibration_worker)
 
     def on_spline_calibration_finished(
         self, path: str, n_beads: int, n_used: int
@@ -7335,6 +11537,7 @@ class Window(QtWidgets.QMainWindow):
             )
         else:
             inspect = None
+        lib_qt.fit_button_labels(message)
         message.exec()
         if inspect is not None and message.clickedButton() is inspect:
             self.inspect_calibration_beads()
@@ -7457,8 +11660,9 @@ class Window(QtWidgets.QMainWindow):
 
     def _prompt_for_path(self, path: str):
         """Return the metadata prompt callback appropriate for ``path``."""
-        if path.lower().endswith((".ims", ".czi", ".lif")):
-            # Multi-channel .ims/.czi/.lif files prompt for a channel.
+        if path.lower().endswith((".ims", ".czi", ".lif", ".ptu")):
+            # Multi-channel .ims/.czi/.lif files (and .ptu files recorded
+            # with several detectors) prompt for a channel.
             return self.prompt_channel
         elif path.lower().endswith(io.TIFF_EXTENSIONS + (".stk", ".nd2")):
             # For these formats the metadata may fail to parse; prompt the
@@ -7477,7 +11681,7 @@ class Window(QtWidgets.QMainWindow):
             self,
             "Open multichannel file",
             directory=dir,
-            filter="Multichannel files (*.ims *.czi *.lif *.nd2)",
+            filter="Multichannel files (*.ims *.czi *.lif *.nd2 *.ptu)",
         )
         if path:
             self.pwd = path
@@ -7532,6 +11736,16 @@ class Window(QtWidgets.QMainWindow):
             # (A canceled one is detached immediately, see
             # ``_on_load_canceled``, so it never blocks a new load.)
             return
+        # Photon-counting scans (.ptu): ask how many scan frames to sum
+        # (single scan frames are often too dim to localize) and for
+        # microtime gates, once for all files of this load, showing the
+        # decay histogram of the first one.
+        ptu_options = None
+        ptu_paths = [p for p in paths if p.lower().endswith(".ptu")]
+        if not concat and ptu_paths:
+            ptu_options, ok = PTUOptionsDialog.getOptions(self, ptu_paths[0])
+            if not ok:
+                return
 
         self._load_t0 = time.time()
         self._load_multi_file = multi_file
@@ -7540,9 +11754,11 @@ class Window(QtWidgets.QMainWindow):
         # instead of only ticking once per file.
         self._load_index = 0
         # Concatenation reads every file into one movie, so the whole
-        # load is a single step whose sub-progress already spans all
-        # files (see ``io._scaled_progress``).
+        # load is a single step, through which the loader reports one
+        # "Reading" phase per file (see ``_on_load_phase``).
         n_steps = 1 if concat else len(paths)
+        self._load_slot = (0.0, 1.0)
+        self._load_phase_busy = True
         progress = QtWidgets.QProgressDialog(
             "Loading movie...",
             "Cancel",
@@ -7558,7 +11774,11 @@ class Window(QtWidgets.QMainWindow):
 
         thread = QtCore.QThread(self)
         worker = MovieLoadWorker(
-            paths, prompt_for_path, load_all=load_all, concat=concat
+            paths,
+            prompt_for_path,
+            load_all=load_all,
+            concat=concat,
+            ptu_options=ptu_options,
         )
         worker.moveToThread(thread)
         self._load_thread = thread
@@ -7566,6 +11786,7 @@ class Window(QtWidgets.QMainWindow):
 
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_load_progress)
+        worker.phase.connect(self._on_load_phase)
         worker.subprogress.connect(self._on_load_subprogress)
         worker.prompt_requested.connect(self._on_load_prompt_requested)
         worker.finished.connect(self._on_load_finished)
@@ -7582,12 +11803,14 @@ class Window(QtWidgets.QMainWindow):
     def _on_load_progress(self, index: int, filename: str) -> None:
         """Update the progress dialog as each file starts loading.
 
-        The bar cannot move yet: before per-page reporting begins, the
-        loader indexes the file's frames, and their number - the total
-        the bar needs - is only known when that is done. Say so, so the
-        user does not think the load has stalled."""
+        The bar cannot move yet: before reading, the loader indexes the
+        file's frames, and their number - the total the bar needs - is
+        only known when that is done. Say so, so the user does not think
+        the load has stalled."""
         self._load_index = index
         self._load_filename = filename
+        self._load_slot = (0.0, 1.0)
+        self._load_phase_busy = True
         if self._load_progress is not None:
             self._load_progress.setLabelText(
                 f"Opening {filename}...\n"
@@ -7595,24 +11818,44 @@ class Window(QtWidgets.QMainWindow):
             )
             self._load_progress.setValue(index * PROGRESS_RESOLUTION)
 
+    def _on_load_phase(self, label: str, maximum: int) -> None:
+        """Show the loader's new phase (see ``MovieLoadWorker.phase``).
+
+        A TIFF file is opened in two phases: "Indexing <file>", with an
+        unknown maximum (0) while its frames are counted, then "Reading
+        <file>" over its pages. A movie of several files (a concatenation
+        or a multi-file OME set) reports such a pair per file, labeled
+        with the file's position, "(j/n)" or "(j/n, part k/m)", which
+        places its "Reading" phase within the bar (see ``_load_slot``);
+        a phase run again (e.g. on a retry) thus covers the same share."""
+        self._load_phase_busy = maximum == 0
+        if not self._load_phase_busy:
+            self._load_slot = _load_slot(label)
+        if self._load_progress is not None:
+            self._load_progress.setLabelText(
+                f"Opening {self._load_filename}...\n{label}"
+            )
+
     def _on_load_subprogress(self, done: int, total: int) -> None:
         """Advance the bar within the current file from the worker's
         per-page reports (see ``MovieLoadWorker.subprogress``).
 
-        A total of 0 means the frames are still being counted (see
-        ``io._index_pages``), so there is nothing to advance towards -
+        While frames are being indexed (a phase of maximum 0, see
+        ``io._index_pages``), there is nothing to advance towards -
         report the running count in the label instead."""
         if self._load_progress is None:
             return
-        if total > 0:
-            fraction = min(done / total, 1.0)
-            value = int((self._load_index + fraction) * PROGRESS_RESOLUTION)
-            self._load_progress.setValue(value)
-        else:
+        if self._load_phase_busy:
             self._load_progress.setLabelText(
                 f"Opening {self._load_filename}...\n"
-                f"Indexing frames — {done} counted so far."
+                f"Indexing frames — {done:,} counted so far."
             )
+        elif total > 0:
+            fraction = min(done / total, 1.0)
+            start, width = self._load_slot
+            within = start + fraction * width
+            value = int((self._load_index + within) * PROGRESS_RESOLUTION)
+            self._load_progress.setValue(value)
 
     def _on_load_prompt_requested(
         self, callback, args_kwargs, holder: dict
@@ -7641,6 +11884,7 @@ class Window(QtWidgets.QMainWindow):
         no longer wanted) and it is left to wind down on its own, so a
         new movie can be opened right away. Dropping the progress dialog
         is part of that - ``setValue()`` re-shows a canceled one."""
+        self._batch_set_outcome("aborted", "canceled while opening")
         progress, self._load_progress = self._load_progress, None
         if progress is not None:
             # disconnect first: closing re-emits ``canceled``
@@ -7762,6 +12006,10 @@ class Window(QtWidgets.QMainWindow):
                 self._load_progress.canceled.disconnect()
             except TypeError:  # nothing connected
                 pass
+            # reset() also stops the timer that shows the dialog after its
+            # minimum duration; close() alone does not, so a load that
+            # failed within it showed the dialog afterwards, for good
+            self._load_progress.reset()
             self._load_progress.close()
             self._load_progress = None
         if self._load_thread is not None:
@@ -7780,6 +12028,9 @@ class Window(QtWidgets.QMainWindow):
         self._finish_load()
         if not movies:
             return
+        self._batch_set_outcome("loaded", "opened")
+        # spots of the previous movie are of no use any more
+        self.spots = None
         names = [
             self._channel_name(
                 infos[i], paths[i], i, multi_file=self._load_multi_file
@@ -7798,6 +12049,12 @@ class Window(QtWidgets.QMainWindow):
     def _on_load_failed(self, message: str) -> None:
         """Report a load error and tear down the worker."""
         self._finish_load()
+        if self._batch is not None:
+            # one movie of a batch: listed in its summary, which goes on
+            self._batch_set_outcome(
+                "failed", f"could not be opened: {message}"
+            )
+            return
         QtWidgets.QMessageBox.warning(self, "Could not load file", message)
 
     def _channel_name(
@@ -7862,6 +12119,9 @@ class Window(QtWidgets.QMainWindow):
         # the preview's link colors cache the other channels' detections and
         # filter stacks, and these are other channels now
         self.drop_preview_link_cache()
+        # as do the lifetime display's photon delays and decays
+        self._lifetime_cache.clear()
+        self._lifetime_decays.clear()
         # Build channels and seed each channel's parameter/contrast
         # snapshot from the current dialog state, applying any camera /
         # pixel-size hints from that channel's metadata. Guarded so the
@@ -7878,9 +12138,11 @@ class Window(QtWidgets.QMainWindow):
             for movie, info, path, name in zip(movies, infos, paths, names):
                 channel = Channel(movie=movie, info=info, path=path, name=name)
                 self.parameters_dialog.set_camera_parameters(info[0])
+                if info[0].get("Photon Counting"):
+                    self.parameters_dialog.set_photon_counting()
                 if "Pixelsize" in info[0]:
                     self.parameters_dialog.pixelsize.setValue(
-                        int(info[0]["Pixelsize"])
+                        float(info[0]["Pixelsize"])
                     )
                 channel.params = self._capture_params() | own
                 self.channels.append(channel)
@@ -7963,6 +12225,7 @@ class Window(QtWidgets.QMainWindow):
         channel.locs_display = self.locs_display
         channel.ready_for_fit = self.ready_for_fit
         channel.last_identification_info = self.last_identification_info
+        channel.identifications_info = self.identifications_info
         channel.extra_info = self.extra_info
         params = self._capture_params()
         if self.sum_settings_on_dialog() and channel.params:
@@ -7994,6 +12257,7 @@ class Window(QtWidgets.QMainWindow):
             self.locs_display = channel.locs_display
             self.ready_for_fit = channel.ready_for_fit
             self.last_identification_info = channel.last_identification_info
+            self.identifications_info = channel.identifications_info
             self.extra_info = channel.extra_info
             self._apply_params(channel.params)
             # Contrast and the frame range are shared: keep the dialogs
@@ -8012,6 +12276,7 @@ class Window(QtWidgets.QMainWindow):
         self.frame_slider.blockSignals(False)
         frame_number = min(max(0, frame_number), max(0, last_frame))
         self.curr_frame_number = frame_number
+        self.update_lifetime_controls()
         # before set_frame: this channel's intensities can differ from the
         # previous one's, and set_frame's auto contrast then lands on a
         # track that already fits
@@ -8038,7 +12303,6 @@ class Window(QtWidgets.QMainWindow):
             "baseline": pd.baseline.value(),
             "gain": pd.gain.value(),
             "sensitivity": pd.sensitivity.value(),
-            "qe": pd.qe.value(),
             "pixelsize": pd.pixelsize.value(),
             "convergence": pd.convergence_criterion.value(),
             "max_it": pd.max_it.value(),
@@ -8055,10 +12319,16 @@ class Window(QtWidgets.QMainWindow):
             # can need its own calibration (shared unless the link is off)
             "spline_calibration": pd.spline_calibration,
             "spline_calibration_path": pd.spline_calibration_path,
+            "vectorfit_parameters": pd.vectorfit_parameters(),
             "use_gpu": pd.gpu_checkbox.isChecked(),
             "temporal_median_on": pd.temporal_median_checkbox.isChecked(),
             "temporal_median": pd.temporal_median_spinbox.value(),
             "gaussian_filter_sigma": pd.gaussian_filter_spinbox.value(),
+            "psf_filter_on": pd.psf_filter_checkbox.isChecked(),
+            "identification_method": pd.identification_method(),
+            "wavelet_threshold": pd.wavelet_threshold_spinbox.value(),
+            "wavelet_noise": pd.wavelet_noise(),
+            "wavelet_min_area": pd.wavelet_min_area_spinbox.value(),
         }
         if hasattr(pd, "camera"):
             params["camera"] = pd.camera.currentIndex()
@@ -8094,7 +12364,6 @@ class Window(QtWidgets.QMainWindow):
             pd.baseline.setValue(params["baseline"])
             pd.gain.setValue(params["gain"])
             pd.sensitivity.setValue(params["sensitivity"])
-            pd.qe.setValue(params["qe"])
             pd.pixelsize.setValue(params["pixelsize"])
         pd.convergence_criterion.setValue(params["convergence"])
         pd.max_it.setValue(params["max_it"])
@@ -8115,11 +12384,15 @@ class Window(QtWidgets.QMainWindow):
                 params["spline_calibration"],
                 params.get("spline_calibration_path"),
             )
+        # .get(): parameter sets captured before VectorFit was added
+        pd.set_vectorfit_parameters(params.get("vectorfit_parameters"))
         # Saved parameter files written before the Numba CUDA port use the
         # old "gpufit" key.
         pd.gpu_checkbox.setChecked(
             params.get("use_gpu", params.get("gpufit", False))
         )
+        # unticks it again where the loaded model cannot run on the GPU
+        pd._update_gpu_checkbox()
 
     def _apply_identification_settings(
         self, params: dict, box: bool = True, mng: bool = True
@@ -8137,6 +12410,31 @@ class Window(QtWidgets.QMainWindow):
             pd.mng_max_spinbox.setValue(params["mng_max"])
             pd.mng_slider.setValue(params["mng"])
             pd.mng_spinbox.setValue(params["mng"])
+            # .get() with defaults: parameter sets captured before the
+            # wavelet identification existed must still restore
+            pd.wavelet_threshold_spinbox.setValue(
+                params.get(
+                    "wavelet_threshold",
+                    DEFAULT_PARAMETERS["Wavelet Threshold"],
+                )
+            )
+            pd.set_wavelet_noise(
+                params.get(
+                    "wavelet_noise",
+                    DEFAULT_PARAMETERS["Wavelet Noise Estimate"],
+                )
+            )
+            pd.wavelet_min_area_spinbox.setValue(
+                params.get(
+                    "wavelet_min_area", DEFAULT_PARAMETERS["Wavelet Min. Area"]
+                )
+            )
+            pd.set_identification_method(
+                params.get(
+                    "identification_method",
+                    DEFAULT_PARAMETERS["Identification Method"],
+                )
+            )
         # .get() with defaults: parameter sets captured before the
         # identification filters existed must still restore
         pd.temporal_median_spinbox.setValue(
@@ -8153,6 +12451,7 @@ class Window(QtWidgets.QMainWindow):
                 DEFAULT_PARAMETERS["Gaussian Filter Sigma"],
             )
         )
+        pd.psf_filter_checkbox.setChecked(params.get("psf_filter_on", False))
 
     def sum_settings_on_dialog(self) -> bool:
         """Whether the Parameters dialog shows the channel sum's
@@ -8221,18 +12520,30 @@ class Window(QtWidgets.QMainWindow):
         effect immediately rather than only on the next channel switch."""
         if len(self.channels) < 2:
             return
-        pd = self.parameters_dialog
         cur = self._capture_params()
         if self.sum_settings_on_dialog():
             # the dialog holds the sum's settings; the channels share their
             # own
             own = self.channels[self.current_channel].params or {}
             cur |= {k: own[k] for k in _SUM_SETTING_KEYS if k in own}
+        keys = self._linked_param_keys()
+        for channel in self.channels:
+            if not channel.params:
+                continue
+            for key in keys:
+                if key in cur:
+                    channel.params[key] = cur[key]
+
+    def _linked_param_keys(self) -> list[str]:
+        """Parameter keys of the groups currently linked across channels
+        in the Parameters dialog."""
+        pd = self.parameters_dialog
         keys: list[str] = []
         if pd.link_box_checkbox.isChecked():
             keys += ["box"]
         if pd.link_mng_checkbox.isChecked():
             keys += ["mng", "mng_min", "mng_max"]
+            keys += list(_WAVELET_PARAM_KEYS.values())
         if pd.link_calib_checkbox.isChecked():
             keys += ["spline_calibration", "spline_calibration_path"]
         if pd.link_camera_checkbox.isChecked():
@@ -8241,15 +12552,9 @@ class Window(QtWidgets.QMainWindow):
                 "baseline",
                 "gain",
                 "sensitivity",
-                "qe",
                 "pixelsize",
             ]
-        for channel in self.channels:
-            if not channel.params:
-                continue
-            for key in keys:
-                if key in cur:
-                    channel.params[key] = cur[key]
+        return keys
 
     def _channels_share_file(self) -> bool:
         """True when several channels were loaded from one file (so their
@@ -8275,6 +12580,13 @@ class Window(QtWidgets.QMainWindow):
     def open_picks(self) -> None:
         """Open a file dialog to select a picks (from Picasso: Render)
         file to load."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Load picks as identifications",
+                "Load a movie before loading identifications.",
+            )
+            return
         if self.movie_path != []:
             dir = os.path.dirname(self.movie_path)
         else:
@@ -8294,10 +12606,14 @@ class Window(QtWidgets.QMainWindow):
             directory=os.path.dirname(path),
             filter="*.txt",
         )
+        # picks and drift are in nm; files from before Picasso 1.0 are in
+        # camera pixels of this movie's camera and converted with its
+        # pixel size
+        pixelsize = self.parameters_dialog.pixelsize.value()
         drift = None
         if driftpath:
             try:
-                drift = io.load_drift(driftpath)
+                drift = io.load_drift(driftpath, pixelsize=pixelsize)
             except Exception as e:
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -8306,8 +12622,14 @@ class Window(QtWidgets.QMainWindow):
                     "No drift correction will be applied.",
                 )
                 drift = None
-        picks, shape, _ = io.load_picks(path)
+        try:
+            picks, shape, _ = io.load_picks(path, pixelsize=pixelsize)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
+            return
         if shape != "Circle":
+            if not isinstance(shape, str):
+                shape = "picks of different shapes"
             QtWidgets.QMessageBox.warning(
                 self,
                 "Unsupported shape",
@@ -8317,14 +12639,24 @@ class Window(QtWidgets.QMainWindow):
         # convert
         self.identifications = localize.picks_to_identifications(
             picks,
+            pixelsize=pixelsize,
             n_frames=lib.get_from_metadata(self.info, "Frames"),
             drift=drift,
         )
-        self._clean_up_external_ids()
+        # the identifications come from the picks, not from an identify
+        # step: their metadata is the movie's
+        self._clean_up_external_ids(io.strip_mm_metadata(self.info))
 
     def open_locs(self) -> None:
         """Open localizations for refitting data. Provide spot
         identifications."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Load locs as identifications",
+                "Load a movie before loading identifications.",
+            )
+            return
         if self.movie_path != []:
             dir = os.path.dirname(self.movie_path)
         else:
@@ -8339,28 +12671,45 @@ class Window(QtWidgets.QMainWindow):
         """Load localizations from a HDF5 file. Provide spot
         identifications."""
         try:
-            locs, _ = io.load_locs(path)
-            n_frames, ok = QtWidgets.QInputDialog.getInt(
-                self,
-                "Input Dialog",
-                "Enter number of frames around localization event:",
-                10,
-                min=0,
-            )
-            if not ok:
-                return
-        except io.NoMetadataFileError:
+            loaded = lib_qt.load_or_ask_pixelsize(self, io.load_locs, path)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
+            return
+        if loaded is None:  # the pixel size prompt was canceled
+            return
+        locs, info = loaded
+        n_frames, ok = QtWidgets.QInputDialog.getInt(
+            self,
+            "Input Dialog",
+            "Enter number of frames around localization event:",
+            10,
+            min=0,
+        )
+        if not ok:
             return
 
+        # the localization coordinates (nm) go back onto the camera grid
+        # they were fitted on, i.e., with the pixel size of their own file
         self.identifications = localize.locs_to_identifications(
             locs=locs,
             movie_info=self.info,
             n_frames=n_frames,
+            pixelsize=lib.get_from_metadata(info, "Pixelsize", default=None)
+            or self.parameters_dialog.pixelsize.value(),
         )
-        self._clean_up_external_ids()
+        # the identifications come from localizations, not from an identify
+        # step: their metadata is the movie's
+        self._clean_up_external_ids(io.strip_mm_metadata(self.info))
 
     def open_identifications(self) -> None:
         """Open identifications previously saved as a HDF5 file."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Load identifications",
+                "Load a movie before loading identifications.",
+            )
+            return
         if self.movie_path != []:
             dir = os.path.dirname(self.movie_path)
         else:
@@ -8377,12 +12726,9 @@ class Window(QtWidgets.QMainWindow):
     def load_identifications(self, path: str) -> None:
         """Load identifications from a HDF5 file."""
         try:
-            identifications, info = io.load_identifications(
-                path, qt_parent=self
-            )
-        except io.NoMetadataFileError:
-            return
-        except KeyError:
+            identifications, info = io.load_identifications(path)
+        except lib.FILE_LOAD_ERRORS as error:
+            lib.show_load_error(self, path, error)
             return
         self.identifications = identifications
         box = lib.get_from_metadata(info, "Box Size")
@@ -8419,20 +12765,69 @@ class Window(QtWidgets.QMainWindow):
         self.parameters_dialog.gaussian_filter_spinbox.setValue(
             float(gaussian_sigma or 0.0)
         )
-        self._clean_up_external_ids()
+        # files written before the setting existed were identified away
+        # from the edge (as ``IdentificationParameters.from_info`` reads them)
+        self.parameters_dialog.edge_spots_checkbox.setChecked(
+            bool(lib.get_from_metadata(info, "Edge Spots") or False)
+        )
+        self._restore_identification_method(info, min_ng)
+        self._clean_up_external_ids(info)
 
-    def _clean_up_external_ids(self) -> None:
+    def _restore_identification_method(
+        self, info: list[dict], min_ng: float | list | None
+    ) -> None:
+        """Select the identification method (and its wavelet settings) that
+        loaded identifications were made with. Files written before the
+        wavelet identification existed name no method; one with a minimum
+        net gradient was made with the net gradient."""
+        method = lib.get_from_metadata(info, "Identification Method")
+        if method is None and min_ng is not None:
+            method = localize.IDENTIFY_METHOD_NET_GRADIENT
+        if method is None:
+            return
+        dialog = self.parameters_dialog
+        if method == localize.IDENTIFY_METHOD_WAVELET:
+            stored = {}
+            for key in wavelet.WaveletParameters().to_info():
+                value = lib.get_from_metadata(info, key)
+                if value is not None:
+                    stored[key] = value
+            try:
+                settings = localize.wavelet_from_parameters(
+                    {"Identification Method": method, **stored}
+                )
+            except ValueError:
+                settings = wavelet.WaveletParameters()
+            per_region = settings if isinstance(settings, list) else None
+            # split-FOV identifications carry one set of settings per region;
+            # the widgets take the reference region's and the rest go back
+            # onto the regions (when they are still drawn) - as for the
+            # per-region min. net gradient. Widgets first: editing them
+            # writes into the regions.
+            dialog.set_wavelet_settings(
+                per_region[0] if per_region else settings
+            )
+            if per_region and len(per_region) == len(self.view.rois):
+                self.view.roi_wavelets = list(per_region)
+                dialog.update_roi_display()
+        dialog.set_identification_method(method)
+
+    def _clean_up_external_ids(self, info: list[dict]) -> None:
+        """Take identifications that were loaded or made from picks or
+        localizations, with their metadata ``info``, as the active
+        channel's."""
         if self.identifications is None:
             return
+        self.identifications_info = info
         # remove all identifications that are oob
         box = self.parameters["Box Size"]
-        m_size = self.movie.shape
+        _, height, width = self.movie.shape
         r = int(box / 2)
         self.identifications = self.identifications[
             (self.identifications.y - r > 0)
             & (self.identifications.x - r > 0)
-            & (self.identifications.x + r < m_size[0])
-            & (self.identifications.y + r < m_size[1])
+            & (self.identifications.x + r < width)
+            & (self.identifications.y + r < height)
         ]
         # assign gui attributes
         self.locs = None
@@ -8471,7 +12866,7 @@ class Window(QtWidgets.QMainWindow):
 
     def prompt_channel(self, channels: list[str]) -> str | None:
         """Prompt for channel selection for multi-channel movies
-        (IMARIS .ims, Zeiss .czi, Leica .lif)."""
+        (IMARIS .ims, Zeiss .czi, Leica .lif, PicoQuant .ptu)."""
         channel, ok = PromptChannelDialog.getMovieSpecs(self, channels)
         if ok:
             return channel
@@ -8513,6 +12908,72 @@ class Window(QtWidgets.QMainWindow):
             )
             if ok:
                 self.set_frame(number - 1)
+
+    def update_pixel_value(
+        self, scene_pos: QtCore.QPointF | None | bool = False
+    ) -> None:
+        """Show the value of the movie pixel under the cursor in the
+        status bar, independent of the contrast.
+
+        Parameters
+        ----------
+        scene_pos : QtCore.QPointF, None or False, optional
+            Cursor position in scene (pixel) coordinates; None when the
+            cursor left the view. False (default) reads the cursor
+            position, for a frame redrawn under a resting cursor.
+        """
+        label = getattr(self, "pixel_value_label", None)
+        if label is None:
+            return
+        frame = getattr(self, "_shown_frame", None)
+        if self.movie is None or frame is None:
+            label.setVisible(False)
+            return
+        label.setVisible(True)
+        if scene_pos is False:
+            viewport = self.view.viewport()
+            pos = viewport.mapFromGlobal(QtGui.QCursor.pos())
+            scene_pos = (
+                self.view.mapToScene(pos)
+                if viewport.rect().contains(pos)
+                else None
+            )
+        height, width = frame.shape[:2]
+        x = y = None
+        if scene_pos is not None:
+            x = int(np.floor(scene_pos.x()))
+            y = int(np.floor(scene_pos.y()))
+        if x is None or not (0 <= x < width and 0 <= y < height):
+            label.setText("Pixel value: -")
+            return
+        shown = frame[y, x]
+        text = f"Pixel x {x}, y {y}: "
+        if self._shown_differs:
+            raw = self._raw_pixel_value(y, x)
+            if raw is not None:
+                text += f"{_format_pixel_value(raw)}, displayed "
+        text += _format_pixel_value(shown)
+        label.setText(text)
+
+    def _raw_pixel_value(self, y: int, x: int) -> float | None:
+        """Value of pixel (``y``, ``x``) of the current frame of the raw
+        movie, or None if it cannot be read."""
+        number = self.curr_frame_number
+        cached = self._pixel_raw_frame
+        if (
+            cached is None
+            or cached[0] != number
+            or cached[1] is not self.movie
+        ):
+            try:
+                raw = np.asarray(self.movie[number])
+            except Exception:
+                return None
+            self._pixel_raw_frame = cached = (number, self.movie, raw)
+        raw = cached[2]
+        if not (0 <= y < raw.shape[0] and 0 <= x < raw.shape[1]):
+            return None
+        return raw[y, x]
 
     def set_frame(self, number: int) -> None:
         """Set the current frame to the specified number."""
@@ -8640,8 +13101,8 @@ class Window(QtWidgets.QMainWindow):
         contrast, add identifications and fit markers, if applicable."""
         if self.movie is None:
             return
-        # rebuilding the scene can change scrollbar values and re-fire
-        # valueChanged -> on_scroll -> draw_frame; guard against unbounded
+        # rebuilding the scene can change scrollbar values and fire
+        # signals that draw the frame again; guard against unbounded
         # re-entrant recursion.
         if self._drawing_frame:
             return
@@ -8651,23 +13112,132 @@ class Window(QtWidgets.QMainWindow):
         finally:
             self._drawing_frame = False
 
+    def _draw_rois(
+        self, split_fov: bool, region_mngs: list, region_wavelets: list
+    ) -> None:
+        """Draw the ROI rectangles (in scene/pixel coordinates) and, in
+        split-FOV mode, label each with its channel index and threshold."""
+        for i, ((y_min, x_min), (y_max, x_max)) in enumerate(self.view.rois):
+            if i == self.view.selected_roi:
+                color = QtGui.QColor("cyan")
+            elif split_fov:
+                # split-FOV: highlight the reference channel (index 0)
+                color = (
+                    QtGui.QColor("lime") if i == 0 else QtGui.QColor("orange")
+                )
+            else:
+                color = QtGui.QColor("blue")
+            pen = QtGui.QPen(color)
+            pen.setCosmetic(True)  # constant width regardless of zoom
+            self.scene.addRect(
+                QtCore.QRectF(x_min, y_min, x_max - x_min, y_max - y_min),
+                pen,
+            )
+            if split_fov:
+                # label each region by its channel index (0 = reference)
+                # and the threshold it is identified with
+                label = localize.region_label(i)
+                wavelet_method = (
+                    self.parameters_dialog.identification_method()
+                    == localize.IDENTIFY_METHOD_WAVELET
+                )
+                if wavelet_method and i < len(region_wavelets):
+                    label += f" ({region_wavelets[i].threshold:g}x)"
+                elif not wavelet_method and i < len(region_mngs):
+                    label += f" ({region_mngs[i]:,})"
+                text = self.scene.addSimpleText(label)
+                text.setBrush(QtGui.QBrush(color))
+                text.setPos(float(x_min), float(y_min))
+                item_flag = (
+                    QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations  # noqa: E501
+                )
+                text.setFlag(item_flag)
+
+    def _draw_frame_spots(self) -> None:
+        """Draw identification boxes, or a live preview, for the current
+        frame; a no-op if the bead-calibration pairing overlay drew
+        instead."""
+        if self.draw_affine_pairing():
+            return
+        if self.parameters_dialog.is_multi_emitter():
+            # it finds the spots itself, so identifications are not shown
+            if self.parameters_dialog.preview_checkbox.isChecked():
+                self.draw_multi_emitter_preview()
+        elif self.ready_for_fit:
+            box = (self.last_identification_info or {}).get(
+                "Box Size", self.parameters["Box Size"]
+            )
+            if not self._draw_linked_identifications(
+                self.curr_frame_number, box
+            ):
+                identifications_frame = self.identifications[
+                    self.identifications.frame == self.curr_frame_number
+                ]
+                self.draw_identifications(
+                    identifications_frame, box, QtGui.QColor("yellow")
+                )
+        elif self.parameters_dialog.preview_checkbox.isChecked():
+            # scrubbing into a new temporal window costs one median
+            # (~0.1 s at 512x512, more for larger frames), and the
+            # link colors identify the other channels' frames on top
+            with lib_qt.wait_cursor():
+                parameters = localize.IdentificationParameters.from_info(
+                    self.parameters
+                )
+                identifications_frame = localize.identify_by_frame_number(
+                    self.identification_movie(),
+                    parameters.method,
+                    parameters.box,
+                    self.curr_frame_number,
+                    roi=self.identification_rois(),
+                    frame_bounds=self.frame_range,
+                    # as ``localize.identify``: never at the edge of a sum
+                    edges=(
+                        parameters.edge_spots
+                        and self.identify_mode() not in IDENTIFY_SUM_MODES
+                    ),
+                )
+                self.draw_preview_identifications(
+                    identifications_frame,
+                    parameters.box,
+                )
+        else:
+            self.status_bar.showMessage("")
+
     def _draw_frame(self) -> None:
         """Actual frame-drawing implementation, wrapped by ``draw_frame``
         with a re-entrancy guard."""
         if self.movie is not None:
             # show what the identification sees, so that the contrast and
             # the preview boxes agree with the min. net gradient being set
-            frame = self.identification_movie()[self.curr_frame_number]
+            shown_movie = self.identification_movie()
+            frame = shown_movie[self.curr_frame_number]
+            # before the contrast, for the pixel value readout
+            self._shown_frame = np.asarray(frame)
+            self._shown_differs = shown_movie is not self.movie
             frame = self.contrast_dialog.to_uint8(frame)
             height, width = frame.shape
-            image = QtGui.QImage(
-                frame.data,
-                width,
-                height,
-                width,
-                QtGui.QImage.Format.Format_Indexed8,
-            )
-            image.setColorTable(CMAP_GRAYSCALE)
+            rgb = None
+            if self.lifetime_shown():
+                rgb = self._lifetime_frame(frame)
+            if rgb is None:
+                image = QtGui.QImage(
+                    frame.data,
+                    width,
+                    height,
+                    width,
+                    QtGui.QImage.Format.Format_Indexed8,
+                )
+                image.setColorTable(CMAP_GRAYSCALE)
+            else:
+                image = QtGui.QImage(
+                    rgb.data,
+                    width,
+                    height,
+                    3 * width,
+                    QtGui.QImage.Format.Format_RGB888,
+                )
+            # copies the pixels, so the arrays may go
             pixmap = QtGui.QPixmap.fromImage(image)
             self.scene = Scene(self)
             self.scene.addPixmap(pixmap)
@@ -8676,94 +13246,37 @@ class Window(QtWidgets.QMainWindow):
             # not enlarge the scene and shift/re-center the view
             self.scene.setSceneRect(QtCore.QRectF(pixmap.rect()))
             self.view.setScene(self.scene)
-            # draw the ROI rectangles (in scene/pixel coordinates)
-            split_fov = self.view.split_fov_mode
-            region_mngs = self.region_mngs()
-            if self.sum_settings_on_dialog():
-                # the sum has one threshold, on the slider; the regions' own
-                # are not in use
-                region_mngs = []
-            for i, ((y_min, x_min), (y_max, x_max)) in enumerate(
-                self.view.rois
-            ):
-                if i == self.view.selected_roi:
-                    color = QtGui.QColor("cyan")
-                elif split_fov:
-                    # split-FOV: highlight the reference channel (index 0)
-                    color = (
-                        QtGui.QColor("lime")
-                        if i == 0
-                        else QtGui.QColor("orange")
-                    )
-                else:
-                    color = QtGui.QColor("blue")
-                pen = QtGui.QPen(color)
-                pen.setCosmetic(True)  # constant width regardless of zoom
-                self.scene.addRect(
-                    QtCore.QRectF(x_min, y_min, x_max - x_min, y_max - y_min),
-                    pen,
-                )
-                if split_fov:
-                    # label each region by its channel index (0 = reference)
-                    # and the threshold it is identified with
-                    label = localize.region_label(i)
-                    if i < len(region_mngs):
-                        label += f" ({region_mngs[i]:,})"
-                    text = self.scene.addSimpleText(label)
-                    text.setBrush(QtGui.QBrush(color))
-                    text.setPos(float(x_min), float(y_min))
-                    text.setFlag(
-                        QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations
-                    )
-            if self.draw_affine_pairing():
-                pass
-            elif self.ready_for_fit:
-                box = (self.last_identification_info or {}).get(
-                    "Box Size", self.parameters["Box Size"]
-                )
-                if not self._draw_linked_identifications(
-                    self.curr_frame_number, box
-                ):
-                    identifications_frame = self.identifications[
-                        self.identifications.frame == self.curr_frame_number
-                    ]
-                    self.draw_identifications(
-                        identifications_frame, box, QtGui.QColor("yellow")
-                    )
-            else:
-                if self.parameters_dialog.preview_checkbox.isChecked():
-                    # scrubbing into a new temporal window costs one median
-                    # (~0.1 s at 512x512, more for larger frames), and the
-                    # link colors identify the other channels' frames on top
-                    QtWidgets.QApplication.setOverrideCursor(
-                        QtCore.Qt.CursorShape.WaitCursor
-                    )
-                    try:
-                        identifications_frame = (
-                            localize.identify_by_frame_number(
-                                self.identification_movie(),
-                                self.parameters["Min. Net Gradient"],
-                                self.parameters["Box Size"],
-                                self.curr_frame_number,
-                                roi=self.identification_rois(),
-                                frame_bounds=self.frame_range,
-                            )
-                        )
-                        self.draw_preview_identifications(
-                            identifications_frame,
-                            self.parameters["Box Size"],
-                        )
-                    finally:
-                        QtWidgets.QApplication.restoreOverrideCursor()
-                else:
-                    self.status_bar.showMessage("")
+            # the sum has one threshold, on the slider; the regions' own
+            # are not in use
+            sum_shown = self.sum_settings_on_dialog()
+            region_mngs = [] if sum_shown else self.region_mngs()
+            region_wavelets = [] if sum_shown else self.region_wavelets()
+            self._draw_rois(
+                self.view.split_fov_mode, region_mngs, region_wavelets
+            )
+            self._draw_frame_spots()
             locs_frame = self._current_frame_locs()
+            dialog = self.parameters_dialog
+            if (
+                dialog.is_multi_emitter()
+                and dialog.preview_checkbox.isChecked()
+            ):
+                # the preview shows its own fit only
+                locs_frame = None
             if locs_frame is not None:
+                # the coordinates are in nm, the scene is the camera image
+                pixelsize = self.parameters_dialog.pixelsize.value()
                 for _, loc in locs_frame.iterrows():
-                    marker = FitMarker(loc["x"] + 0.5, loc["y"] + 0.5, 1)
+                    marker = FitMarker(
+                        loc["x"] / pixelsize + 0.5,
+                        loc["y"] / pixelsize + 0.5,
+                        1,
+                        overlapping=loc.get("n_emitters", 1) > 1,
+                    )
                     marker.setToolTip(format_hover_tooltip(loc))
                     self.scene.addItem(marker)
-            self.draw_scalebar()
+            # a new frame under a cursor that did not move
+            self.update_pixel_value()
 
     def set_affine_pairing(self, qc: dict) -> None:
         """Keep the bead pairing of an affine calibration so it can be drawn
@@ -8852,6 +13365,17 @@ class Window(QtWidgets.QMainWindow):
         )
         return True
 
+    def _frame_shape(self) -> tuple[int, int] | None:
+        """``(height, width)`` of the displayed movie's frames, or None
+        without a movie."""
+        movie = getattr(self, "movie", None)
+        if movie is None:
+            return None
+        try:
+            return localize._frame_shape(movie)
+        except Exception:
+            return None
+
     def draw_identifications(
         self,
         identifications: pd.DataFrame,
@@ -8863,16 +13387,83 @@ class Window(QtWidgets.QMainWindow):
         identification itself, before fitting)."""
         box_half = int(box / 2)
         locs_frame = self._current_frame_locs()
+        pixelsize = self.parameters_dialog.pixelsize.value()
+        frame_shape = self._frame_shape()
         for _, identification in identifications.iterrows():
             x = identification["x"]
             y = identification["y"]
-            item = self.scene.addRect(
-                x - box_half, y - box_half, box, box, color
-            )
-            loc = self._loc_near(locs_frame, x, y, box_half)
+            # the box that is fitted: shifted into the frame for a spot at
+            # its edge (see localize.fit)
+            left, top = x - box_half, y - box_half
+            if frame_shape is not None:
+                height, width = frame_shape
+                left = max(0, min(left, width - box))
+                top = max(0, min(top, height - box))
+            item = self.scene.addRect(left, top, box, box, color)
+            loc = self._loc_near(locs_frame, x, y, box_half, pixelsize)
             item.setToolTip(
                 format_hover_tooltip(identification if loc is None else loc)
             )
+
+    def draw_multi_emitter_preview(self) -> None:
+        """Fit the current frame with the multi-emitter settings and draw
+        the emitters, with the PSF sigma shown on the dialog."""
+        dialog = self.parameters_dialog
+        camera_info = self.camera_info
+        parameters = dialog.multi_emitter_parameters(estimate=False)
+        sigma = dialog.psf_sigma_spinbox.value() / camera_info["Pixelsize"]
+        spline = residualfit.NO_SPLINE
+        if parameters.psf_model == "spline":
+            if not dialog.spline_calibration:
+                self.status_bar.showMessage(
+                    "Preview: load a spline calibration first."
+                )
+                return
+            try:
+                spline, sigma = localize._multi_emitter_spline(
+                    dialog.spline_calibration, parameters
+                )
+            except ValueError as e:
+                self.status_bar.showMessage(f"Preview: {e}")
+                return
+        frame = np.asarray(self.movie[self.curr_frame_number])
+        pad = residualfit.padding(sigma, parameters.psf_model, spline)
+        mask = localize._peak_mask(
+            frame.shape,
+            pad,
+            _copied_rois(self.view.rois),
+            getattr(self.movie, "filled_window", None),
+        )
+        calibration = dialog.camera_calibration or {}
+        offset = calibration.get("offset")
+        gain = calibration.get("gain")
+        variance = None
+        if calibration:
+            variance = np.asarray(
+                localize._variance_to_photons(
+                    calibration["variance"], camera_info, gain
+                ),
+                dtype=np.float64,
+            )
+        with lib_qt.wait_cursor():
+            result = localize._multi_emitter_frame(
+                frame,
+                None,
+                camera_info,
+                offset,
+                gain,
+                variance,
+                mask,
+                sigma,
+                parameters,
+                spline,
+            )
+        for x, y, n in zip(result.x - pad, result.y - pad, result.n_emitters):
+            marker = FitMarker(x + 0.5, y + 0.5, 1, overlapping=n > 1)
+            self.scene.addItem(marker)
+        self.status_bar.showMessage(
+            f"Preview: {len(result.x):,} emitters in this frame."
+        )
 
     def draw_preview_identifications(
         self, identifications_frame: pd.DataFrame, box: int
@@ -8974,9 +13565,15 @@ class Window(QtWidgets.QMainWindow):
         key = (
             frame_number,
             parameters["Box Size"],
+            parameters["Identification Method"],
             str(parameters["Min. Net Gradient"]),
+            parameters["Wavelet Threshold"],
+            parameters["Wavelet Noise Estimate"],
+            parameters["Wavelet Min. Area"],
             parameters["Temporal Median Window"],
             parameters["Gaussian Filter Sigma"],
+            parameters["PSF Filter Calibration"],
+            parameters["Edge Spots"],
             tuple(np.asarray(rois).ravel().tolist()) if rois else None,
             None if self.frame_range is None else str(self.frame_range),
         )
@@ -8984,13 +13581,17 @@ class Window(QtWidgets.QMainWindow):
         if cached is not None and cached[0] == key:
             return cached[1]
         try:
+            identification = localize.IdentificationParameters.from_info(
+                parameters
+            )
             identifications = localize.identify_by_frame_number(
                 self.channel_identification_movie(channel),
-                parameters["Min. Net Gradient"],
-                parameters["Box Size"],
+                identification.method,
+                identification.box,
                 frame_number,
                 roi=rois,
                 frame_bounds=self.frame_range,
+                edges=identification.edge_spots,
             )
         except Exception:
             # another channel's movie must never break the display; without
@@ -9027,6 +13628,12 @@ class Window(QtWidgets.QMainWindow):
                 parameters["Min. Net Gradient"] = params.get(
                     "mng", parameters["Min. Net Gradient"]
                 )
+                # the method and its wavelet settings are the threshold
+                # group, too
+                for key, param in _WAVELET_PARAM_KEYS.items():
+                    parameters[key] = params.get(
+                        param, DEFAULT_PARAMETERS[key]
+                    )
             # the filters are per channel: they are always restored from the
             # snapshot on a channel switch (see ``_apply_params``)
             parameters["Temporal Median Window"] = (
@@ -9040,6 +13647,11 @@ class Window(QtWidgets.QMainWindow):
             parameters["Gaussian Filter Sigma"] = params.get(
                 "gaussian_filter_sigma",
                 DEFAULT_PARAMETERS["Gaussian Filter Sigma"],
+            )
+            parameters["PSF Filter Calibration"] = (
+                params.get("spline_calibration_path") or ""
+                if params.get("psf_filter_on", False)
+                else ""
             )
         movie = self.channels[channel].movie
         if movie is not None and len(movie) < _TEMPORAL_MEDIAN_MIN_FRAMES:
@@ -9065,7 +13677,8 @@ class Window(QtWidgets.QMainWindow):
             movie,
             parameters["Temporal Median Window"],
             parameters["Gaussian Filter Sigma"],
-            self._channel_filter_cache.get(channel, [None, None]),
+            self._channel_filter_cache.get(channel, [None, None, None]),
+            parameters["PSF Filter Calibration"],
         )
         self._channel_filter_cache[channel] = cache
         return movie
@@ -9077,6 +13690,21 @@ class Window(QtWidgets.QMainWindow):
         in, an identification run)."""
         self._preview_ids_cache = {}
         self._channel_filter_cache = {}
+
+    def release_idle_memory(self) -> bool:
+        """Drop the frames cached by the temporal median filter of the
+        identification preview, while the GUI is idle (see
+        ``picasso.gui.idle``); they are computed again when shown. The
+        filter stacks themselves stay, so nothing else is invalidated.
+        Returns False, releasing nothing, while a worker runs."""
+        if self._active_worker is not None:
+            return False
+        stacks = [self._temporal_movie]
+        stacks += [cache[0] for cache in self._channel_filter_cache.values()]
+        for temporal in stacks:
+            if temporal is not None:
+                temporal.clear_cache()
+        return True
 
     def _current_frame_locs(self) -> pd.DataFrame | None:
         """Fitted localizations in the currently displayed frame, or
@@ -9093,13 +13721,18 @@ class Window(QtWidgets.QMainWindow):
         x: float,
         y: float,
         radius: float,
+        pixelsize: float,
     ) -> pd.Series | None:
         """The localization closest to (x, y) that lies within
-        ``radius`` pixels of it in both coordinates, or None."""
+        ``radius`` camera pixels of it in both coordinates, or None.
+
+        ``x``, ``y`` and ``radius`` are on the camera grid (an
+        identification); the localization coordinates (nm) are mapped
+        onto it with ``pixelsize``."""
         if locs_frame is None or not len(locs_frame):
             return None
-        dx = locs_frame["x"] - x
-        dy = locs_frame["y"] - y
+        dx = locs_frame["x"] / pixelsize - x
+        dy = locs_frame["y"] / pixelsize - y
         inside = (dx.abs() <= radius) & (dy.abs() <= radius)
         if not inside.any():
             return None
@@ -9147,36 +13780,54 @@ class Window(QtWidgets.QMainWindow):
             return False
         n_channels = int(cal["n_channels"])
         tol = 1.5 * float(box)
-        try:
-            if cal.get("split_fov"):
-                boxes = self._linked_boxes_split_fov(
-                    cal, n_channels, frame_number, tol
-                )
-            else:
-                boxes = self._linked_boxes_multichannel(
-                    cal, n_channels, frame_number, tol
-                )
-        except Exception:
-            # a malformed calibration must never break the viewer; fall back
-            return False
+        boxes = self._compute_link_boxes(cal, n_channels, frame_number, tol)
         if boxes is None:
             return False
+        self._draw_link_boxes(boxes, box)
+        return True
+
+    def _compute_link_boxes(
+        self, cal: dict, n_channels: int, frame_number: int, tol: float
+    ) -> list | None:
+        """Dispatch to the split-FOV or multichannel box builder for
+        ``cal``'s layout.
+
+        Returns
+        -------
+        list or None
+            ``(x, y, color)`` triples, or None on a malformed calibration
+            (never lets that break the viewer).
+        """
+        try:
+            if cal.get("split_fov"):
+                return self._linked_boxes_split_fov(
+                    cal, n_channels, frame_number, tol
+                )
+            return self._linked_boxes_multichannel(
+                cal, n_channels, frame_number, tol
+            )
+        except Exception:
+            return None
+
+    def _draw_link_boxes(self, boxes: list, box: int) -> None:
+        """Paint the cross-channel-link boxes and record the matched
+        count in ``self._link_box_counts``."""
         self._link_box_counts = (
             sum(1 for *_, color in boxes if color != LINK_UNMATCHED_COLOR),
             len(boxes),
         )
         box_half = int(box / 2)
         locs_frame = self._current_frame_locs()
+        pixelsize = self.parameters_dialog.pixelsize.value()
         for x, y, color in boxes:
             item = self.scene.addRect(
                 x - box_half, y - box_half, box, box, color
             )
-            loc = self._loc_near(locs_frame, x, y, box_half)
+            loc = self._loc_near(locs_frame, x, y, box_half, pixelsize)
             if loc is not None:
                 item.setToolTip(format_hover_tooltip(loc))
             else:
                 item.setToolTip(f"x: {x:.6g}\ny: {y:.6g}")
-        return True
 
     def _link_calibration_for_mode(
         self, cal: dict, n_channels: int
@@ -9184,11 +13835,12 @@ class Window(QtWidgets.QMainWindow):
         """The loaded calibration's registration, adapted to how the data are
         currently laid out (split-FOV regions vs. separate channels).
 
-        The calibration is *always* the source of the inter-channel transform
-        when one is loaded - the link colors then show exactly the pairing the
-        fit will use, so a stale registration shows up as gray boxes and can be
-        re-registered on purpose rather than being silently papered over. Only
-        the placement is adapted when the layout differs from the calibration's:
+        The calibration is *always* the source of the inter-channel
+        transform when one is loaded - the link colors then show exactly
+        the pairing the fit will use, so a stale registration shows up as
+        gray boxes and can be re-registered on purpose rather than being
+        silently papered over. Only the placement is adapted when the
+        layout differs from the calibration's:
 
         * split-FOV mode with a separate-movie calibration: both its channels
           start at the frame origin, so its transforms already *are* the
@@ -9307,10 +13959,11 @@ class Window(QtWidgets.QMainWindow):
         without a loaded spline calibration.
 
         The transforms come from
-        :func:`spline.estimate_transforms_from_identifications`, which searches
-        the mirror orientations - so a flipped channel (image splitter, mirrored
-        quadrant) links just as it does with a calibration. Channels that cannot
-        be registered fall back to the identity, i.e. the plain overlay.
+        :func:`spline.estimate_transforms_from_identifications`, which
+        searches the mirror orientations - so a flipped channel (image
+        splitter, mirrored quadrant) links just as it does with a
+        calibration. Channels that cannot be registered fall back to the
+        identity, i.e. the plain overlay.
         Estimating is not free, so the result is cached until the detections,
         the box size or the ROIs change. Returns None if there is nothing to
         link.
@@ -9409,20 +14062,23 @@ class Window(QtWidgets.QMainWindow):
         y = np.asarray(ids["y"], dtype=float)
         return ids[(x >= x0) & (x < x1) & (y >= y0) & (y < y1)]
 
-    def _linked_boxes_split_fov(
-        self, cal: dict, n_channels: int, frame_number: int, tol: float
-    ) -> list | None:
-        """Color-coded boxes for a split-FOV calibration: every region lives in
-        one frame, so paired boxes across regions get the same color. Returns a
-        list of ``(x, y, QColor)`` for all this-frame spots, or None to fall
-        back."""
-        ids = self.link_identifications()
-        if ids is None or len(ids) == 0:
-            return None
+    @staticmethod
+    def _split_fov_link_setup(
+        cal: dict, n_channels: int, view
+    ) -> tuple | None:
+        """Region rectangles and per-region inter-channel transforms for
+        split-FOV link boxes.
+
+        Returns
+        -------
+        tuple or None
+            ``(region_rects, transforms)``, or None if the region count
+            does not match ``n_channels``.
+        """
         # place the channels at the drawn ROIs when they match the channel
         # count (reference first), else the calibration's stored regions
-        if self.view.split_fov_mode and len(self.view.rois) == n_channels:
-            regions = [list(map(list, r)) for r in self.view.rois]
+        if view.split_fov_mode and len(view.rois) == n_channels:
+            regions = [list(map(list, r)) for r in view.rois]
         else:
             regions = cal.get("regions")
         if not regions or len(regions) != n_channels:
@@ -9437,13 +14093,14 @@ class Window(QtWidgets.QMainWindow):
                 )
             ]
         transforms = localize.compose_region_transforms(region_rects, affines)
-        m = np.asarray(ids["frame"]) == frame_number
-        xy = np.column_stack(
-            [np.asarray(ids["x"])[m], np.asarray(ids["y"])[m]]
-        ).astype(float)
-        if len(xy) == 0:
-            return []
-        # assign each spot to the region that contains it (first match wins)
+        return region_rects, transforms
+
+    @staticmethod
+    def _assign_spots_to_regions(
+        xy: np.ndarray, region_rects: list
+    ) -> np.ndarray:
+        """Index of the region containing each spot (first match wins),
+        -1 if none."""
         region_of = np.full(len(xy), -1, dtype=int)
         for ci, ((y0, x0), (y1, x1)) in enumerate(region_rects):
             inside = (
@@ -9453,13 +14110,29 @@ class Window(QtWidgets.QMainWindow):
                 & (xy[:, 1] < y1)
             )
             region_of[(region_of < 0) & inside] = ci
-        ref_local = np.where(region_of == 0)[0]
-        ref_xy = xy[ref_local]
-        colors = [LINK_UNMATCHED_COLOR] * len(xy)
-        # A reference spot links only if matched in EVERY other region/channel
-        # (the bead is found in all channels). Count per reference spot, then
-        # color; spots missing from any channel stay gray.
-        n_ref = len(ref_local)
+        return region_of
+
+    @staticmethod
+    def _link_match_complete(
+        ref_xy: np.ndarray,
+        xy: np.ndarray,
+        region_of: np.ndarray,
+        transforms: list,
+        n_channels: int,
+        tol: float,
+    ) -> tuple:
+        """Which reference spots match in every other region/channel (the
+        bead is found in all channels; spots missing from any channel stay
+        unmatched).
+
+        Returns
+        -------
+        tuple
+            ``(complete, per_channel)``: a bool array over reference spots,
+            and a list of ``(channel_local_indices, matches)`` per channel
+            for coloring the matched non-reference spots.
+        """
+        n_ref = len(ref_xy)
         match_count = np.zeros(n_ref, dtype=int)
         per_channel: list = []
         n_checked = 0
@@ -9479,6 +14152,35 @@ class Window(QtWidgets.QMainWindow):
             if n_checked
             else np.zeros(n_ref, dtype=bool)
         )
+        return complete, per_channel
+
+    def _linked_boxes_split_fov(
+        self, cal: dict, n_channels: int, frame_number: int, tol: float
+    ) -> list | None:
+        """Color-coded boxes for a split-FOV calibration: every region lives in
+        one frame, so paired boxes across regions get the same color. Returns a
+        list of ``(x, y, QColor)`` for all this-frame spots, or None to fall
+        back."""
+        ids = self.link_identifications()
+        if ids is None or len(ids) == 0:
+            return None
+        setup = self._split_fov_link_setup(cal, n_channels, self.view)
+        if setup is None:
+            return None
+        region_rects, transforms = setup
+        m = np.asarray(ids["frame"]) == frame_number
+        xy = np.column_stack(
+            [np.asarray(ids["x"])[m], np.asarray(ids["y"])[m]]
+        ).astype(float)
+        if len(xy) == 0:
+            return []
+        region_of = self._assign_spots_to_regions(xy, region_rects)
+        ref_local = np.where(region_of == 0)[0]
+        ref_xy = xy[ref_local]
+        colors = [LINK_UNMATCHED_COLOR] * len(xy)
+        complete, per_channel = self._link_match_complete(
+            ref_xy, xy, region_of, transforms, n_channels, tol
+        )
         # color non-reference spots that pair with a fully-linked ref spot
         for chan_local, matches in per_channel:
             for tj, rk in matches.items():
@@ -9490,14 +14192,64 @@ class Window(QtWidgets.QMainWindow):
                 colors[gi] = LINK_COLORS[rk % len(LINK_COLORS)]
         return [(xy[i, 0], xy[i, 1], colors[i]) for i in range(len(xy))]
 
+    @staticmethod
+    def _frame_xy(ids, frame_number: int) -> np.ndarray:
+        """XY coordinates of ``ids``' spots in ``frame_number``, empty if
+        ``ids`` is None or has none."""
+        if ids is None or len(ids) == 0:
+            return np.empty((0, 2), dtype=float)
+        m = np.asarray(ids["frame"]) == frame_number
+        return np.column_stack(
+            [np.asarray(ids["x"])[m], np.asarray(ids["y"])[m]]
+        ).astype(float)
+
+    def _multichannel_link_complete(
+        self,
+        ref_xy: np.ndarray,
+        transforms: list,
+        n_channels: int,
+        tol: float,
+        frame_number: int,
+    ) -> np.ndarray:
+        """Which reference spots of a multichannel calibration are matched
+        in EVERY other channel (i.e. the bead is found in all channels);
+        spots missing from any channel stay gray.
+
+        Returns
+        -------
+        numpy.ndarray
+            Bool array over reference spots.
+        """
+        n_ref = len(ref_xy)
+        match_count = np.zeros(n_ref, dtype=int)
+        n_checked = 0
+        for c2 in range(1, n_channels):
+            if c2 >= len(self.channels):
+                continue
+            n_checked += 1
+            chan_xy = self._frame_xy(
+                self.link_identifications(c2), frame_number
+            )
+            if n_ref == 0 or len(chan_xy) == 0:
+                continue
+            pred = transforms_mod.from_dict(transforms[c2]).apply(ref_xy)
+            matched = _nearest_unique_match(pred, chan_xy, tol)
+            for rk in set(matched.values()):
+                match_count[rk] += 1
+        return (
+            match_count == n_checked
+            if n_checked
+            else np.zeros(n_ref, dtype=bool)
+        )
+
     def _linked_boxes_multichannel(
         self, cal: dict, n_channels: int, frame_number: int, tol: float
     ) -> list | None:
-        """Color-coded boxes for a multichannel calibration (separate movies /
-        one multichannel file): only the current channel is on screen, so a spot
-        keeps its group color as the user switches channels. Returns a list of
-        ``(x, y, QColor)`` for the current channel's this-frame spots, or None to
-        fall back."""
+        """Color-coded boxes for a multichannel calibration (separate
+        movies / one multichannel file): only the current channel is on
+        screen, so a spot keeps its group color as the user switches
+        channels. Returns a list of ``(x, y, QColor)`` for the current
+        channel's this-frame spots, or None to fall back."""
         transforms = cal.get("channel_transforms")
         if not transforms or len(transforms) < n_channels:
             return None
@@ -9507,37 +14259,10 @@ class Window(QtWidgets.QMainWindow):
         if reference_ids is None:
             return None
 
-        def frame_xy(ids) -> np.ndarray:
-            if ids is None or len(ids) == 0:
-                return np.empty((0, 2), dtype=float)
-            m = np.asarray(ids["frame"]) == frame_number
-            return np.column_stack(
-                [np.asarray(ids["x"])[m], np.asarray(ids["y"])[m]]
-            ).astype(float)
-
-        ref_xy = frame_xy(reference_ids)
-
-        # A reference spot counts as linked only if it is matched in EVERY
-        # other channel (i.e. the bead is found in all channels). Count, per
-        # reference spot, the channels it matches; "complete" requires a match
-        # in each channel checked. Spots missing from any channel stay gray.
+        ref_xy = self._frame_xy(reference_ids, frame_number)
         n_ref = len(ref_xy)
-        match_count = np.zeros(n_ref, dtype=int)
-        n_checked = 0
-        for c2 in range(1, n_channels):
-            if c2 >= len(self.channels):
-                continue
-            n_checked += 1
-            chan_xy = frame_xy(self.link_identifications(c2))
-            if n_ref == 0 or len(chan_xy) == 0:
-                continue
-            pred = transforms_mod.from_dict(transforms[c2]).apply(ref_xy)
-            for rk in set(_nearest_unique_match(pred, chan_xy, tol).values()):
-                match_count[rk] += 1
-        complete = (
-            match_count == n_checked
-            if n_checked
-            else np.zeros(n_ref, dtype=bool)
+        complete = self._multichannel_link_complete(
+            ref_xy, transforms, n_channels, tol, frame_number
         )
 
         c = self.current_channel
@@ -9558,7 +14283,7 @@ class Window(QtWidgets.QMainWindow):
         # a non-reference channel: color its detections by the reference spot
         # they pair with, but only when that reference spot links across ALL
         # channels; otherwise gray (matches that spot's box in channel 0)
-        cur_xy = frame_xy(self.link_identifications(c))
+        cur_xy = self._frame_xy(self.link_identifications(c), frame_number)
         if len(cur_xy) == 0:
             return []
         matches = {}
@@ -9578,96 +14303,306 @@ class Window(QtWidgets.QMainWindow):
             for j in range(len(cur_xy))
         ]
 
-    def draw_scalebar(self) -> None:
-        """Draw a scale bar if the option is checked."""
-        if not self.scalebar_action.isChecked():
-            return
+    def _update_scalebar(self, *args) -> None:
+        """Repaint the view with or without the scale bar."""
+        self.view.viewport().update()
 
-        scene_pixelsize = self.parameters_dialog.pixelsize.value()
-
-        # length (nm) - set optimal size (~1/8 of image width)
+    def scalebar_viewport(
+        self,
+    ) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """The part of the frame shown in the view, ``((y_min, x_min),
+        (y_max, x_max))`` in nm, or None before the view is laid out."""
         rect = self.view.viewport().rect()
-        visible_scene_rect = self.view.mapToScene(rect).boundingRect()
-        width = visible_scene_rect.width()
-        # the view may not be laid out yet (e.g. slow/network loads), in
-        # which case ``width`` is 0 and there is nothing to draw
-        if width <= 0:
-            return
-        width_nm = width * scene_pixelsize
-        optimal_scalebar = width_nm / 8
+        visible = self.view.mapToScene(rect).boundingRect()
+        if visible.width() <= 0 or visible.height() <= 0:
+            return None
+        pixelsize = self.parameters_dialog.pixelsize.value()
+        return (
+            (visible.top() * pixelsize, visible.left() * pixelsize),
+            (visible.bottom() * pixelsize, visible.right() * pixelsize),
+        )
 
-        # approximate to the nearest thousands, hundreds, tens or ones
-        if optimal_scalebar > 10_000:
-            scalebar = 10_000
-        elif optimal_scalebar > 1_000:
-            scalebar = int(1_000 * round(optimal_scalebar / 1_000))
-        elif optimal_scalebar > 100:
-            scalebar = int(100 * round(optimal_scalebar / 100))
-        elif optimal_scalebar > 10:
-            scalebar = int(10 * round(optimal_scalebar / 10))
+    def scalebar_length(self) -> int | None:
+        """Length (nm) of the scale bar: approx. 1/8 of the width shown
+        in the view, rounded; None if no scale bar is shown, e.g., if
+        it is hidden or would be shorter than a screen pixel."""
+        if self.movie is None or not self.scalebar_action.isChecked():
+            return None
+        viewport = self.scalebar_viewport()
+        if viewport is None:
+            return None
+        width_nm = render.viewport_width(viewport)
+        length = render.optimal_scalebar_length(width_nm)
+        length_px = length / width_nm * self.view.viewport().width()
+        if length <= 0 or length_px < 1:
+            return None
+        return length
+
+    def paint_scalebar(self, painter: QtGui.QPainter) -> None:
+        """Paint the scale bar, if shown, over the view in screen pixels,
+        see ``scalebar_options``.
+
+        Parameters
+        ----------
+        painter : QPainter
+            Painter of the view's viewport.
+        """
+        length = self.scalebar_length()
+        if length is None:
+            return
+        painter.save()
+        painter.resetTransform()  # screen pixels, not the frame's
+        render._paint_scalebar(
+            painter,
+            self.view.viewport().width(),
+            self.view.viewport().height(),
+            self.scalebar_viewport(),
+            length,
+            **self.scalebar_options.draw_kwargs(),
+        )
+        painter.restore()
+
+    def lifetime_available(self) -> bool:
+        """Whether the movie shown can be displayed as lifetimes: a
+        photon-counting movie read with the microtimes of its photons
+        (``io.PTUMovie``), shown on its own rather than as the sum of the
+        channels."""
+        if not isinstance(getattr(self, "movie", None), io.PTUMovie):
+            return False
+        return not (
+            self.channel_sum_view() is not None
+            and self.identify_mode() in IDENTIFY_SUM_MODES
+        )
+
+    def lifetime_shown(self) -> bool:
+        """Whether the frames are displayed as lifetimes."""
+        return self.lifetime_action.isChecked() and self.lifetime_available()
+
+    def set_lifetime_shown(self, shown: bool) -> None:
+        """Switch between the intensity and the lifetime display (View >
+        Show lifetime, or the Lifetime button below the movie). The first
+        time, the color range is set to the lifetimes of the frame shown
+        unless one is remembered."""
+        shown = bool(shown)
+        for widget in (self.lifetime_action, self.lifetime_button):
+            widget.blockSignals(True)
+            widget.setChecked(shown)
+            widget.blockSignals(False)
+        if shown and not self.lifetime_dialog.range_known:
+            self.auto_lifetime_range(redraw=False)
+        self.draw_frame()
+        self.view.viewport().update()
+
+    def update_lifetime_controls(self) -> None:
+        """Offer the lifetime display for photon-counting movies only."""
+        available = self.lifetime_available()
+        self.lifetime_action.setVisible(available)
+        self.lifetime_settings_action.setVisible(available)
+        self.lifetime_button.setVisible(available)
+        self.lifetime_dialog.update_decay()
+
+    def _movie_decay(self, movie: io.PTUMovie) -> tuple[np.ndarray, int]:
+        """Decay of the first ``LIFETIME_DECAY_SCAN_FRAMES`` scan frames of
+        ``movie`` (within its microtime gate) and the microtime bin of its
+        maximum, read once per movie."""
+        key = id(movie)
+        if key not in self._lifetime_decays:
+            decay = movie._decay(
+                0, min(LIFETIME_DECAY_SCAN_FRAMES, movie.scan_frames)
+            )
+            maximum = movie._microtime_range[0] + int(np.argmax(decay))
+            self._lifetime_decays[key] = (decay, maximum)
+        return self._lifetime_decays[key]
+
+    def lifetime_decay(self) -> tuple[np.ndarray, np.ndarray, float] | None:
+        """``(times, counts, maximum)`` of the decay of the movie shown
+        (times in ns at the bin centers, the maximum at the start of its
+        bin), or None without a photon-counting movie."""
+        if not self.lifetime_available():
+            return None
+        movie = self.movie
+        counts, maximum = self._movie_decay(movie)
+        width = movie._tcspc_resolution * 1e9
+        first = movie._microtime_range[0]
+        times = (first + np.arange(len(counts)) + 0.5) * width
+        return times, counts, maximum * width
+
+    def lifetime_bins(self) -> tuple[int, int]:
+        """First and last-plus-one microtime bin of the lifetime window of
+        the movie shown, see ``LifetimeDialog``, within its microtime gate.
+
+        Raises
+        ------
+        ValueError
+            If the window holds no microtimes of the movie.
+        """
+        movie = self.movie
+        _, maximum = self._movie_decay(movie)
+        width = movie._tcspc_resolution * 1e9
+        dialog = self.lifetime_dialog
+        start = maximum + int(round(dialog.start_spinbox.value() / width))
+        length = int(round(dialog.length_spinbox.value() / width))
+        stop = start + max(1, length)
+        gate_lo, gate_hi = movie._microtime_range
+        start, stop = max(start, gate_lo), min(stop, gate_hi)
+        if start >= stop:
+            raise ValueError(
+                "the time window lies outside the photons' microtimes, "
+                f"{gate_lo * width:.3g}-{gate_hi * width:.3g} ns"
+            )
+        return start, stop
+
+    def lifetime_window_ns(self) -> tuple[float, float] | None:
+        """Start and end of the lifetime window of the movie shown in ns,
+        or None if there is none."""
+        if not self.lifetime_available():
+            return None
+        try:
+            start, stop = self.lifetime_bins()
+        except Exception:  # noqa: BLE001 - no window
+            return None
+        width = self.movie._tcspc_resolution * 1e9
+        return start * width, stop * width
+
+    def lifetimes(
+        self, index: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``(lifetimes, photons)`` of frame ``index`` (default: the frame
+        shown) of the movie shown, see ``_lifetime_image``. The photon
+        delays of the latest ``LIFETIME_CACHE_FRAMES`` frames are kept, so
+        redrawing (e.g., when panning) does not read them again."""
+        if index is None:
+            index = self.curr_frame_number
+        movie = self.movie
+        start, stop = self.lifetime_bins()
+        key = (id(movie), int(index), start, stop)
+        sums = self._lifetime_cache.pop(key, None)
+        if sums is None:
+            sums = movie._delay_sums(int(index), (start, stop))
+        self._lifetime_cache[key] = sums  # the most recent one last
+        while len(self._lifetime_cache) > LIFETIME_CACHE_FRAMES:
+            del self._lifetime_cache[next(iter(self._lifetime_cache))]
+        dialog = self.lifetime_dialog
+        return _lifetime_image(
+            *sums,
+            binning=dialog.binning_spinbox.value(),
+            min_photons=dialog.min_photons_spinbox.value(),
+        )
+
+    def _lifetime_colors(self) -> np.ndarray:
+        """Colors (``_lifetime_lut``) of the colormap chosen."""
+        name = self.lifetime_dialog.colormap_combo.currentText()
+        cached = getattr(self, "_lifetime_lut_cache", None)
+        if cached is None or cached[0] != name:
+            self._lifetime_lut_cache = (name, _lifetime_lut(name))
+        return self._lifetime_lut_cache[1]
+
+    def _lifetime_frame(self, brightness: np.ndarray) -> np.ndarray | None:
+        """The frame shown as lifetimes (``_lifetime_rgb``), its brightness
+        from the intensity shown (uint8, after the contrast). None if the
+        lifetimes cannot be computed; the reason is shown over the view
+        (``paint_lifetime_legend``)."""
+        try:
+            lifetimes, _ = self.lifetimes()
+        except Exception as error:  # noqa: BLE001 - shown over the view
+            self._lifetime_error = str(error)
+            return None
+        self._lifetime_error = None
+        dialog = self.lifetime_dialog
+        return _lifetime_rgb(
+            lifetimes,
+            brightness,
+            self._lifetime_colors(),
+            dialog.shortest_spinbox.value(),
+            dialog.longest_spinbox.value(),
+        )
+
+    def auto_lifetime_range(self, *_, redraw: bool = True) -> None:
+        """Set the range of the lifetime colors to the lifetimes of most
+        photons of the frame shown, see ``_lifetime_range``; unchanged if
+        no pixel has a lifetime."""
+        if not self.lifetime_available():
+            return
+        try:
+            lifetimes, photons = self.lifetimes()
+        except Exception:  # noqa: BLE001 - the display shows the reason
+            return
+        found = _lifetime_range(lifetimes, photons)
+        if found is None:
+            return
+        self.lifetime_dialog.set_range(*found)
+        if redraw:
+            self.on_lifetime_settings_changed()
+
+    def on_lifetime_settings_changed(self) -> None:
+        """Redraw after a change of the lifetime display settings."""
+        if self.lifetime_shown():
+            self.draw_frame()
+            self.view.viewport().update()
+
+    def paint_lifetime_legend(self, painter: QtGui.QPainter) -> None:
+        """Paint the color bar of the lifetime display, if shown, at the
+        top right of the frame (of the part of it in view) in screen
+        pixels; or why no lifetimes are shown.
+
+        Parameters
+        ----------
+        painter : QPainter
+            Painter of the view's viewport.
+        """
+        if not self.lifetime_shown():
+            return
+        viewport = self.view.viewport().rect()
+        frame = self.view.mapFromScene(self.scene.sceneRect()).boundingRect()
+        area = viewport.intersected(frame)
+        if area.isEmpty():
+            area = viewport
+
+        def top_left(width: int) -> QtCore.QPoint:
+            # 8 pixels in from the corner, but within the view
+            x = max(viewport.left(), area.right() + 1 - width - 8)
+            return QtCore.QPoint(x, area.top() + 8)
+
+        background = QtGui.QColor(0, 0, 0, 160)
+        painter.save()
+        painter.resetTransform()  # screen pixels, not the frame's
+        error = getattr(self, "_lifetime_error", None)
+        if error:
+            font = QtGui.QFont()
+            font.setPixelSize(11)
+            painter.setFont(font)
+            flags = QtCore.Qt.TextFlag.TextWordWrap
+            text = f"No lifetimes: {error}"
+            rect = QtGui.QFontMetrics(font).boundingRect(
+                QtCore.QRect(0, 0, max(100, area.width() // 2), 1000),
+                flags,
+                text,
+            )
+            rect.moveTopLeft(top_left(rect.width() + 12) + QtCore.QPoint(6, 6))
+            painter.fillRect(rect.adjusted(-6, -6, 6, 6), background)
+            painter.setPen(QtGui.QColor("white"))
+            painter.drawText(rect, flags, text)
         else:
-            scalebar = int(round(optimal_scalebar))
-
-        # position against the viewport (the drawable area) rather than
-        # the whole view, so the bar is not covered by the scrollbar
-        # gutters (opaque on Windows, overlaid on macOS)
-        viewport_width = self.view.viewport().width()
-        viewport_height = self.view.viewport().height()
-        length_displaypxl = int(
-            round(viewport_width * (scalebar / scene_pixelsize) / width)
-        )
-        # when zoomed in far enough the scale bar rounds down to 0 nm /
-        # 0 display pixels; skip drawing to avoid a division by zero below
-        if scalebar <= 0 or length_displaypxl <= 0:
-            return
-        height_displaypxl = 10
-
-        # draw a rectangle
-        x = viewport_width - length_displaypxl - 40
-        y = viewport_height - height_displaypxl - 20
-        pen = QtGui.QPen(QtCore.Qt.PenStyle.NoPen)
-        brush = QtGui.QBrush(QtGui.QColor("white"))
-        polygon = self.view.mapToScene(
-            x,
-            y,
-            length_displaypxl,
-            height_displaypxl,
-        )
-        x_scene = polygon.boundingRect().x()
-        y_scene = polygon.boundingRect().y()
-        length_scene = polygon.boundingRect().width()
-        height_scene = polygon.boundingRect().height()
-        self.scene.addRect(
-            x_scene,
-            y_scene,
-            length_scene,
-            height_scene,
-            pen,
-            brush,
-        )
-
-        # add scale bar text
-        font = QtGui.QFont()
-        font.setPointSize(20)
-        text_item = self.scene.addText(f"{scalebar} nm", font)
-        text_item.setDefaultTextColor(QtGui.QColor("white"))
-        # scene units per device pixel (uniform zoom, but keep x/y
-        # separate to be safe)
-        scene_per_px_x = length_scene / length_displaypxl
-        scene_per_px_y = height_scene / height_displaypxl
-        # position the text centered above the scale bar, with a fixed
-        # device-pixel gap so the spacing looks the same at every zoom
-        text_rect = text_item.boundingRect()
-        text_width = text_rect.width() * scene_per_px_x
-        text_height = text_rect.height() * scene_per_px_y
-        gap = 8 * scene_per_px_y
-        text_x = x_scene + (length_scene - text_width) / 2
-        text_y = y_scene - gap - text_height
-        text_item.setPos(text_x, text_y)
-        text_item.setFlag(
-            QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations,  # noqa: E501
-            True,
-        )
+            dialog = self.lifetime_dialog
+            layout = render._colorbar_layout(
+                self._lifetime_colors()[::4] / 255,
+                dialog.shortest_spinbox.value(),
+                dialog.longest_spinbox.value(),
+                label="Lifetime (ns)",
+                vertical=False,
+                bar_length=150,
+                bar_width=10,
+                n_ticks=3,
+                background=background,
+                text_fontsize=11,
+                margin=6,
+                tick_length=4,
+                tick_spacer=2,
+                format_tick=lambda value: f"{round(value, 2):g}",
+            )
+            painter.translate(top_left(layout["width"]))
+            render._paint_colorbar(painter, layout)
+        painter.restore()
 
     def region_mngs(self) -> list[int]:
         """Per-region minimum net gradients in split-FOV mode, kept in step
@@ -9694,6 +14629,111 @@ class Window(QtWidgets.QMainWindow):
         mngs += [int(default)] * (len(view.rois) - len(mngs))
         view.roi_mngs = mngs
         return mngs
+
+    def estimate_min_net_gradient(self) -> None:
+        """Estimate the min. net gradient from the background of the movie
+        (see ``localize.estimate_min_net_gradient``) and put it on the
+        Parameters dialog's spin box.
+
+        The estimate searches what the identification searches: the
+        identification movie (filtered, or the channel sum), within the
+        ROIs and the frame range. In split-FOV mode a selected region is
+        searched alone, since the spin box then holds that region's own
+        threshold; with none selected, the value goes to every region, so
+        every region is searched. The spin box stores the value wherever a
+        typed one would go (see ``ParametersDialog.on_mng_slider_changed``).
+        """
+        title = "Estimate min. net gradient"
+        if self.movie is None:
+            QtWidgets.QMessageBox.information(self, title, "No movie loaded.")
+            return
+        movie = self.identification_movie()
+        rois = self.identification_rois()
+        index = self.view.selected_roi
+        if (
+            self.view.split_fov_mode
+            and self.identify_mode() not in IDENTIFY_SUM_MODES
+            and index is not None
+            and index < len(rois)
+        ):
+            rois = [rois[index]]
+        box = self.parameters_dialog.box_spinbox.value()
+        frame_bounds = self.frame_range
+
+        def compute(progress: lib.TaskProgress) -> dict:
+            return localize.estimate_min_net_gradient(
+                movie,
+                box=box,
+                roi=rois,
+                frame_bounds=frame_bounds,
+                progress=progress,
+            )
+
+        def apply(result: dict) -> None:
+            value = max(int(round(result["min_net_gradient"])), 0)
+            self.parameters_dialog.mng_spinbox.setValue(value)
+            self.status_bar.showMessage(
+                f"Min. net gradient estimated: {value:,} (background peak "
+                f"{result['background']:,.0f}, width "
+                f"{result['background_width']:,.0f}; "
+                f"{len(result['frames'])} frames)."
+            )
+
+        def failed(error: Exception) -> None:
+            if isinstance(error, ValueError):
+                QtWidgets.QMessageBox.warning(self, title, str(error))
+            else:  # unexpected, report as usual
+                sys.excepthook(type(error), error, error.__traceback__)
+
+        lib.run_task(
+            compute,
+            "Estimating the min. net gradient",
+            self,
+            apply,
+            on_failed=failed,
+        )
+
+    def _shared_identification_method(self) -> localize.IdentificationMethod:
+        """The identification method of the Parameters dialog with its
+        single (not per-region) settings: the wavelet settings, or the
+        minimum net gradient of the slider."""
+        dialog = self.parameters_dialog
+        if dialog.identification_method() == localize.IDENTIFY_METHOD_WAVELET:
+            return dialog.wavelet_settings()
+        return localize.NetGradient(dialog.mng_slider.value())
+
+    def _region_wavelet_info(self) -> dict:
+        """The wavelet settings under the identification parameter keys: one
+        list per key in split-FOV mode (one value per region, see
+        ``localize.wavelet_info``), the dialog's settings otherwise."""
+        settings = self.region_wavelets()
+        if not settings:
+            return self.parameters_dialog.wavelet_settings().to_info()
+        return localize.wavelet_info(settings)
+
+    def region_wavelets(self) -> list[wavelet.WaveletParameters]:
+        """Per-region wavelet identification settings in split-FOV mode,
+        kept in step with ``view.rois``; the wavelet counterpart of
+        ``region_mngs``.
+
+        The threshold is relative to the noise, but the regions still
+        differ in their spots and background, so each gets its own
+        settings. Regions added since the last call inherit the settings
+        on the dialog; removed ones drop out. Returns an empty list
+        whenever split-FOV mode is off or no region is drawn.
+        """
+        try:
+            view = self.view
+            if not view.split_fov_mode or not view.rois:
+                view.roi_wavelets = []
+                return []
+            default = self.parameters_dialog.wavelet_settings()
+        except (AttributeError, RuntimeError):
+            return []
+        settings = list(view.roi_wavelets[: len(view.rois)])
+        settings += [default] * (len(view.rois) - len(settings))
+        view.roi_wavelets = settings
+        return settings
 
     def region_params(self) -> list[dict]:
         """Per-region fit settings in split-FOV mode, kept in step with
@@ -9733,6 +14773,7 @@ class Window(QtWidgets.QMainWindow):
             "use_gpu": pd.gpu_checkbox.isChecked(),
             "spline_calibration": pd.spline_calibration,
             "spline_calibration_path": pd.spline_calibration_path,
+            "vectorfit_parameters": pd.vectorfit_parameters(),
             "z_calibration": pd.z_calibration,
             "z_calibration_path": pd.z_calibration_path,
             "z_calib_label": pd.z_calib_label.text(),
@@ -9758,10 +14799,12 @@ class Window(QtWidgets.QMainWindow):
             pd.convergence_criterion.setValue(params["convergence"])
             pd.max_it.setValue(params["max_it"])
             pd.gpu_checkbox.setChecked(params["use_gpu"])
+            pd._update_gpu_checkbox()
             pd._set_spline_state(
                 params["spline_calibration"],
                 params["spline_calibration_path"],
             )
+            pd.set_vectorfit_parameters(params.get("vectorfit_parameters"))
             pd.z_calibration = params["z_calibration"]
             pd.z_calibration_path = params["z_calibration_path"]
             pd.z_calib_label.setText(params["z_calib_label"])
@@ -9863,15 +14906,24 @@ class Window(QtWidgets.QMainWindow):
 
     @property
     def parameters(self) -> dict:
-        """Dictionary with the identification settings: box size, min.
-        net gradient, the temporal median window (0 when disabled), the
-        Gaussian filter sigma (0 when disabled) and the identification mode.
+        """Dictionary with the identification settings: box size, the
+        identification method, min. net gradient, the wavelet settings, the
+        temporal median window (0 when disabled), the Gaussian filter sigma
+        (0 when disabled) and the identification mode.
+
+        The settings of both methods are always present; the metadata
+        written to disk keeps only those of the method used (see
+        ``localize.identification_info``), and ``localize.
+        IdentificationParameters.from_info`` turns them into what
+        ``localize.identify`` takes.
 
         In split-FOV mode "Min. Net Gradient" is the list of per-region
-        thresholds (see ``region_mngs``) rather than a single number; every
-        consumer passes it straight to ``localize.identify``, which accepts
-        one threshold per ROI. Identifying on the channel sum searches one
-        image, so it takes the single shared threshold instead.
+        thresholds (see ``region_mngs``) rather than a single number, and
+        each wavelet setting a list of per-region values (see
+        ``region_wavelets``), which ``IdentificationParameters.from_info``
+        turns into one identification method per ROI. Identifying on the
+        channel sum searches one image, so it takes the single shared
+        settings instead.
 
         Every key is compared in ``identifications_outdated`` and stored
         in ``last_identification_info``, so adding one here is enough for
@@ -9881,10 +14933,16 @@ class Window(QtWidgets.QMainWindow):
         mode = self.identify_mode()
         return {
             "Box Size": dialog.box_spinbox.value(),
+            "Identification Method": dialog.identification_method(),
             "Min. Net Gradient": (
                 dialog.mng_slider.value()
                 if mode in IDENTIFY_SUM_MODES
                 else (self.region_mngs() or dialog.mng_slider.value())
+            ),
+            **(
+                dialog.wavelet_settings().to_info()
+                if mode in IDENTIFY_SUM_MODES
+                else self._region_wavelet_info()
             ),
             "Identification Mode": mode,
             "Temporal Median Window": (
@@ -9894,10 +14952,20 @@ class Window(QtWidgets.QMainWindow):
                     # a movie too short for the filter reports it as off, so
                     # display, preview and identification all agree
                     and self.temporal_median_applicable()
+                    # the multi-emitter fit runs on the raw frames
+                    and not dialog.is_multi_emitter()
                 )
                 else 0
             ),
-            "Gaussian Filter Sigma": dialog.gaussian_filter_spinbox.value(),
+            "Gaussian Filter Sigma": (
+                0.0
+                if dialog.is_multi_emitter()
+                else dialog.gaussian_filter_spinbox.value()
+            ),
+            "PSF Filter Calibration": (
+                "" if dialog.is_multi_emitter() else dialog.psf_filter_path()
+            ),
+            "Edge Spots": dialog.edge_spots_checkbox.isChecked(),
         }
 
     def temporal_median_applicable(self) -> bool:
@@ -9923,8 +14991,11 @@ class Window(QtWidgets.QMainWindow):
             checkbox.setEnabled(True)
             checkbox.setText(dialog._temporal_median_text)
             checkbox.setToolTip(dialog._temporal_median_tip)
+            dialog._update_filters_summary()
             return
         checkbox.setEnabled(False)
+        # the filter is ignored, so it is not listed as on
+        dialog._update_filters_summary()
         checkbox.setText(
             f"{dialog._temporal_median_text} "
             f"(needs >= {_TEMPORAL_MEDIAN_MIN_FRAMES} frames)"
@@ -9980,6 +15051,8 @@ class Window(QtWidgets.QMainWindow):
             # but dropping it here makes that explicit
             self._temporal_movie = None
             self._gaussian_movie = None
+            self._psf_movie = None
+            self._sum_region_views = [None, None]
         except (AttributeError, RuntimeError):
             pass  # a partially built window has no channel sum to drop
 
@@ -10057,21 +15130,9 @@ class Window(QtWidgets.QMainWindow):
             if self._sum_registration_failed or self._sum_identify is not None:
                 # already tried, or an identification is building one right now
                 return False
-            self._sum_registration_failed = True
-            transforms, regions, source = self._sum_channel_transforms(
-                estimate=True
-            )
-            if transforms is None:
-                if notify:
-                    where = (
-                        "regions" if self.view.split_fov_mode else "channels"
-                    )
-                    self.status_bar.showMessage(
-                        f"No sum yet: the {where} are not registered. "
-                        "Identify (Ctrl+I) or load a calibration."
-                    )
+            source = self._register_channel_sum(notify)
+            if source is None:
                 return False
-            self._build_channel_sum(transforms, regions, source)
         except ValueError as error:
             self.drop_channel_sum()
             self._sum_registration_failed = True
@@ -10082,12 +15143,44 @@ class Window(QtWidgets.QMainWindow):
             return False  # a partially built window has no channels to sum
         self._sum_registration_failed = False
         if notify:
-            self.status_bar.showMessage(
-                f"Sum of {len(self.sum_transforms)} channels, "
-                f"{_sum_registration_phrase(source)}. Re-tune the min. net "
-                "gradient."
-            )
+            self._notify_sum_built(source)
         return True
+
+    def _register_channel_sum(self, notify: bool) -> str | None:
+        """Build the summed view from the channel registration that needs
+        no movie pass, see ``ensure_channel_sum``. Marks the attempt as
+        failed until it succeeds. Returns the source of the registration,
+        or None if the channels are not registered yet."""
+        self._sum_registration_failed = True
+        transforms, regions, source = self._sum_channel_transforms(
+            estimate=True
+        )
+        if transforms is None:
+            if notify:
+                self._notify_sum_unregistered()
+            return None
+        self._build_channel_sum(transforms, regions, source)
+        return source
+
+    def _notify_sum_unregistered(self) -> None:
+        """Tell the user why no summed view could be built yet."""
+        where = "regions" if self.view.split_fov_mode else "channels"
+        self.status_bar.showMessage(
+            f"No sum yet: the {where} are not registered. "
+            "Identify (Ctrl+I) or load a calibration."
+        )
+
+    def _notify_sum_built(self, source: str) -> None:
+        """Report the summed view just built and how it was registered."""
+        retune = (
+            " Re-tune the min. net gradient."
+            if localize.wavelet_from_parameters(self.parameters) is None
+            else ""
+        )
+        self.status_bar.showMessage(
+            f"Sum of {len(self.sum_transforms)} channels, "
+            f"{_sum_registration_phrase(source)}.{retune}"
+        )
 
     def identification_movie(self) -> lib.IntArray3D:
         """The movie the display and the identification preview run on:
@@ -10118,22 +15211,51 @@ class Window(QtWidgets.QMainWindow):
         if movie is None:
             self._temporal_movie = None
             self._gaussian_movie = None
+            self._psf_movie = None
             return None
         parameters = self.parameters
         window = parameters["Temporal Median Window"]
         sigma = parameters["Gaussian Filter Sigma"]
+        psf_path = parameters["PSF Filter Calibration"]
         if not self.temporal_median_applicable():
             window = 0
         try:
-            cache = [self._temporal_movie, self._gaussian_movie]
+            cache = [
+                self._temporal_movie,
+                self._gaussian_movie,
+                self._psf_movie,
+            ]
+            region_views = self._sum_region_views
         except (AttributeError, RuntimeError):
             # also called from a partially built window, which has no
             # cached filter stack yet
-            cache = [None, None]
+            cache = [None, None, None]
+            region_views = [None, None]
+        # A split-FOV sum fills its reference region only. As in the batch
+        # run (see ``localize.identify``), that region alone is filtered, so
+        # that the empty rest of the canvas does not bleed into the Gaussian,
+        # and then put back in place for the display; the embedded view tells
+        # the preview to search that region alone too.
+        filled_window = getattr(movie, "filled_window", None)
+        cropped, embedded = region_views
+        if filled_window is not None:
+            if cropped is None or cropped.raw is not movie:
+                cropped = localize.CroppedMovie(movie, filled_window)
+            frame_shape = movie.frame_shape
+            movie = cropped
         movie, cache = _filtered_identification_movie(
-            movie, window, sigma, cache
+            movie, window, sigma, cache, psf_path
         )
-        self._temporal_movie, self._gaussian_movie = cache
+        self._temporal_movie, self._gaussian_movie, self._psf_movie = cache
+        if filled_window is not None:
+            if embedded is None or embedded.raw is not movie:
+                embedded = localize.EmbeddedMovie(
+                    movie, filled_window, frame_shape
+                )
+            movie = embedded
+            self._sum_region_views = [cropped, embedded]
+        else:
+            self._sum_region_views = [None, None]
         return movie
 
     def on_parameters_changed(self) -> None:
@@ -10148,13 +15270,45 @@ class Window(QtWidgets.QMainWindow):
         self.ready_for_fit = False
         self.draw_frame()
 
+    def _start_worker(self, worker: QtCore.QThread) -> None:
+        """Start a long-running worker, whose task the status bar shows
+        until it is done (see ``TaskStatusWidget``)."""
+        self.task_status.track(worker)
+        worker.start()
+
     def abort(self) -> None:
-        """Abort the currently running async process."""
+        """Abort the running worker thread."""
         if self._active_worker is not None:
             self._active_worker.requestInterruption()
 
+    def _run_job(self, run: Callable[[], None]) -> None:
+        """Run a step the user asked for (Identify, Fit, Localize), timed
+        for the sound notification at its end (see
+        ``_notify_job_finished``)."""
+        self._job_t0 = time.time()
+        run()
+
+    def _notify_job_finished(self, elapsed: float = 0.0) -> None:
+        """Play the "finished" sound once the run the user asked for is
+        done, i.e., after its last step: Identify after identification,
+        Fit and Localize after the fit (including the z fit). A run that
+        stops for the user's input (the 3D calibrations) counts as done.
+        Batch localize notifies once, after the last movie.
+
+        The duration compared with the notification's minimum is that of
+        the whole run; ``elapsed``, the duration of the last step, stands
+        in when the run's start is unknown.
+        """
+        if self._batch is not None:
+            return
+        t0, self._job_t0 = self._job_t0, None
+        notifications.notify_finished(
+            time.time() - t0 if t0 is not None else elapsed
+        )
+
     def on_worker_aborted(self) -> None:
         """Handle the abortion of any worker thread."""
+        self.task_status.set_outcome("canceled")
         self._active_worker = None
         self.abort_action.setEnabled(False)
         # restore the GPU checkbox state for the selected model
@@ -10163,7 +15317,26 @@ class Window(QtWidgets.QMainWindow):
             # one channel aborted: the rest of the batch goes with it
             self._abort_independent_fit()
             return
+        self._batch_set_outcome("aborted", "aborted")
         self.status_bar.showMessage("Aborted.")
+
+    def on_fit_failed(self, message: str) -> None:
+        """Handle a fit that raised an error: like an abort, but the user
+        is told why.
+
+        Parameters
+        ----------
+        message : str
+            The error, from the worker.
+        """
+        # before on_worker_aborted, which would record an abort
+        in_batch = self._batch is not None
+        self._batch_set_outcome("failed", f"fit failed: {message}")
+        self.on_worker_aborted()
+        self.task_status.set_outcome("failed")
+        self.status_bar.showMessage("Fit failed.")
+        if not in_batch:  # a batch lists it in its summary and goes on
+            QtWidgets.QMessageBox.warning(self, "Fit failed", message)
 
     def identify(
         self,
@@ -10186,6 +15359,19 @@ class Window(QtWidgets.QMainWindow):
             identification (see ``build_spline_calibration``). Default is
             False.
         """
+        if self.movie is None:
+            QtWidgets.QMessageBox.warning(
+                self, "Identify", "Load a movie before identifying."
+            )
+            return
+        if self.parameters_dialog.is_multi_emitter() and not (
+            fit_afterwards or calibrate_z or calibrate_spline
+        ):
+            self.status_bar.showMessage(
+                f"'{MULTI_EMITTER_MODEL}' finds the spots itself: run Fit "
+                "or Localize (Identify & Fit)."
+            )
+            return
         # The calibrations are built from bead stacks, one channel at a time,
         # so they always identify the channels separately - only the
         # experimental data can be identified on the sum.
@@ -10218,23 +15404,66 @@ class Window(QtWidgets.QMainWindow):
             self.identification_worker.aborted.connect(self.on_worker_aborted)
             self._active_worker = self.identification_worker
             self.abort_action.setEnabled(True)
-            self.identification_worker.start()
+            self._start_worker(self.identification_worker)
 
     def on_identify_progress(
         self,
-        frame_number: int,
+        n_done: int,
+        n_frames: int,
         parameters: dict,
     ) -> None:
         """Update the status bar with the current identification
-        progress."""
-        n_frames = self.info[0]["Frames"]
+        progress: ``n_done`` of ``n_frames`` frames identified."""
         box = parameters["Box Size"]
-        mng = _format_mng(parameters["Min. Net Gradient"])
+        threshold = _format_threshold(parameters)
         message = (
-            f"Identifying in frame {frame_number:,} / {n_frames:,}"
-            f" (Box Size: {box}; Min. Net Gradient: {mng}) ..."
+            f"Identifying spots: frame {n_done:,} / {n_frames:,}"
+            f" (Box Size: {box}; {threshold}) ..."
         )
         self.status_bar.showMessage(message)
+        self.task_status.set_progress(n_done, n_frames)
+
+    def _linked_count_split_fov(self, cal: dict, box: int) -> tuple | None:
+        """``(n_kept, n_channels, "regions")`` for a split-FOV calibration,
+        or None if there is nothing to link."""
+        ids = self.identifications
+        if ids is None or len(ids) == 0:
+            return None
+        n_channels = int(
+            cal.get("n_channels") or len(cal.get("regions") or [])
+        )
+        regions = None
+        if self.view.split_fov_mode and len(self.view.rois) == n_channels:
+            regions = [list(map(list, r)) for r in self.view.rois]
+        _, n_kept, _ = localize.filter_linked_identifications_split_fov(
+            ids, cal, box, regions=regions
+        )
+        return n_kept, n_channels, "regions"
+
+    def _linked_count_multichannel(self, cal: dict, box: int) -> tuple | None:
+        """``(n_kept, n_channels, "channels")`` for a multichannel
+        calibration, or None if there is nothing to link."""
+        transforms = cal.get("channel_transforms")
+        n_channels = min(
+            int(cal.get("n_channels", len(self.channels))),
+            len(self.channels),
+        )
+        if n_channels < 2 or not transforms or len(transforms) < n_channels:
+            return None
+        # the flat state holds the active channel's detections
+        self._snapshot_current_channel()
+        ids_per_channel = [
+            c.identifications for c in self.channels[:n_channels]
+        ]
+        reference = ids_per_channel[0]
+        if reference is None or len(reference) == 0:
+            return None
+        if all(i is None or len(i) == 0 for i in ids_per_channel[1:]):
+            return None
+        _, n_kept, _ = localize.filter_linked_identifications(
+            ids_per_channel, transforms, box
+        )
+        return n_kept, n_channels, "channels"
 
     def _linked_count_phrase(self, n_detections: int) -> str | None:
         """How many identified spots a joint fit would actually fit.
@@ -10264,53 +15493,16 @@ class Window(QtWidgets.QMainWindow):
         )
         self.status_bar.repaint()  # not processEvents: no re-entrant slots
         try:
-            if split_fov:
-                ids = self.identifications
-                if ids is None or len(ids) == 0:
-                    return None
-                n_channels = int(
-                    cal.get("n_channels") or len(cal.get("regions") or [])
-                )
-                regions = None
-                if (
-                    self.view.split_fov_mode
-                    and len(self.view.rois) == n_channels
-                ):
-                    regions = [list(map(list, r)) for r in self.view.rois]
-                _, n_kept, _ = (
-                    localize.filter_linked_identifications_split_fov(
-                        ids, cal, box, regions=regions
-                    )
-                )
-                where = "regions"
-            else:
-                transforms = cal.get("channel_transforms")
-                n_channels = min(
-                    int(cal.get("n_channels", len(self.channels))),
-                    len(self.channels),
-                )
-                if (
-                    n_channels < 2
-                    or not transforms
-                    or len(transforms) < n_channels
-                ):
-                    return None
-                # the flat state holds the active channel's detections
-                self._snapshot_current_channel()
-                ids_per_channel = [
-                    c.identifications for c in self.channels[:n_channels]
-                ]
-                reference = ids_per_channel[0]
-                if reference is None or len(reference) == 0:
-                    return None
-                if all(i is None or len(i) == 0 for i in ids_per_channel[1:]):
-                    return None
-                _, n_kept, _ = localize.filter_linked_identifications(
-                    ids_per_channel, transforms, box
-                )
-                where = "channels"
+            result = (
+                self._linked_count_split_fov(cal, box)
+                if split_fov
+                else self._linked_count_multichannel(cal, box)
+            )
         except (ValueError, KeyError, IndexError):
             return None
+        if result is None:
+            return None
+        n_kept, n_channels, where = result
         return (
             f"{n_kept:,} spots linked across {n_channels} {where} "
             f"({n_detections:,} in total)"
@@ -10322,6 +15514,7 @@ class Window(QtWidgets.QMainWindow):
         roi: list,
         elapsed_time: float,
         identifications: pd.DataFrame,
+        info: list[dict],
         fit_afterwards: bool,
         calibrate_z: bool,
         calibrate_spline: bool,
@@ -10338,8 +15531,9 @@ class Window(QtWidgets.QMainWindow):
             self.last_identification_info["Frame bounds"] = self.frame_range
             n_identifications = len(identifications)
             box = parameters["Box Size"]
-            mng = _format_mng(parameters["Min. Net Gradient"])
+            threshold = _format_threshold(parameters)
             self.identifications = identifications
+            self.identifications_info = info
             self.ready_for_fit = True
             # for split-FOV data the detections of every region sit in this one
             # table, but the joint fit only fits molecules linked across all of
@@ -10355,18 +15549,17 @@ class Window(QtWidgets.QMainWindow):
                 filtered += f"; Temporal median: {temporal_median}"
             if gaussian_sigma:
                 filtered += f"; Gaussian sigma: {gaussian_sigma:g}"
+            if parameters.get("PSF Filter Calibration"):
+                filtered += "; PSF filter"
             message = (
                 f"Identified {counted} in {elapsed_time:.2f}"
-                f" seconds. (Box Size: {box}; Min. Net Gradient: {mng}"
+                f" seconds. (Box Size: {box}; {threshold}"
                 f"{filtered}). Ready for fit."
             )
             self.status_bar.showMessage(message)
             self.draw_frame()
-            # sound notification
-            if elapsed_time > lib.SOUND_NOTIFICATION_DURATION:
-                sound_path = lib.get_sound_notification_path()
-                if sound_path is not None:
-                    playsound(sound_path, block=False)
+            if calibrate_spline or not fit_afterwards:
+                self._notify_job_finished(elapsed_time)
             if calibrate_spline:
                 self.build_spline_calibration()
             elif fit_afterwards:
@@ -10376,8 +15569,24 @@ class Window(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(
                 self,
                 "Spline PSF Calibration",
-                "No beads were identified. Lower the minimum net gradient "
-                "or check the selected frame range and try again.",
+                f"No beads were identified. Lower the "
+                f"{_threshold_name(self.parameters)} or check the selected "
+                "frame range and try again.",
+            )
+        else:
+            # as for the channel sum: nothing to fit, and the boxes of an
+            # earlier identification would contradict the message
+            self.identifications = None
+            self.identifications_info = []
+            self.ready_for_fit = False
+            # drawn first: a frame with nothing to fit clears the status bar
+            self.draw_frame()
+            self._batch_set_outcome("skipped", "no spots identified")
+            self.status_bar.showMessage(
+                f"No spots identified (Box Size: {parameters['Box Size']}; "
+                f"{_format_threshold(parameters)}). Lower the "
+                f"{_threshold_name(parameters)} or check the ROI and the "
+                "frame range."
             )
 
     def _identify_all_channels(
@@ -10444,6 +15653,10 @@ class Window(QtWidgets.QMainWindow):
             )
             # the follow-up requested by the entry point (Localize / a
             # calibration run), now that every channel is identified
+            if state["sum"] and (
+                state["calibrate_spline"] or not state["fit_afterwards"]
+            ):
+                self._notify_job_finished()
             if state["sum"]:
                 if state["calibrate_spline"]:
                     self.build_spline_calibration()
@@ -10454,8 +15667,8 @@ class Window(QtWidgets.QMainWindow):
                     self,
                     "Spline PSF Calibration",
                     "No beads were identified in any channel. Lower the "
-                    "minimum net gradient or check the selected frame range "
-                    "and try again.",
+                    f"{_threshold_name(self.parameters)} or check the "
+                    "selected frame range and try again.",
                 )
             return
         idx = state["queue"].pop(0)
@@ -10482,7 +15695,7 @@ class Window(QtWidgets.QMainWindow):
         self.identification_worker = worker
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _on_multi_identify_finished(
         self,
@@ -10490,6 +15703,7 @@ class Window(QtWidgets.QMainWindow):
         roi: list,
         elapsed_time: float,
         identifications: pd.DataFrame,
+        info: list[dict],
         *_: object,
     ) -> None:
         """Store one channel's identifications, then start the next channel."""
@@ -10502,11 +15716,13 @@ class Window(QtWidgets.QMainWindow):
             self.last_identification_info["ROI"] = roi
             self.last_identification_info["Frame bounds"] = self.frame_range
             self.identifications = identifications
+            self.identifications_info = info
             self.ready_for_fit = True
             if state is not None:
                 state["sum"] += len(identifications)
         else:
             self.identifications = None
+            self.identifications_info = []
             self.ready_for_fit = False
         if state is not None:
             state["done"] += 1
@@ -10542,11 +15758,12 @@ class Window(QtWidgets.QMainWindow):
         """A loaded calibration's reference->channel transforms, placed at the
         regions in use, and a phrase naming where they came from.
 
-        Either kind of loaded registration serves: the multichannel spline PSF
-        calibration, or the standalone channel registration the multichannel 2D
-        Gaussian fit uses. Whichever describes this data is the one the fit will
-        use, so the sum is built with exactly those transforms. ``(None, "")``
-        if neither describes the data's layout."""
+        Either kind of loaded registration serves: the multichannel spline
+        PSF calibration, or the standalone channel registration the
+        multichannel 2D Gaussian fit uses. Whichever describes this data
+        is the one the fit will use, so the sum is built with exactly
+        those transforms. ``(None, "")`` if neither describes the data's
+        layout."""
         pdialog = self.parameters_dialog
         cal = pdialog.link_calibration()
         source = (
@@ -10729,7 +15946,6 @@ class Window(QtWidgets.QMainWindow):
             "Baseline": "baseline",
             "Gain": "gain",
             "Sensitivity": "sensitivity",
-            "Qe": "qe",
             "Pixelsize": "pixelsize",
         }
         if not all(key in params for key in keys.values()):
@@ -10748,6 +15964,7 @@ class Window(QtWidgets.QMainWindow):
         parameters["Min. Net Gradient"] = (
             self.region_mngs() or self.parameters_dialog.mng_slider.value()
         )
+        parameters.update(self._region_wavelet_info())
         worker = IdentificationWorker(
             self,
             False,
@@ -10762,7 +15979,7 @@ class Window(QtWidgets.QMainWindow):
         self.identification_worker = worker
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _on_sum_bootstrap_finished(
         self,
@@ -10770,12 +15987,14 @@ class Window(QtWidgets.QMainWindow):
         roi: list,
         elapsed_time: float,
         identifications: pd.DataFrame,
+        info: list[dict],
         *_: object,
     ) -> None:
         """Split-FOV: keep the per-region detections and continue with the
         registration and the sum."""
         self._active_worker = None
         self.identifications = identifications
+        self.identifications_info = info
         self.last_identification_info = parameters.copy()
         self.last_identification_info["ROI"] = roi
         self.last_identification_info["Frame bounds"] = self.frame_range
@@ -10802,8 +16021,9 @@ class Window(QtWidgets.QMainWindow):
                 "Identify on the channel sum",
                 f"The {where} could not be registered against each other, so "
                 "they cannot be summed. Every channel needs enough detections "
-                "for the transform to be estimated: lower the minimum net "
-                f"gradient of the dim {where} until spots appear in them, or "
+                "for the transform to be estimated: lower the "
+                f"{_threshold_name(self.parameters)} of the dim {where} until "
+                "spots appear in them, or "
                 "load a multichannel / split-FOV spline PSF calibration, "
                 "whose registration is used directly.",
             )
@@ -10848,6 +16068,7 @@ class Window(QtWidgets.QMainWindow):
         # the filter stack now sits on top of the sum
         self._temporal_movie = None
         self._gaussian_movie = None
+        self._psf_movie = None
         # ... and so does the display, on the sum's intensity scale
         self._reset_contrast_to_frame()
 
@@ -10871,12 +16092,20 @@ class Window(QtWidgets.QMainWindow):
     def _start_sum_identification(self) -> None:
         """Identify on the summed view now in place."""
         summed = self._sum_movie
+        # the sum is in the reference channel's coordinates (for split-FOV
+        # data, those of the one movie)
+        reference_info = (
+            self.info
+            if self.view.split_fov_mode or self.current_channel == 0
+            else self.channels[0].info
+        )
         worker = IdentificationWorker(
             self,
             False,
             False,
             False,
             movie=summed,
+            info=reference_info,
             rois=self.identification_rois(),
             parameters=dict(self.parameters),
         )
@@ -10892,7 +16121,7 @@ class Window(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Identifying on the sum of {len(summed.movies)} channels..."
         )
-        worker.start()
+        self._start_worker(worker)
 
     def _on_sum_identify_finished(
         self,
@@ -10900,6 +16129,7 @@ class Window(QtWidgets.QMainWindow):
         roi: list,
         elapsed_time: float,
         identifications: pd.DataFrame,
+        info: list[dict],
         *_: object,
     ) -> None:
         """Store the channel sum's detections as the reference channel's
@@ -10915,11 +16145,12 @@ class Window(QtWidgets.QMainWindow):
         if not len(identifications):
             self.sum_identifications = None
             self.ready_for_fit = False
+            # drawn first: a frame with nothing to fit clears the status bar
+            self.draw_frame()
             self.status_bar.showMessage(
                 "No spots found on the channel sum. Re-tune the min. net "
                 "gradient: the sum is in photons."
             )
-            self.draw_frame()
             return
         if not self.view.split_fov_mode and self.current_channel != 0:
             # the sum lives in the reference channel's coordinates
@@ -10927,6 +16158,7 @@ class Window(QtWidgets.QMainWindow):
         self.locs = None
         self.locs_display = None
         self.identifications = identifications
+        self.identifications_info = info
         self.sum_identifications = identifications
         self.ready_for_fit = True
         self.last_identification_info = parameters.copy()
@@ -10935,6 +16167,8 @@ class Window(QtWidgets.QMainWindow):
         state = state or {}
         n_summed = state.get("n_channels") or len(self.sum_transforms or [])
         source = state.get("source") or self.sum_transform_source
+        # window state (see sum_is_unregistered); the metadata record the
+        # summing itself (see localize.identify)
         self.last_identification_info["Channel sum registration"] = source
         if not self.view.split_fov_mode:
             # Registered, the detections are in the reference channel's
@@ -10948,23 +16182,22 @@ class Window(QtWidgets.QMainWindow):
             )
             for channel in channels:
                 channel.identifications = identifications
+                channel.identifications_info = info
                 channel.ready_for_fit = True
                 channel.last_identification_info = (
                     self.last_identification_info
                 )
         box = parameters["Box Size"]
-        mng = _format_mng(parameters["Min. Net Gradient"])
-        # the registration is in the metadata ("Channel sum registration")
+        threshold = _format_threshold(parameters)
+        # the summing is in the metadata (see localize.identify)
         self.status_bar.showMessage(
             f"Identified {len(identifications):,} spots on the sum of "
             f"{n_summed} channels in {elapsed_time:.2f} seconds. (Box Size: "
-            f"{box}; Min. Net Gradient: {mng}). Ready for fit."
+            f"{box}; {threshold}). Ready for fit."
         )
         self.draw_frame()
-        if elapsed_time > lib.SOUND_NOTIFICATION_DURATION:
-            sound_path = lib.get_sound_notification_path()
-            if sound_path is not None:
-                playsound(sound_path, block=False)
+        if not state.get("fit_afterwards"):
+            self._notify_job_finished(elapsed_time)
         if state.get("fit_afterwards"):
             self.fit()
 
@@ -11023,6 +16256,9 @@ class Window(QtWidgets.QMainWindow):
                 "Load a movie before fitting.",
             )
             return
+        if self.parameters_dialog.is_multi_emitter() and not calibrate_z:
+            self._start_multi_emitter_fit()
+            return
         if not self._ready_for_fit_anywhere():
             QtWidgets.QMessageBox.warning(
                 self,
@@ -11053,6 +16289,28 @@ class Window(QtWidgets.QMainWindow):
         )
         max_it = self.parameters_dialog.max_it.value() if iterates else None
         use_gpu = self.parameters_dialog.gpu_checkbox.isChecked()
+        if self._start_joint_fit(model, method, use_gpu, eps, max_it):
+            return
+        worker = self._single_channel_fit_worker(calibrate_z=calibrate_z)
+        if worker is None:
+            self.status_bar.showMessage("")
+            return
+        self.fit_worker = worker
+        self.fit_worker.finished.connect(self.on_fit_finished)
+        self._start_fit_worker(self.fit_worker)
+
+    def _start_joint_fit(
+        self,
+        model: str,
+        method: str,
+        use_gpu: bool,
+        eps: float | None,
+        max_it: int | None,
+    ) -> bool:
+        """Start the joint fit across channels that the loaded channel
+        registration or multichannel spline calibration asks for (see
+        ``fit``). Returns whether the fit was handled here: started, or
+        stopped by the box size check."""
         # A loaded channel registration turns the spherical Gaussian into a
         # joint fit across every channel; with none loaded the fit stays
         # single-channel, exactly as before.
@@ -11069,29 +16327,108 @@ class Window(QtWidgets.QMainWindow):
                 self._start_multichannel_gauss_fit(
                     registration, method, use_gpu, eps, max_it
                 )
-                return
+                return True
         if method.startswith("spline"):
             spline_calibration = self.parameters_dialog.spline_calibration
             if spline_calibration.get("model") == "spline-3d-multichannel":
                 if not self._check_spline_box_size(spline_calibration):
                     self.status_bar.showMessage("")
-                    return
+                    return True
                 self._start_multichannel_spline_fit(
                     spline_calibration, method, eps, max_it
                 )
-                return
-        worker = self._single_channel_fit_worker(calibrate_z=calibrate_z)
-        if worker is None:
-            self.status_bar.showMessage("")
+                return True
+        return False
+
+    def _start_multi_emitter_fit(self) -> None:
+        """Fit overlapping emitters in the whole movie, frame by frame (see
+        ``localize.localize_multi_emitter``): no identification needed."""
+        if len(self.channels) > 1 or self.view.split_fov_mode:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Fit",
+                f"'{MULTI_EMITTER_MODEL}' fits one channel; it cannot fit "
+                "several channels or the regions of a split field of view "
+                "yet. Load one channel, or choose another model.",
+            )
             return
+        dialog = self.parameters_dialog
+        parameters = dialog.multi_emitter_parameters()
+        calibration_3d = None
+        if (
+            parameters.psf_model == "elliptical"
+            and dialog.fit_z_checkbox.isChecked()
+            and dialog.z_calibration
+        ):
+            if zfit._is_phasor_calibration(dialog.z_calibration):
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Fit",
+                    "The loaded 3D calibration is a phasor calibration, "
+                    f"which only the '{PHASOR_MODEL}' model can use. Load a "
+                    "Gaussian astigmatism calibration, or untick Fit Z.",
+                )
+                return
+            calibration_3d = dict(dialog.z_calibration)
+            calibration_3d["Magnification factor"] = (
+                dialog.magnification_factor.value()
+            )
+        spline_calibration = None
+        if parameters.psf_model == "spline":
+            if not dialog.spline_calibration:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Fit",
+                    "Load a spline PSF calibration first (Experimental "
+                    "PSF (spline) > Load calibration), or build one via "
+                    "Calibration > Calibrate spline PSF.",
+                )
+                return
+            spline_calibration = dialog.spline_calibration
+        self.status_bar.showMessage("Preparing the multi-emitter fit...")
+        worker = MultiEmitterFitWorker(
+            self.movie,
+            io.strip_mm_metadata(self.info),
+            self.camera_info,
+            parameters,
+            _copied_rois(self.view.rois),
+            self.frame_range,
+            dialog.camera_calibration or None,
+            self._extra_lateral_transforms(
+                calibration_3d or spline_calibration
+            ),
+            calibration_3d,
+            spline_calibration,
+        )
         self.fit_worker = worker
-        self.fit_worker.finished.connect(self.on_fit_finished)
-        self._start_fit_worker(self.fit_worker)
+        self._fit_status_prefix = ""
+        worker.psfSigmaFound.connect(self.on_multi_emitter_psf_sigma)
+        worker.finished.connect(self.on_fit_finished)
+        self._start_fit_worker(worker)
+
+    def on_multi_emitter_psf_sigma(self, sigma: float) -> None:
+        """Show the PSF sigma the multi-emitter fit uses as soon as it is
+        known: in the Parameters dialog, whose preview then uses it, and,
+        if it was estimated, in the status bar while the frames are
+        fitted.
+
+        Parameters
+        ----------
+        sigma : float
+            The PSF sigma (nm).
+        """
+        dialog = self.parameters_dialog
+        dialog.psf_sigma_spinbox.blockSignals(True)
+        dialog.psf_sigma_spinbox.setValue(sigma)
+        dialog.psf_sigma_spinbox.blockSignals(False)
+        if dialog.psf_sigma_estimate_checkbox.isChecked():
+            self._fit_status_prefix = f"Estimated PSF sigma: {sigma:.1f} nm. "
 
     def _single_channel_fit_worker(
         self,
         identifications: pd.DataFrame | None = None,
         calibrate_z: bool = False,
+        info: list[dict] | None = None,
     ) -> FitWorker | None:
         """A ``FitWorker`` for the active channel, from the settings now on
         the Parameters dialog.
@@ -11112,6 +16449,10 @@ class Window(QtWidgets.QMainWindow):
             it.
         calibrate_z : bool, optional
             Whether the fit feeds a z-calibration. Default False.
+        info : list of dict or None, optional
+            The metadata the fit adds its entry to. None (the default)
+            uses the active channel's identification metadata; a
+            split-FOV region passes them adapted to the region.
         """
         dialog = self.parameters_dialog
         model = dialog.fit_model.currentText()
@@ -11123,42 +16464,30 @@ class Window(QtWidgets.QMainWindow):
         use_gpu = dialog.gpu_checkbox.isChecked()
         spline_calibration = None
         if method.startswith("spline"):
-            spline_calibration = dialog.spline_calibration
-            if not spline_calibration:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Spline PSF fit",
-                    "Load a spline PSF calibration first (Experimental "
-                    "PSF (spline) > Load calibration), or build one via "
-                    "3D > Calibrate spline PSF.",
-                )
-                return None
-            if spline_calibration.get("model") == "spline-3d-multichannel":
-                # it describes every channel at once and only means anything
-                # to the joint fit; fitting one channel against it would use
-                # the reference channel's PSF everywhere
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Spline PSF fit",
-                    "This is a multichannel spline calibration, which "
-                    "belongs to the joint fit. Fitting the channels "
-                    "separately needs one single-channel calibration per "
-                    "channel: load each channel's own calibration (untick "
-                    "'PSF calibration' under 'Same settings across "
-                    "channels'), or set 'Fit' back to "
-                    f"'{FIT_MODE_JOINT}'.",
-                )
-                return None
-            # The spline fit requires the box size to match the one the
-            # calibration was built with.
-            if not self._check_spline_box_size(spline_calibration):
+            spline_calibration = self._spline_calibration_for_fit()
+            if spline_calibration is None:
                 return None
             # A 3D spline fit recovers z directly, so the separate
             # astigmatism z-fitting step must not run.
             fit_z = False
-        return FitWorker(
+        vectorfit_parameters = None
+        if method == "vectorfit":
+            vectorfit_parameters = self._vectorfit_parameters_for_fit(use_gpu)
+            if vectorfit_parameters is None:
+                return None
+            # VectorFit's 3D model fits z itself
+            fit_z = False
+        usable, phasor_calibration = self._phasor_calibration_for_fit(
+            method, fit_z, calibrate_z
+        )
+        if not usable:
+            return None
+        if method == PHASOR_CODE:
+            # the phasor fit takes z from its calibration itself
+            fit_z = False
+        worker = FitWorker(
             self.movie,
-            self.info,
+            self.identifications_info if info is None else info,
             self.camera_info,
             (
                 self.identifications
@@ -11174,23 +16503,159 @@ class Window(QtWidgets.QMainWindow):
             use_gpu,
             spline_calibration=spline_calibration,
             lateral_transforms=self._extra_lateral_transforms(
-                spline_calibration
+                spline_calibration or phasor_calibration
             ),
             camera_calibration=(
                 self.parameters_dialog.camera_calibration or None
             ),
+            vectorfit_parameters=vectorfit_parameters,
+            phasor_calibration=phasor_calibration,
+            spots=self.spots if identifications is None else None,
         )
+        # only the channel's own spots are kept: those of a split-FOV
+        # region would replace each other's
+        if identifications is None:
+            worker.spotsCut.connect(self.on_spots_cut)
+        return worker
+
+    def on_spots_cut(
+        self, spots: np.ndarray, identifications: pd.DataFrame
+    ) -> None:
+        """Keep the spots a fit cut for the next fit of the same
+        identifications, unless these were replaced in the meantime.
+
+        Parameters
+        ----------
+        spots : np.ndarray
+            The spots in camera counts, see ``localize.get_spots``.
+        identifications : pd.DataFrame
+            The identifications they were cut for.
+        """
+        if identifications is self.identifications and self.ready_for_fit:
+            self.spots = spots
+
+    def _spline_calibration_for_fit(self) -> dict | None:
+        """The Parameters dialog's spline calibration if a single-channel
+        spline fit can use it, else None, having said why."""
+        spline_calibration = self.parameters_dialog.spline_calibration
+        if not spline_calibration:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Spline PSF fit",
+                "Load a spline PSF calibration first (Experimental "
+                "PSF (spline) > Load calibration), or build one via "
+                "Calibration > Calibrate spline PSF.",
+            )
+            return None
+        if spline_calibration.get("model") == "spline-3d-multichannel":
+            # it describes every channel at once and only means anything
+            # to the joint fit; fitting one channel against it would use
+            # the reference channel's PSF everywhere
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Spline PSF fit",
+                "This is a multichannel spline calibration, which "
+                "belongs to the joint fit. Fitting the channels "
+                "separately needs one single-channel calibration per "
+                "channel: load each channel's own calibration (untick "
+                "'PSF calibration' under 'Same settings across "
+                "channels'), or set 'Fit' back to "
+                f"'{FIT_MODE_JOINT}'.",
+            )
+            return None
+        # The spline fit requires the box size to match the one the
+        # calibration was built with.
+        if not self._check_spline_box_size(spline_calibration):
+            return None
+        return spline_calibration
+
+    def _vectorfit_parameters_for_fit(self, use_gpu: bool) -> dict | None:
+        """The Parameters dialog's VectorFit settings if VectorFit can fit
+        with them, else None, having said why."""
+        if not vectorfit.VECTORFIT_AVAILABLE:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "VectorFit",
+                "The vectorial PSF fit requires the optional VectorFit "
+                "library. Install it with\n\n"
+                "pip install picassosr[vectorfit]",
+            )
+            return None
+        # the checkbox is disabled then, but restoring saved settings
+        # can tick it
+        if use_gpu and not vectorfit.gpu_available():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "VectorFit",
+                "VectorFit cannot fit on the GPU. "
+                f"{vectorfit.gpu_unavailable_reason()}\n\n"
+                "Untick Use GPU to fit on the CPU.",
+            )
+            return None
+        box = self.parameters["Box Size"]
+        if box not in vectorfit.N_PUPIL:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "VectorFit",
+                f"VectorFit does not support a box size of {box}. "
+                "Supported box sizes are "
+                f"{vectorfit.supported_boxes_text()}.",
+            )
+            return None
+        return self.parameters_dialog.vectorfit_parameters()
+
+    def _phasor_calibration_for_fit(
+        self, method: str, fit_z: bool, calibrate_z: bool
+    ) -> tuple[bool, dict | None]:
+        """Whether the loaded 3D calibration suits the fit, and the phasor
+        calibration to pass it (None unless a phasor fit fits z). Says why
+        when it does not suit."""
+        dialog = self.parameters_dialog
+        z_calibration = dialog.z_calibration
+        phasor_calibration_loaded = zfit._is_phasor_calibration(z_calibration)
+        uses_z_calibration = fit_z and not calibrate_z
+        if method != PHASOR_CODE:
+            if uses_z_calibration and phasor_calibration_loaded:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Fit",
+                    "The loaded 3D calibration is a phasor calibration, "
+                    f"which only the '{PHASOR_MODEL}' model can use. Select "
+                    "it, load a Gaussian astigmatism calibration, or untick "
+                    "Fit Z.",
+                )
+                return False, None
+            return True, None
+        if not (uses_z_calibration and z_calibration):
+            return True, None
+        if not phasor_calibration_loaded:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Phasor fit",
+                "The loaded 3D calibration is a Gaussian astigmatism "
+                "calibration (fitted spot widths), which the phasor "
+                "fit cannot use. Load a phasor calibration, made "
+                "with Calibration > Calibrate astigmatism (phasor), "
+                "or untick Fit Z.",
+            )
+            return False, None
+        phasor_calibration = dict(z_calibration)
+        phasor_calibration["Magnification factor"] = (
+            dialog.magnification_factor.value()
+        )
+        return True, phasor_calibration
 
     def _start_fit_worker(self, worker: FitWorker) -> None:
         """Wire a ``FitWorker``'s progress/abort signals up and start it.
         Its ``finished`` signal is connected by the caller, which is what
         decides whether the result is one fit or one step of a batch."""
+        worker.phaseStarted.connect(self.on_fit_phase)
         worker.progressMade.connect(self.on_fit_progress)
-        worker.cutProgressMade.connect(self.on_cut_progress)
         worker.aborted.connect(self.on_worker_aborted)
+        worker.failed.connect(self.on_fit_failed)
         self._active_worker = worker
         self.abort_action.setEnabled(True)
-        worker.start()
+        self._start_worker(worker)
 
     def _ready_for_fit_anywhere(self) -> bool:
         """Whether there is anything to fit.
@@ -11355,8 +16820,11 @@ class Window(QtWidgets.QMainWindow):
         if not len(identifications):
             self._skip_in_batch(label, "no identifications in it")
             return
+        # the region's size, as fit_split_fov_independent records it
+        info = self.identifications_info
         worker = self._single_channel_fit_worker(
-            identifications=identifications
+            identifications=identifications,
+            info=localize.region_movie_info(info, region) if info else None,
         )
         if worker is None:  # the dialog has said why
             self._abort_independent_fit()
@@ -11374,6 +16842,7 @@ class Window(QtWidgets.QMainWindow):
     def _on_region_fit_finished(
         self,
         locs: pd.DataFrame,
+        info: list[dict],
         elapsed_time: float,
         fit_z: bool,
         calibrate_z: bool,
@@ -11395,11 +16864,14 @@ class Window(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Fitted {len(locs):,} spots in region "
             f"{localize.region_label(state['current'])} in "
-            f"{elapsed_time:.2f} seconds."
+            f"{elapsed_time:.2f} seconds." + _outliers_note(info)
         )
-        self.locs = localize.locs_to_region_coordinates(locs, region)
+        self.locs = localize.locs_to_region_coordinates(
+            locs, region, self.parameters_dialog.pixelsize.value()
+        )
         self.locs_display = locs
         self.info = localize.region_movie_info(state["info"], region)
+        self.extra_info = info
         self.draw_frame()
         # the same tail as a single fit: the astigmatism z-fit (when it is
         # asked for), then saving and the optional drift correction, which
@@ -11426,6 +16898,7 @@ class Window(QtWidgets.QMainWindow):
         if state["skipped"]:
             message += " Skipped " + ", ".join(state["skipped"]) + "."
         self.status_bar.showMessage(message)
+        self._notify_job_finished()
 
     def _abort_independent_fit(self) -> None:
         """Give up the rest of the batch and restore the view."""
@@ -11565,15 +17038,18 @@ class Window(QtWidgets.QMainWindow):
             camera_calibration=(
                 self.parameters_dialog.camera_calibration or None
             ),
+            info=reference.identifications_info,
         )
         self.fit_worker.linkMade.connect(self.on_link_progress)
         self.fit_worker.linkFinished.connect(self.on_link_finished)
+        self.fit_worker.phaseStarted.connect(self.on_fit_phase)
         self.fit_worker.progressMade.connect(self.on_fit_progress)
         self.fit_worker.finished.connect(self.on_fit_finished)
         self.fit_worker.aborted.connect(self.on_worker_aborted)
+        self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_split_fov_gauss_fit(
         self,
@@ -11638,9 +17114,10 @@ class Window(QtWidgets.QMainWindow):
                 "Split-FOV Gaussian fit",
                 f"{len(self.identifications)} spots were identified but none "
                 "fall inside the reference region, so there is nothing to "
-                "fit. The reference region is probably in the wrong place for "
-                "this data: enable 'Regions = channels' and drag the ROIs onto "
-                "the channels (reference first), or re-register the channels.",
+                "fit. The reference region is probably in the wrong place "
+                "for this data: enable 'Regions = channels' and drag the "
+                "ROIs onto the channels (reference first), or re-register "
+                "the channels.",
             )
             self.status_bar.showMessage("")
             return
@@ -11660,15 +17137,18 @@ class Window(QtWidgets.QMainWindow):
             camera_calibration=(
                 self.parameters_dialog.camera_calibration or None
             ),
+            info=self.identifications_info,
         )
         self.fit_worker.linkMade.connect(self.on_link_progress)
         self.fit_worker.linkFinished.connect(self.on_link_finished)
+        self.fit_worker.phaseStarted.connect(self.on_fit_phase)
         self.fit_worker.progressMade.connect(self.on_fit_progress)
         self.fit_worker.finished.connect(self.on_fit_finished)
         self.fit_worker.aborted.connect(self.on_worker_aborted)
+        self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_multichannel_spline_fit(
         self,
@@ -11747,10 +17227,10 @@ class Window(QtWidgets.QMainWindow):
                 "Multichannel spline fit",
                 f"{n_missing} of the {n_channels - 1} non-reference channels "
                 "have no identifications, so localizations cannot be linked "
-                "across all channels. Run 'Analyze > Identify' (Ctrl+I) first - "
-                "with several channels loaded it identifies every channel - for "
-                "a fully linked fit; continuing with the channels that are "
-                "identified.",
+                "across all channels. Run 'Analyze > Identify' (Ctrl+I) "
+                "first - with several channels loaded it identifies every "
+                "channel - for a fully linked fit; continuing with the "
+                "channels that are identified.",
             )
         self.fit_worker = MultichannelSplineFitWorker(
             movies,
@@ -11768,15 +17248,18 @@ class Window(QtWidgets.QMainWindow):
             camera_calibration=(
                 self.parameters_dialog.camera_calibration or None
             ),
+            info=reference.identifications_info,
         )
         self.fit_worker.linkMade.connect(self.on_link_progress)
         self.fit_worker.linkFinished.connect(self.on_link_finished)
+        self.fit_worker.phaseStarted.connect(self.on_fit_phase)
         self.fit_worker.progressMade.connect(self.on_fit_progress)
         self.fit_worker.finished.connect(self.on_fit_finished)
         self.fit_worker.aborted.connect(self.on_worker_aborted)
+        self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
 
     def _start_split_fov_spline_fit(
         self,
@@ -11785,12 +17268,13 @@ class Window(QtWidgets.QMainWindow):
         eps: float | None = None,
         max_it: int | None = None,
     ) -> None:
-        """Fit a split-FOV multichannel spline PSF from the single loaded movie.
-        The channels are placed at the drawn ROIs when they match the
-        calibration's channel count (so a moved split can be re-registered by
-        re-drawing), otherwise at the calibration's stored regions. The
-        reference region's identifications are mapped into every region via the
-        stored inter-channel affine (see ``localize.fit_spline_split_fov``)."""
+        """Fit a split-FOV multichannel spline PSF from the single loaded
+        movie. The channels are placed at the drawn ROIs when they match
+        the calibration's channel count (so a moved split can be
+        re-registered by re-drawing), otherwise at the calibration's
+        stored regions. The reference region's identifications are mapped
+        into every region via the stored inter-channel affine (see
+        ``localize.fit_spline_split_fov``)."""
         if self.identifications is None or len(self.identifications) == 0:
             QtWidgets.QMessageBox.warning(
                 self,
@@ -11827,11 +17311,11 @@ class Window(QtWidgets.QMainWindow):
                 self,
                 "Split-FOV spline fit",
                 f"{len(self.identifications)} spots were identified but none "
-                "fall inside the reference region, so there is nothing to fit. "
-                "The reference region is probably in the wrong place for this "
-                "data: enable 'Regions = channels' and drag the ROIs onto the "
-                "channels (reference first), or run Calibration > Refine "
-                "split-FOV registration.",
+                "fall inside the reference region, so there is nothing to "
+                "fit. The reference region is probably in the wrong place "
+                "for this data: enable 'Regions = channels' and drag the "
+                "ROIs onto the channels (reference first), or run "
+                "Calibration > Refine split-FOV registration.",
             )
             self.status_bar.showMessage("")
             return
@@ -11852,15 +17336,179 @@ class Window(QtWidgets.QMainWindow):
             camera_calibration=(
                 self.parameters_dialog.camera_calibration or None
             ),
+            info=self.identifications_info,
         )
         self.fit_worker.linkMade.connect(self.on_link_progress)
         self.fit_worker.linkFinished.connect(self.on_link_finished)
+        self.fit_worker.phaseStarted.connect(self.on_fit_phase)
         self.fit_worker.progressMade.connect(self.on_fit_progress)
         self.fit_worker.finished.connect(self.on_fit_finished)
         self.fit_worker.aborted.connect(self.on_worker_aborted)
+        self.fit_worker.failed.connect(self.on_fit_failed)
         self._active_worker = self.fit_worker
         self.abort_action.setEnabled(True)
-        self.fit_worker.start()
+        self._start_worker(self.fit_worker)
+
+    def _reregister_split_fov_inputs(
+        self, calibration: dict, title: str
+    ) -> tuple | None:
+        """Regions, movie frame count and per-region min. net gradient for
+        a split-FOV signal re-registration.
+
+        Shows a warning dialog and returns None if no movie is loaded or
+        the drawn/stored regions do not match the calibration's channel
+        count.
+        """
+        if self.movie is None:
+            QtWidgets.QMessageBox.information(self, title, "No movie loaded.")
+            return None
+        n_channels = int(calibration.get("n_channels", 0))
+        if self.view.split_fov_mode and len(self.view.rois) == n_channels:
+            regions = [list(map(list, r)) for r in self.view.rois]
+        else:
+            regions = calibration.get("regions")
+        if not regions or len(regions) != n_channels:
+            QtWidgets.QMessageBox.warning(
+                self,
+                title,
+                f"Draw one ROI per channel (reference first): "
+                f"{n_channels} regions are needed for this calibration.",
+            )
+            return None
+
+        n_movie_frames = len(self.movie)
+        # per-region settings only apply when the regions being refined
+        # are the drawn ones; the calibration's own regions get the
+        # dialog's single settings
+        method = localize.IdentificationParameters.from_info(
+            self.parameters
+        ).method
+        if not (isinstance(method, tuple) and len(method) == n_channels):
+            method = self._shared_identification_method()
+        return regions, n_movie_frames, method
+
+    def _refine_split_fov_from_signal(
+        self,
+        calibration: dict,
+        regions: list,
+        identification_method,
+        frame_bounds,
+        max_frames: int,
+        model: str,
+    ):
+        """Re-fit a split-FOV calibration's inter-channel affines from the
+        current movie's signal."""
+        return spline.refine_split_fov_transforms_from_signal(
+            self.movie,
+            calibration,
+            regions=regions,
+            identification_method=identification_method,
+            box=self.parameters["Box Size"],
+            frame_bounds=frame_bounds,
+            max_frames=max_frames,
+            model=model,
+        )
+
+    def _reregister_multichannel_inputs(
+        self, calibration: dict, title: str
+    ) -> tuple | None:
+        """Per-channel movies and the shared frame count for a
+        multichannel signal re-registration.
+
+        Shows a warning dialog and returns None if fewer channel movies
+        are loaded than the calibration expects.
+        """
+        n_channels = int(calibration.get("n_channels", len(self.channels)))
+        if len(self.channels) < n_channels:
+            QtWidgets.QMessageBox.warning(
+                self,
+                title,
+                f"This calibration has {n_channels} channels, but "
+                f"{len(self.channels)} movies are loaded. Load them with "
+                "'File > Open channels from several movies' in the same "
+                "order as the calibration (reference first).",
+            )
+            return None
+        # persist the active channel so every channel's movie is current
+        self._snapshot_current_channel()
+        movies = [self.channels[c].movie for c in range(n_channels)]
+        # the channels are frame-synchronized, so only frames present in
+        # every movie can be paired
+        n_movie_frames = min(len(m) for m in movies)
+        return movies, n_movie_frames
+
+    def _refine_multichannel_from_signal(
+        self,
+        movies: list,
+        calibration: dict,
+        frame_bounds,
+        max_frames: int,
+        model: str,
+    ):
+        """Re-fit a multichannel calibration's inter-channel affines from
+        the loaded channel movies' signal."""
+        return spline.refine_multichannel_transforms_from_signal(
+            movies,
+            calibration,
+            identification_method=localize.IdentificationParameters.from_info(
+                self.parameters
+            ).method,
+            box=self.parameters["Box Size"],
+            frame_bounds=frame_bounds,
+            max_frames=max_frames,
+            model=model,
+        )
+
+    def _run_signal_refine(
+        self, refine, frame_bounds, max_frames: int, model: str, title: str
+    ):
+        """Run a channel-registration refiner with the busy cursor and
+        status message, reporting a failure as a dialog.
+
+        Returns
+        -------
+        list or None
+            The refiner's ``reg_info``, or None if it raised.
+        """
+        self.status_bar.showMessage("Re-aligning channels from signal ...")
+        try:
+            with lib_qt.wait_cursor():
+                _, reg_info = refine(frame_bounds, max_frames, model)
+        except Exception as e:
+            self.status_bar.showMessage("")
+            QtWidgets.QMessageBox.critical(
+                self, title, f"Re-alignment failed: {e}"
+            )
+            return None
+        self.status_bar.showMessage("")
+        return reg_info
+
+    def _apply_reregistered_rois(self, calibration: dict) -> None:
+        """Reflect a split-FOV calibration's (possibly re-ordered) regions
+        in the drawn ROIs after a signal re-registration."""
+        self.view.rois = [
+            [[int(r[0][0]), int(r[0][1])], [int(r[1][0]), int(r[1][1])]]
+            for r in (calibration.get("regions") or [])
+        ]
+        self.parameters_dialog.update_roi_display()
+        self.draw_frame()
+
+    @staticmethod
+    def _reregister_result_rows(reg_info: list) -> list:
+        """One summary line per channel from a signal re-registration
+        result, noting when the requested model fell back to a simpler
+        one."""
+        rows = []
+        for r in reg_info:
+            row = (
+                f"ch{r['channel']}: {r['n_matches']} paired signals, "
+                f"RMS {r['rms']:.2f} camera px, {r.get('model', 'affine')}"
+            )
+            requested = r.get("model_requested")
+            if requested and requested != r.get("model"):
+                row += f" (fell back from {requested})"
+            rows.append(row)
+        return rows
 
     def reregister_channels_from_signal(self) -> None:
         """Re-estimate the inter-channel registration of the loaded spline
@@ -11894,80 +17542,41 @@ class Window(QtWidgets.QMainWindow):
                 "(Experimental PSF (spline) > Load calibration).",
             )
             return
+        try:
+            # multiplane (e.g. biplane) calibrations cannot be re-registered
+            # from the signal; say so before asking for the frames
+            spline._refuse_multiplane_signal_registration(calibration)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, title, str(e))
+            return
         split_fov = bool(calibration.get("split_fov"))
-        parameters = self.parameters
 
         # gather the layout-specific inputs and pick the refiner
         if split_fov:
-            if self.movie is None:
-                QtWidgets.QMessageBox.information(
-                    self, title, "No movie loaded."
-                )
+            setup = self._reregister_split_fov_inputs(calibration, title)
+            if setup is None:
                 return
-            n_channels = int(calibration.get("n_channels", 0))
-            if self.view.split_fov_mode and len(self.view.rois) == n_channels:
-                regions = [list(map(list, r)) for r in self.view.rois]
-            else:
-                regions = calibration.get("regions")
-            if not regions or len(regions) != n_channels:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    title,
-                    f"Draw one ROI per channel (reference first): {n_channels} "
-                    "regions are needed for this calibration.",
-                )
-                return
-
-            n_movie_frames = len(self.movie)
-            # per-region thresholds only apply when the regions being refined
-            # are the drawn ones; the calibration's own regions get the
-            # single slider value
-            minimum_ng = parameters["Min. Net Gradient"]
-            if not (
-                isinstance(minimum_ng, list) and len(minimum_ng) == n_channels
-            ):
-                minimum_ng = self.parameters_dialog.mng_slider.value()
+            regions, n_movie_frames, method = setup
 
             def _refine(frame_bounds, max_frames, model):
-                return spline.refine_split_fov_transforms_from_signal(
-                    self.movie,
+                return self._refine_split_fov_from_signal(
                     calibration,
                     regions,
-                    minimum_ng=minimum_ng,
-                    box=parameters["Box Size"],
-                    frame_bounds=frame_bounds,
-                    max_frames=max_frames,
-                    model=model,
+                    method,
+                    frame_bounds,
+                    max_frames,
+                    model,
                 )
 
         else:
-            n_channels = int(calibration.get("n_channels", len(self.channels)))
-            if len(self.channels) < n_channels:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    title,
-                    f"This calibration has {n_channels} channels, but "
-                    f"{len(self.channels)} movies are loaded. Load them with "
-                    "'File > Open channels from several movies' in the same "
-                    "order as the calibration (reference first).",
-                )
+            setup = self._reregister_multichannel_inputs(calibration, title)
+            if setup is None:
                 return
-            # persist the active channel so every channel's movie is current
-            self._snapshot_current_channel()
-            movies = [self.channels[c].movie for c in range(n_channels)]
-            # the channels are frame-synchronized, so only frames present in
-            # every movie can be paired
-            n_movie_frames = min(len(m) for m in movies)
+            movies, n_movie_frames = setup
 
             def _refine(frame_bounds, max_frames, model):
-                return spline.refine_multichannel_transforms_from_signal(
-                    movies,
-                    calibration,
-                    minimum_ng=parameters["Min. Net Gradient"],
-                    box=parameters["Box Size"],
-                    frame_bounds=frame_bounds,
-                    max_frames=max_frames,
-                    model=model,
+                return self._refine_multichannel_from_signal(
+                    movies, calibration, frame_bounds, max_frames, model
                 )
 
         # let the user pick the frames considered: the first frames of a movie
@@ -11986,21 +17595,11 @@ class Window(QtWidgets.QMainWindow):
         if not ok:
             return
 
-        self.status_bar.showMessage("Re-aligning channels from signal ...")
-        QtWidgets.QApplication.setOverrideCursor(
-            QtCore.Qt.CursorShape.WaitCursor
+        reg_info = self._run_signal_refine(
+            _refine, frame_bounds, max_frames, model, title
         )
-        try:
-            _, reg_info = _refine(frame_bounds, max_frames, model)
-        except Exception as e:
-            QtWidgets.QApplication.restoreOverrideCursor()
-            self.status_bar.showMessage("")
-            QtWidgets.QMessageBox.critical(
-                self, title, f"Re-alignment failed: {e}"
-            )
+        if reg_info is None:
             return
-        QtWidgets.QApplication.restoreOverrideCursor()
-        self.status_bar.showMessage("")
 
         # A channel sum was built with the registration that has just been
         # replaced
@@ -12009,25 +17608,9 @@ class Window(QtWidgets.QMainWindow):
 
         # split-FOV: reflect the (possibly re-ordered) regions in the view
         if split_fov:
-            self.view.rois = [
-                [[int(r[0][0]), int(r[0][1])], [int(r[1][0]), int(r[1][1])]]
-                for r in (calibration.get("regions") or [])
-            ]
-            self.parameters_dialog.update_roi_display()
-            self.draw_frame()
+            self._apply_reregistered_rois(calibration)
 
-        rows = []
-        for r in reg_info:
-            row = (
-                f"ch{r['channel']}: {r['n_matches']} paired signals, "
-                f"RMS {r['rms']:.2f} px, {r.get('model', 'affine')}"
-            )
-            # say so when too few pairs survived for the chosen model, rather
-            # than silently registering with something simpler
-            requested = r.get("model_requested")
-            if requested and requested != r.get("model"):
-                row += f" (fell back from {requested})"
-            rows.append(row)
+        rows = self._reregister_result_rows(reg_info)
         QtWidgets.QMessageBox.information(
             self,
             title,
@@ -12049,7 +17632,7 @@ class Window(QtWidgets.QMainWindow):
         )
         self.fit_z_worker = FitZWorker(
             self.locs,
-            self.info + [self.camera_info],  # ensure pixel size in info
+            self.extra_info,  # with the camera info, recorded by the fit
             self.parameters_dialog.z_calibration,
             self.parameters_dialog.magnification_factor.value(),
             self.parameters_dialog.pixelsize.value(),
@@ -12064,19 +17647,13 @@ class Window(QtWidgets.QMainWindow):
         self.fit_z_worker.aborted.connect(self.on_worker_aborted)
         self._active_worker = self.fit_z_worker
         self.abort_action.setEnabled(True)
-        self.fit_z_worker.start()
+        self._start_worker(self.fit_z_worker)
 
-    def _record_applied_lateral(self, worker) -> None:
-        """Keep what the finished fit did with the lateral corrections, so
-        that ``save_locs`` can write it into the metadata.
+    def _report_skipped_lateral(self, worker) -> None:
+        """Say which lateral corrections the finished fit skipped, since
+        the calibration it used applies them itself. The metadata the fit
+        returns records them."""
 
-        The workers discard the info their fit returns - it is rebuilt from
-        the dialog when saving - so without this a corrected file would
-        carry no record of the correction, and the CLI's would.
-        """
-        self._applied_lateral = list(
-            getattr(worker, "applied_lateral_transforms", None) or []
-        )
         skipped = list(
             getattr(worker, "skipped_lateral_transforms", None) or []
         )
@@ -12106,11 +17683,6 @@ class Window(QtWidgets.QMainWindow):
             )
         return extra
 
-    def on_cut_progress(self, curr: int, total: int) -> None:
-        """Update the status bar with the spot cutting progress."""
-        message = f"Extracting spot {curr:,} / {total:,} ..."
-        self.status_bar.showMessage(message)
-
     def _link_target_name(self) -> str:
         """'regions' for a split-FOV fit (the channels are regions of the one
         loaded movie), 'channels' otherwise."""
@@ -12132,35 +17704,52 @@ class Window(QtWidgets.QMainWindow):
             f"{self._link_target_name()}; fitting those ..."
         )
 
+    def on_fit_phase(self, label: str, maximum: int) -> None:
+        """Show a new phase of the fit in the status bar.
+
+        Parameters
+        ----------
+        label : str
+            The phase, as the fit labels it, e.g. "Cutting spots",
+            "Fitting spots" or "Computing spline CRLB".
+        maximum : int
+            Number of items of the phase; 0 means unknown.
+        """
+        self._fit_phase = label
+        self.on_fit_progress(0, maximum)
+
     def on_fit_progress(self, curr: int, total: int) -> None:
-        """Update the status bar with the fitting progress."""
+        """Update the status bar with the progress of the fit's current
+        phase (see :meth:`on_fit_phase`).
+
+        Parameters
+        ----------
+        curr : int
+            Items finished in the current phase.
+        total : int
+            Number of items of the phase; 0 means unknown, for which only
+            the phase is shown.
+        """
+        message = self._fit_phase or "Fitting spots"
         worker = getattr(self, "fit_worker", None)
         if isinstance(worker, _MULTICHANNEL_FIT_WORKERS):
-            # extraction, GPU fit and per-spot CRLB share this callback
             model = (
                 "spline"
                 if isinstance(worker, MultichannelSplineFitWorker)
                 else "Gaussian"
             )
-            message = f"Fitting multichannel {model}: {curr:,} / {total:,} ..."
-            self.status_bar.showMessage(message)
-        elif getattr(worker, "method", "").endswith("-gpu") and getattr(
-            worker, "method", ""
-        ).startswith("spline"):
-            # The GPU spline fit is one launch per chunk, so this callback
-            # only ever reports the per-spot CRLB pass that follows it. The
-            # CPU spline reports the fit itself and falls through to the
-            # generic per-spot message below.
-            self.status_bar.showMessage("Calculating localization precision")
-        elif self.parameters_dialog.gpu_checkbox.isChecked():
-            self.status_bar.showMessage("Fitting spots on the GPU...")
-        else:
-            message = f"Fitting spot {curr:,} / {total:,} ..."
-            self.status_bar.showMessage(message)
+            message = f"Multichannel {model} fit - {message}"
+        if total > 0:
+            message += f" {curr:,} / {total:,}"
+        if isinstance(worker, MultiEmitterFitWorker):
+            message = self._fit_status_prefix + message
+        self.status_bar.showMessage(message + " ...")
+        self.task_status.set_progress(curr, total)
 
     def on_fit_finished(
         self,
         locs: pd.DataFrame,
+        info: list[dict],
         elapsed_time: float,
         fit_z: bool,
         calibrate_z: bool,
@@ -12168,21 +17757,23 @@ class Window(QtWidgets.QMainWindow):
         """Handle the completion of the fitting process. Draw fit
         markers, fit/calibration z coordinates, if requested, save
         localizations."""
-        self._record_applied_lateral(self._active_worker)
+        self._report_skipped_lateral(self._active_worker)
         self._active_worker = None
         self.abort_action.setEnabled(False)
         self.status_bar.showMessage(
             f"Fitted {len(locs):,} spots in {elapsed_time:.2f} seconds."
+            + _outliers_note(info)
         )
         self.locs = locs
         self.locs_display = locs
         self._distribute_multichannel_fit(locs)
+        # after the multichannel fit made the reference channel active
+        self.extra_info = info
         self.draw_frame()
-        # sound notification
-        if elapsed_time > lib.SOUND_NOTIFICATION_DURATION:
-            sound_path = lib.get_sound_notification_path()
-            if sound_path is not None:
-                playsound(sound_path, block=False)
+        # a fit of several channels / regions one after another notifies
+        # once, after the last one (see _finish_independent_fit)
+        if self._multi_fit is None and (calibrate_z or not fit_z):
+            self._notify_job_finished(elapsed_time)
         base = self.channel_output_base()
         if calibrate_z:
             # restore the GPU checkbox state for the selected model
@@ -12192,28 +17783,50 @@ class Window(QtWidgets.QMainWindow):
             )
             if ok:
                 base = self.channel_output_base()
-                out_path = base + "_3d_calib.yaml"
+                # the phasor calibration needs phasor localizations
+                phasor_fit = (
+                    lib.get_from_metadata(info, "Fit method") == PHASOR_CODE
+                )
+                out_path = base + (
+                    "_phasor_3d_calib.yaml" if phasor_fit else "_3d_calib.yaml"
+                )
                 path, exe = lib.get_save_filename_ext_dialog(
                     self, "Save 3D calibration", out_path, filter="*.yaml"
                 )
                 if path:
                     t0 = time.time()
-                    zfit.calibrate_z(
-                        locs,
-                        self.info,
-                        step,
-                        self.parameters_dialog.magnification_factor.value(),
-                        path=path,
-                        frame_bounds=self.frame_range,
-                        frames_per_step=frames_per_step,
-                        frame_order=frame_order,
-                        z_binning=z_binning,
+                    magnification = (
+                        self.parameters_dialog.magnification_factor.value()
                     )
+                    calibrate = (
+                        zfit.calibrate_z_phasor
+                        if phasor_fit
+                        else zfit.calibrate_z
+                    )
+                    try:
+                        # the metadata of the fit give the Pixelsize and the
+                        # identification parameters, which the calibration
+                        # records
+                        calibrate(
+                            locs,
+                            info,
+                            d=step,
+                            magnification_factor=magnification,
+                            path=path,
+                            frame_bounds=self.frame_range,
+                            frames_per_step=frames_per_step,
+                            frame_order=frame_order,
+                            z_binning=z_binning,
+                        )
+                    except ValueError as error:
+                        # the specs do not fit the stack (frames per step,
+                        # z binning); the fitted spots stay on display
+                        QtWidgets.QMessageBox.warning(
+                            self, "3D calibration", str(error)
+                        )
+                        return
                     dt = time.time() - t0
-                    if dt > lib.SOUND_NOTIFICATION_DURATION:
-                        sound_path = lib.get_sound_notification_path()
-                        if sound_path is not None:
-                            playsound(sound_path, block=False)
+                    notifications.notify_finished(dt)
                     self.status_bar.showMessage(
                         f"3D calibrated in {dt:.2f} seconds."
                     )
@@ -12224,22 +17837,30 @@ class Window(QtWidgets.QMainWindow):
                 self.save_locs_after_fit()
 
     def _locs_in_channel(
-        self, locs: pd.DataFrame, transform: np.ndarray
+        self, locs: pd.DataFrame, transform: np.ndarray, channel: "Channel"
     ) -> pd.DataFrame:
-        """Map reference-channel localizations into another channel's pixel
-        coordinates via the calibration's transform, for cross-channel
-        display."""
+        """Map the coordinates (nm) of reference-channel localizations
+        into another channel's coordinates (nm) via the calibration's
+        transform, for cross-channel display.
+
+        The channel transforms are detector geometry, i.e., they map
+        camera pixel positions, so the localizations go through the
+        camera grids of the two channels."""
+        pixelsize_ref = self._channel_camera_info(self.channels[0])[
+            "Pixelsize"
+        ]
+        pixelsize = self._channel_camera_info(channel)["Pixelsize"]
         xy = transforms_mod.from_dict(transform).apply(
             np.column_stack(
                 [
-                    np.asarray(locs["x"], dtype=np.float64),
-                    np.asarray(locs["y"], dtype=np.float64),
+                    np.asarray(locs["x"], dtype=np.float64) / pixelsize_ref,
+                    np.asarray(locs["y"], dtype=np.float64) / pixelsize_ref,
                 ]
             )
         )
         mapped = locs.copy()
-        mapped["x"] = xy[:, 0].astype(np.float32)
-        mapped["y"] = xy[:, 1].astype(np.float32)
+        mapped["x"] = (xy[:, 0] * pixelsize).astype(np.float32)
+        mapped["y"] = (xy[:, 1] * pixelsize).astype(np.float32)
         return mapped
 
     def _distribute_multichannel_fit(self, locs: pd.DataFrame) -> bool:
@@ -12247,7 +17868,7 @@ class Window(QtWidgets.QMainWindow):
 
         The fit is in the reference channel's (channel 0) coordinates. Each
         other channel's ``locs_display`` gets the same localizations mapped
-        into its own pixel frame via the calibration's ``channel_transforms``,
+        into its own frame via the calibration's ``channel_transforms``,
         so switching channels overlays the fit on that channel's movie. The
         fit itself (saveable ``locs``) stays with the reference channel, which
         is made active so it displays and saves in reference coordinates.
@@ -12272,7 +17893,7 @@ class Window(QtWidgets.QMainWindow):
                 channel.locs_display = locs
             else:
                 channel.locs_display = self._locs_in_channel(
-                    locs, transforms[c]
+                    locs, transforms[c], channel
                 )
         self.channels[0].locs = locs
         if self.current_channel != 0:
@@ -12290,10 +17911,12 @@ class Window(QtWidgets.QMainWindow):
         """Update the status bar with the fitting progress."""
         message = f"Fitting z coordinate {curr:,} / {total:,} ..."
         self.status_bar.showMessage(message)
+        self.task_status.set_progress(curr, total)
 
     def on_fit_z_finished(
         self,
         locs: pd.DataFrame,
+        info: list[dict],
         elapsed_time: float,
     ) -> None:
         """Handle the completion of the z fitting process.
@@ -12301,7 +17924,7 @@ class Window(QtWidgets.QMainWindow):
         ``self.locs_display`` is left untouched so the on-screen
         FitMarker overlays stay at their pre-z-fit, pre-affine
         positions (mirroring the drift-correction pattern)."""
-        self._record_applied_lateral(self._active_worker)
+        self._report_skipped_lateral(self._active_worker)
         self._active_worker = None
         self.abort_action.setEnabled(False)
         self.status_bar.showMessage(
@@ -12309,12 +17932,10 @@ class Window(QtWidgets.QMainWindow):
             "seconds."
         )
         self.locs = locs
+        self.extra_info = info
         self.save_locs_after_fit()
-        # sound notification
-        if elapsed_time > lib.SOUND_NOTIFICATION_DURATION:
-            sound_path = lib.get_sound_notification_path()
-            if sound_path is not None:
-                playsound(sound_path, block=False)
+        if self._multi_fit is None:
+            self._notify_job_finished(elapsed_time)
 
     def attach_roi_id(self) -> None:
         """Name the ROI each localization was found in, adding a
@@ -12327,8 +17948,12 @@ class Window(QtWidgets.QMainWindow):
         parts of one field, and each is saved to its own file already."""
         if self.locs is None or self.view.split_fov_mode:
             return
+        if localize.ROI_ID_COLUMN in self.locs.columns:
+            return  # named by the fit (the multi-emitter fit does)
         rois = (self.last_identification_info or {}).get("ROI")
-        self.locs = localize.add_roi_id(self.locs, rois)
+        self.locs = localize.add_roi_id(
+            self.locs, rois, pixelsize=self.parameters_dialog.pixelsize.value()
+        )
 
     def save_locs_after_fit(self) -> None:
         """Save localizations after fitting to an .hdf5 file, naming the
@@ -12343,6 +17968,7 @@ class Window(QtWidgets.QMainWindow):
         # restore the GPU checkbox state for the selected model
         self.parameters_dialog.on_fit_optimizer_changed()
         self.status_bar.showMessage(f"Saved {len(self.locs):,} localizations.")
+        self.save_aberration_plot(base + "_aberrations.png")
 
         # apply drift if requested
         aim_check = self.parameters_dialog.aim_undrift_checkbox.isChecked()
@@ -12350,6 +17976,10 @@ class Window(QtWidgets.QMainWindow):
         fiducial_check = self.parameters_dialog.fiducial_check.isChecked()
         if aim_check or fiducial_check:
             self.drift_correction(aim_check, aim_segmentation, fiducial_check)
+        if self._multi_fit is None:
+            self._batch_set_outcome(
+                "saved", f"{len(self.locs):,} localizations"
+            )
         # this channel is done with, drift correction included: on to the
         # next one (see _fit_independent)
         if self._multi_fit is not None:
@@ -12372,7 +18002,7 @@ class Window(QtWidgets.QMainWindow):
             undrift_locs, new_info, drift = aim.aim(
                 self.locs,
                 self.extra_info,
-                aim_segmentation,
+                segmentation=aim_segmentation,
                 progress=None,
             )
             self.locs = undrift_locs
@@ -12391,8 +18021,7 @@ class Window(QtWidgets.QMainWindow):
                     # save the AIM drift-corrected localizations
                     base = self.channel_output_base()
                     self.save_locs(base + "_locs_undrifted.hdf5")
-                    # save txt drift file
-                    np.savetxt(base + "_locs_drift.txt", drift, newline="\r\n")
+                    io.save_drift(base + "_locs_drift.txt", drift)
                     self.status_bar.showMessage(
                         "Saved AIM drift-corrected localizations. No "
                         "fiducials found, only AIM drift correction "
@@ -12410,10 +18039,10 @@ class Window(QtWidgets.QMainWindow):
             )
             self.locs, self.extra_info, fiducials_drift = (
                 postprocess.undrift_from_fiducials(
-                    locs=self.locs,
-                    info=self.extra_info,
+                    self.locs,
+                    self.extra_info,
                     picks=fiducial_picks,
-                    pick_size=box,
+                    pick_size=box,  # box is the diameter (nm)
                 )
             )
             if drift is not None:
@@ -12429,14 +18058,15 @@ class Window(QtWidgets.QMainWindow):
         # save the drift-corrected localizations
         base = self.channel_output_base()
         self.save_locs(base + "_locs_undrifted.hdf5")
-        # save txt drift file
-        np.savetxt(base + "_locs_drift.txt", drift, newline="\r\n")
+        io.save_drift(base + "_locs_drift.txt", drift)
         self.status_bar.showMessage(
             "Saved drift-corrected localizations and drift file."
         )
 
     def fit_in_view(self) -> None:
         """Reset the zoom in the scene."""
+        if self.movie is None:  # nothing to fit
+            return
         rectangle = QtCore.QRectF(
             0,
             0,
@@ -12498,11 +18128,13 @@ class Window(QtWidgets.QMainWindow):
         # raw movie on purpose: spots must carry real photon counts, so the
         # identification filters (a detection aid) never apply
         spots = localize.get_spots(
-            self.movie, self.identifications, box, self.camera_info
+            self.movie,
+            self.identifications,
+            box=box,
+            camera_info=self.camera_info,
         )
-        info = io.strip_mm_metadata(self.info) + [
-            self.last_identification_info | self.camera_info
-        ]
+        # the spots are in photons, converted with the camera information
+        info = lib.append_metadata(self.identifications_info, self.camera_info)
         info_path = os.path.splitext(path)[0] + ".yaml"
         if path.endswith(".npy"):
             np.save(path, spots)
@@ -12513,6 +18145,11 @@ class Window(QtWidgets.QMainWindow):
 
     def save_spots_dialog(self) -> None:
         """Get the path for saving identified spots."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.information(
+                self, "Save spots", "No file loaded."
+            )
+            return
         if self.movie_path != []:
             base = self.channel_output_base()
             path = base + "_spots.tif"
@@ -12528,6 +18165,11 @@ class Window(QtWidgets.QMainWindow):
 
     def export_current(self) -> None:
         """Export current view as .png or .tif."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.information(
+                self, "Export current view", "No file loaded."
+            )
+            return
         try:
             base = self.channel_output_base()
         except AttributeError:
@@ -12559,76 +18201,72 @@ class Window(QtWidgets.QMainWindow):
                 QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             )
             painter.end()
+            length = self.scalebar_length()
+            if length is not None:
+                # as on screen, with the text sizes exports always had
+                pixelsize = self.parameters_dialog.pixelsize.value()
+                with theme.unscaled_text():
+                    qimage = render.draw_scalebar(
+                        image=qimage,
+                        viewport=(
+                            (
+                                scene_rect.top() * pixelsize,
+                                scene_rect.left() * pixelsize,
+                            ),
+                            (
+                                scene_rect.bottom() * pixelsize,
+                                scene_rect.right() * pixelsize,
+                            ),
+                        ),
+                        scalebar_length_nm=length,
+                        **self.scalebar_options.draw_kwargs(),
+                    )
             qimage.save(path)
         self.view.setMinimumSize(1, 1)
 
     def save_locs(self, path: str) -> None:
-        """Save localizations and their metadata."""
-        # An unset identification info must not cost the user the fit that was
-        # just run: the rest of the metadata is written either way.
-        localize_info = (self.last_identification_info or {}).copy()
-        localize_info["Generated by"] = f"Picasso v{__version__} Localize"
-        model = self.parameters_dialog.fit_model.currentText()
-        if FIT_MODELS[model]["optimizers"] is None:
-            localize_info["Fit method"] = model
-        else:
-            optimizer = self.parameters_dialog.fit_optimizer.currentText()
-            localize_info["Fit method"] = f"{model}, {optimizer}"
-        # A channel fitted on its own says so, so that its file can be told
-        # apart from one the joint fit produced.
-        if self.fit_mode() == FIT_MODE_SEPARATE:
-            localize_info["Fit mode"] = FIT_MODE_SEPARATE
-            localize_info["Channel"] = self._region_suffix or (
-                self.channels[self.current_channel].name
-                if self.channels
-                else ""
-            )
-        if self.parameters_dialog.fit_z_checkbox.isChecked():
-            localize_info["Z Calibration Path"] = (
-                self.parameters_dialog.z_calibration_path
-            )
-            localize_info["Z Calibration"] = (
-                self.parameters_dialog.z_calibration
-            )
-        # A correction loaded separately from the calibration leaves no
-        # other trace in the metadata (the calibration dicts below only
-        # record the ones they carry themselves), so name every correction
-        # the fit applied, and where the separate ones came from.
-        if self._applied_lateral:
-            localize_info["Lateral corrections applied"] = list(
-                self._applied_lateral
-            )
-            if self.parameters_dialog.affine_calibration_paths:
-                localize_info["Lateral correction paths"] = list(
-                    self.parameters_dialog.affine_calibration_paths
-                )
-        if FIT_MODELS.get(model, {}).get("needs_spline_calibration"):
-            # Record the path and model only; the coefficient table is far
-            # too large to embed in the metadata.
-            localize_info["Spline Calibration Path"] = (
-                self.parameters_dialog.spline_calibration_path
-            )
-            localize_info["Spline Calibration Model"] = (
-                self.parameters_dialog.spline_calibration.get("model")
-            )
-        # ``fit`` records this itself, but its info is discarded here (see
-        # FitWorker.run) and this dict is rebuilt from the dialog, so without
-        # this line a GUI run leaves no trace of the noise model it used.
-        localize_info.update(
-            localize.camera_calibration_info(
-                self.parameters_dialog.camera_calibration
-            )
-        )
-        # the MicroManager metadata block of the movie is only carried
-        # over if the user settings ask for it (it is by default)
-        self.extra_info = io.strip_mm_metadata(self.info) + [
-            localize_info | self.camera_info
-        ]
+        """Save localizations and their metadata (``extra_info``), as the
+        fit and the steps after it returned them."""
         self.select_locs_columns()  # save only selected columns
         io.save_locs(path, self.locs, self.extra_info)
 
+    #: User setting (``Localize`` section): whether a fit that estimated
+    #: the VectorFit aberrations saves a figure of them next to the
+    #: localizations.
+    ABERRATION_PLOT_SETTING = "Save aberration plot"
+
+    def save_aberration_plot(self, path: str) -> None:
+        """Save a figure of the aberrations the last fit estimated
+        (``vectorfit_aberrations.plot_estimated_aberrations``), unless
+        that fit estimated none or the user settings switch it off
+        (``ABERRATION_PLOT_SETTING``, on by default)."""
+        info = self.extra_info or []
+        # (the setting is only read, and so written, for an estimate)
+        if not any(vectorfit.ESTIMATED_ABERRATIONS_KEY in e for e in info):
+            return
+        if not lib_qt.bool_setting(
+            "Localize", self.ABERRATION_PLOT_SETTING, True
+        ):
+            return
+        from .. import vectorfit_aberrations
+
+        try:
+            with lib_qt.wait_cursor():
+                vectorfit_aberrations.plot_estimated_aberrations(info, path)
+        except Exception as error:
+            # the localizations are saved; a missing figure must not stop
+            # the steps after the fit
+            self.status_bar.showMessage(
+                f"Could not save the aberration plot: {error}"
+            )
+
     def save_locs_dialog(self) -> None:
         """Get the path to save localizations."""
+        if self.movie is None:
+            QtWidgets.QMessageBox.information(
+                self, "Save localizations", "No file loaded."
+            )
+            return
         if self.movie_path != []:
             base = self.channel_output_base()
             locs_path = base + "_locs.hdf5"
@@ -12643,22 +18281,15 @@ class Window(QtWidgets.QMainWindow):
                 self.save_locs(path)
 
     def save_identifications(self, path: str) -> None:
-        """Save identifications and their metadata to an HDF5 file."""
-        ids_info = {
-            "Generated by": f"Picasso v{__version__} Localize",
-            "Box Size": self.parameters_dialog.box_spinbox.value(),
-            # a list of per-region thresholds for split-FOV data, which
-            # load_identifications puts back onto the regions
-            "Min. Net Gradient": self.parameters["Min. Net Gradient"],
-            "Temporal Median Window": (
-                self.parameters["Temporal Median Window"]
-            ),
-            "Gaussian Filter Sigma": (
-                self.parameters["Gaussian Filter Sigma"]
-            ),
-        }
-        info = io.strip_mm_metadata(self.info) + [ids_info]
-        io.save_identifications(path, self.identifications, info)
+        """Save identifications and their metadata to an HDF5 file.
+
+        The metadata are those of the identifications
+        (``identifications_info``), recording the settings they were made
+        with, not the dialog's current ones, which may have changed since.
+        """
+        io.save_identifications(
+            path, self.identifications, self.identifications_info
+        )
 
     def save_identifications_dialog(self) -> None:
         """Get the path to save identifications."""
@@ -12682,7 +18313,11 @@ class Window(QtWidgets.QMainWindow):
             if path:
                 self.save_identifications(path)
 
-    def localize(self, calibrate_z: bool = False) -> None:
+    def localize(
+        self,
+        calibrate_z: bool = False,
+        calibration_model: str = ASTIGMATISM_FIT_MODEL,
+    ) -> None:
         """Identify and fit, see ``identify`` and ``fit``.
 
         Parameters
@@ -12690,7 +18325,36 @@ class Window(QtWidgets.QMainWindow):
         calibrate_z : bool, optional
             Whether to run z-calibration for 3D fitting afterwards
             Default is False.
+        calibration_model : str, optional
+            The fit model the z calibration needs (``ASTIGMATISM_FIT_MODEL``
+            for the Gaussian one, ``PHASOR_MODEL`` for the phasor one).
+            Default is ``ASTIGMATISM_FIT_MODEL``.
         """
+        if self.movie is None:
+            title = "Calibrate astigmatism" if calibrate_z else "Localize"
+            QtWidgets.QMessageBox.warning(
+                self, title, "Load a movie before localizing."
+            )
+            return
+        # the astigmatism calibration models the x and y widths of an
+        # axis-aligned elliptical Gaussian; other models do not report them
+        # (spline, averaging) or report them along other axes (rotated).
+        # The phasor calibration models the phasor magnitudes instead.
+        model = self.parameters_dialog.fit_model.currentText()
+        if calibrate_z and model != calibration_model:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Calibrate astigmatism",
+                "This astigmatism calibration requires the "
+                f"'{calibration_model}' fitting model, but "
+                f"'{model}' is selected.\n\n"
+                "Select it under Fit Settings in the Parameters dialog and "
+                "run the calibration again.",
+            )
+            return
+        if self.parameters_dialog.is_multi_emitter():
+            self.fit()
+            return
         self.parameters_dialog.gpu_checkbox.setDisabled(True)
         if (
             calibrate_z
@@ -12702,6 +18366,151 @@ class Window(QtWidgets.QMainWindow):
             self.fit(calibrate_z=calibrate_z)
         else:
             self.identify(fit_afterwards=True, calibrate_z=calibrate_z)
+
+    def batch_localize_dialog(self) -> None:
+        """Choose movies and localize them one after another, see
+        ``start_batch_localize``."""
+        if self._batch is not None or self._batch_busy():
+            QtWidgets.QMessageBox.information(
+                self,
+                "Batch localize",
+                "Wait for the running task to finish (or abort it) before"
+                " starting a batch.",
+            )
+            return
+        paths, ok = BatchLocalizeDialog.getPaths(self)
+        if ok and paths:
+            self.start_batch_localize(paths)
+
+    def start_batch_localize(self, paths: list[str]) -> None:
+        """Open and localize ``paths`` one after another, as Localize
+        (Identify & Fit) does for one movie, with the current settings.
+
+        The batch drives the window's own steps: each movie is opened
+        (``open``), then localized (``localize``), which saves the
+        localizations (and applies the drift correction, if selected).
+        When nothing runs any more (no load, no worker, no open dialog),
+        the movie is done and the next one is opened (see
+        ``_batch_poll``). A movie that cannot be opened, has no spots or
+        whose fit fails is skipped; aborting or canceling stops the
+        batch, as does a fit that is refused before it starts (e.g., a
+        missing calibration), since the other movies would be refused
+        alike.
+
+        Parameters
+        ----------
+        paths : list of str
+            Movies to localize, in order.
+        """
+        self._batch = {
+            "paths": list(paths),
+            "index": -1,
+            "phase": None,
+            "outcome": None,
+            "results": [],
+        }
+        self._job_t0 = time.time()
+        self.batch_label.setVisible(True)
+        self._batch_next()
+        self._batch_timer.start()
+
+    def _batch_busy(self) -> bool:
+        """Whether the window is still working on something: a load, a
+        worker, a multichannel step or a dialog waiting for an answer."""
+        return (
+            self._load_thread is not None
+            or self._active_worker is not None
+            or self._multi_fit is not None
+            or self._multi_identify is not None
+            or QtWidgets.QApplication.activeModalWidget() is not None
+        )
+
+    def _batch_set_outcome(self, kind: str, text: str) -> None:
+        """Record how the current movie of a batch ended, if a batch
+        runs and nothing was recorded yet.
+
+        Parameters
+        ----------
+        kind : {"loaded", "saved", "skipped", "failed", "aborted"}
+            The outcome.
+        text : str
+            What happened, for the summary.
+        """
+        if self._batch is not None and self._batch["outcome"] is None:
+            self._batch["outcome"] = (kind, text)
+
+    def _batch_next(self) -> None:
+        """Open the next movie of the batch, or end it."""
+        batch = self._batch
+        batch["index"] += 1
+        if batch["index"] >= len(batch["paths"]):
+            self._batch_finish()
+            return
+        path = batch["paths"][batch["index"]]
+        batch["phase"] = "load"
+        batch["outcome"] = None
+        self.batch_label.setText(
+            f"Batch {batch['index'] + 1}/{len(batch['paths'])}:"
+            f" {os.path.basename(path)}"
+        )
+        self.pwd = path
+        self.open(path)
+
+    def _batch_poll(self) -> None:
+        """Take the batch a step further once the window is idle: start
+        localizing an opened movie, or record the movie's outcome and go
+        on to the next one."""
+        batch = self._batch
+        if batch is None:
+            self._batch_timer.stop()
+            return
+        if self._batch_busy():
+            return
+        outcome = batch["outcome"]
+        if batch["phase"] == "load":
+            if outcome is not None and outcome[0] == "loaded":
+                batch["phase"] = "localize"
+                batch["outcome"] = None
+                self.localize()
+                return
+            if outcome is None:  # e.g., a metadata prompt was canceled
+                outcome = ("skipped", "not opened")
+        elif outcome is None:
+            # refused before anything ran; its own message said why
+            message = self.status_bar.currentMessage()
+            outcome = ("stopped", message or "not localized")
+        path = batch["paths"][batch["index"]]
+        batch["results"].append((path, *outcome))
+        if outcome[0] in ("aborted", "stopped"):
+            self._batch_finish()
+        else:
+            self._batch_next()
+
+    def _batch_finish(self) -> None:
+        """End the batch and summarize what happened to each movie."""
+        batch, self._batch = self._batch, None
+        self._batch_timer.stop()
+        self.batch_label.setVisible(False)
+        results = batch["results"]
+        n_movies = len(batch["paths"])
+        n_saved = sum(kind == "saved" for _, kind, _ in results)
+        lines = [
+            f"{os.path.basename(path)}: {text}" for path, kind, text in results
+        ]
+        if len(lines) > BATCH_SUMMARY_LINES:
+            n_more = len(lines) - BATCH_SUMMARY_LINES
+            lines = lines[:BATCH_SUMMARY_LINES] + [f"... and {n_more} more"]
+        text = f"Localized {n_saved} of {n_movies} movie(s).\n\n" + "\n".join(
+            lines
+        )
+        n_left = n_movies - len(results)
+        if n_left:
+            text += f"\n\nStopped: {n_left} movie(s) were not opened."
+        self.status_bar.showMessage(
+            f"Batch localize: localized {n_saved} of {n_movies} movie(s)."
+        )
+        self._notify_job_finished()
+        QtWidgets.QMessageBox.information(self, "Batch localize", text)
 
     def identifications_outdated(self) -> bool:
         """Check whether the identification settings (box size, min. net
@@ -12739,14 +18548,17 @@ class Window(QtWidgets.QMainWindow):
 
 
 class IdentificationWorker(QtCore.QThread):
-    """Identify spots in the movie using multiprocessing.
+    """Identify spots in the movie on a pool of threads.
 
     Loads the user parameters and updates the status bar about the
     progress."""
 
-    progressMade = QtCore.pyqtSignal(int, dict)
+    # frames identified so far, their total, the parameters
+    progressMade = QtCore.pyqtSignal(int, int, dict)
+    # parameters, ROIs, elapsed time, identifications, their metadata, and
+    # the follow-ups asked for (fit, z calibration, spline calibration)
     finished = QtCore.pyqtSignal(
-        dict, object, float, pd.DataFrame, bool, bool, bool
+        dict, object, float, pd.DataFrame, object, bool, bool, bool
     )
     aborted = QtCore.pyqtSignal()
 
@@ -12758,16 +18570,20 @@ class IdentificationWorker(QtCore.QThread):
         calibrate_spline: bool = False,
         *,
         movie: object | None = None,
+        info: list[dict] | None = None,
         rois: list | None = None,
         parameters: dict | None = None,
     ) -> None:
-        """``movie`` / ``rois`` / ``parameters`` default to the window's, i.e.
-        to identifying the active channel as displayed. The channel-sum
-        identification overrides them to identify the summed view instead
-        (see ``Window.identify_channel_sum``)."""
+        """``movie`` / ``info`` / ``rois`` / ``parameters`` default to the
+        window's, i.e. to identifying the active channel as displayed. The
+        channel-sum identification overrides them to identify the summed
+        view instead (see ``Window.identify_channel_sum``)."""
         super().__init__()
         self.window = window
         self.movie = window.movie if movie is None else movie
+        # the MicroManager metadata block of the movie is only carried
+        # over if the user settings ask for it (it is by default)
+        self.info = io.strip_mm_metadata(window.info if info is None else info)
         # copied down to the corners: the worker's ROIs are handed back with
         # the finished identifications and stored as the settings it ran with
         # (see ``_copied_rois``)
@@ -12787,23 +18603,28 @@ class IdentificationWorker(QtCore.QThread):
         self.calibrate_z = calibrate_z
         self.calibrate_spline = calibrate_spline
 
-    def on_progress(self, frame_number: int) -> None:
-        self.progressMade.emit(frame_number, self.parameters)
+    def on_progress(self, n_done: int, n_frames: int) -> None:
+        """Report the identification progress to the window.
+
+        Parameters
+        ----------
+        n_done, n_frames : int
+            Frames identified so far, out of ``n_frames``.
+        """
+        self.progressMade.emit(n_done, n_frames, self.parameters)
 
     def run(self) -> None:
         t0 = time.time()
-        # we ignore info since we will merge the metadata from identification
-        # as well when saving localizations
         result = localize.identify(
-            movie=self.movie,
-            minimum_ng=self.parameters["Min. Net Gradient"],
-            box=self.parameters["Box Size"],
+            self.movie,
+            self.info,
+            parameters=localize.IdentificationParameters.from_info(
+                self.parameters
+            ),
             roi=self.rois,
             frame_bounds=self.frame_range,
-            threaded=True,
-            temporal_median_window=self.parameters["Temporal Median Window"],
-            gaussian_filter_sigma=self.parameters["Gaussian Filter Sigma"],
-            progress_callback=self.on_progress,
+            parallel=True,
+            progress=_SignalProgress(on_value=self.on_progress),
             abort_callback=self.isInterruptionRequested,
         )
         if result is None:  # handle aborted process
@@ -12816,6 +18637,7 @@ class IdentificationWorker(QtCore.QThread):
             self.rois,
             elapsed_time,
             identifications,
+            info,
             self.fit_afterwards,
             self.calibrate_z,
             self.calibrate_spline,
@@ -12823,18 +18645,26 @@ class IdentificationWorker(QtCore.QThread):
 
 
 class FitWorker(QtCore.QThread):
-    """Fit single molecules to the identified spots using
-    multiprocessing and update the status bar accordingly."""
+    """Fit single molecules to the identified spots on a pool of workers
+    (see ``localize.fit``) and update the status bar accordingly."""
 
+    # a phase of the fit started: label (e.g. "Cutting spots", "Fitting
+    # spots", "Computing spline CRLB") and maximum (0: unknown)
+    phaseStarted = QtCore.pyqtSignal(str, int)
+    # items finished in the current phase, its maximum
     progressMade = QtCore.pyqtSignal(int, int)
-    cutProgressMade = QtCore.pyqtSignal(int, int)
-    finished = QtCore.pyqtSignal(pd.DataFrame, float, bool, bool)
+    # localizations, their metadata, elapsed time, and whether a z fit and
+    # a z calibration follow
+    finished = QtCore.pyqtSignal(pd.DataFrame, object, float, bool, bool)
     aborted = QtCore.pyqtSignal()
+    failed = QtCore.pyqtSignal(str)  # why the fit failed
+    # the spots cut (camera counts) and the identifications they belong to
+    spotsCut = QtCore.pyqtSignal(object, object)
 
     def __init__(
         self,
         movie: np.memmap,
-        movie_info: list[dict],
+        info: list[dict],
         camera_info: dict,
         identifications: pd.DataFrame,
         box: int,
@@ -12853,6 +18683,9 @@ class FitWorker(QtCore.QThread):
             "spline-gpu",
             "spline-mle-gpu",
             "avg",
+            "vectorfit",
+            "vectorfit-gpu",
+            "phasor",
         ],
         eps: float | None,
         max_it: int | None,
@@ -12862,10 +18695,17 @@ class FitWorker(QtCore.QThread):
         spline_calibration: dict | None = None,
         lateral_transforms: list | None = None,
         camera_calibration: dict | None = None,
+        vectorfit_parameters: dict | None = None,
+        phasor_calibration: dict | None = None,
+        spots: np.ndarray | None = None,
     ) -> None:
         super().__init__()
         self.movie = movie
-        self.movie_info = movie_info
+        # the spots (camera counts) of the identifications from an earlier
+        # fit, or None
+        self.spots = spots
+        # metadata of the identifications
+        self.info = info
         self.camera_info = camera_info
         self.identifications = identifications
         self.box = box
@@ -12875,34 +18715,56 @@ class FitWorker(QtCore.QThread):
         self.calibrate_z = calibrate_z
         self.spline_calibration = spline_calibration
         self.lateral_transforms = lateral_transforms or []
-        # What the fit did with them, for the metadata (see
-        # Window._record_applied_lateral). A 3D astigmatism run leaves this
-        # empty: FitZWorker applies them after the z fit and reports there.
-        self.applied_lateral_transforms = []
         self.camera_calibration = camera_calibration
+        self.vectorfit_parameters = vectorfit_parameters
+        self.phasor_calibration = phasor_calibration
         self.N = len(identifications)
-        self._last_cut_emit = 0
         self.method = _effective_fit_code(method, use_gpu)
 
-    def on_progress(self, n_done: int) -> None:
-        self.progressMade.emit(n_done, self.N)
+    def on_phase(self, label: str, maximum: int) -> None:
+        """Report the start of a fit phase to the window.
 
-    def on_cut_progress(self, n_done: int) -> None:
-        # The underlying cut loop may call back very frequently (e.g. once
-        # per frame), so throttle GUI updates to ~1% increments to avoid
-        # flooding the main thread's event queue. Always emit the last one.
-        step = max(1, self.N // 1000)
-        if n_done - self._last_cut_emit >= step or n_done >= self.N:
-            self._last_cut_emit = n_done
-            self.cutProgressMade.emit(n_done, self.N)
+        Parameters
+        ----------
+        label : str
+            Label of the phase, e.g. "Fitting spots".
+        maximum : int
+            Number of items of the phase; 0 means unknown.
+        """
+        self.phaseStarted.emit(label, maximum)
+
+    def on_progress(self, n_done: int, maximum: int) -> None:
+        """Report the fit progress to the window.
+
+        Parameters
+        ----------
+        n_done, maximum : int
+            Items finished in the current phase, out of ``maximum``.
+        """
+        self.progressMade.emit(n_done, maximum)
 
     def run(self) -> None:
         t0 = time.time()
-        # we ignore info since we will merge the metadata from identification
-        # as well when saving localizations
+        progress = _SignalProgress(
+            on_value=self.on_progress, on_phase=self.on_phase
+        )
         try:
+            spots = self.spots
+            if spots is None:
+                # cut here rather than in localize.fit, so that the window
+                # can keep them for the next fit
+                spots = localize.get_spots(
+                    self.movie,
+                    self.identifications,
+                    box=self.box,
+                    camera_info=self.camera_info,
+                    progress=progress,
+                    photons=False,
+                )
+                self.spotsCut.emit(spots, self.identifications)
             locs, info = localize.fit(
-                movie=self.movie,
+                self.movie,
+                self.info,
                 camera_info=self.camera_info,
                 identifications=self.identifications,
                 box=self.box,
@@ -12910,31 +18772,133 @@ class FitWorker(QtCore.QThread):
                 eps=self.eps,
                 max_it=self.max_it,
                 spline_calibration=self.spline_calibration,
+                vectorfit_parameters=self.vectorfit_parameters,
+                phasor_calibration=self.phasor_calibration,
                 camera_calibration=self.camera_calibration,
-                multiprocess=True,
-                progress_callback=self.on_progress,
+                # With a z fit to follow, FitZWorker applies them after it,
+                # so that they land on the final coordinates either way.
+                lateral_transforms=(
+                    None if self.fit_z else self.lateral_transforms
+                ),
+                parallel=True,
+                progress=progress,
                 abort_callback=self.isInterruptionRequested,
-                cut_progress_callback=self.on_cut_progress,
+                spots=spots,
             )
         except Exception as e:
             # letting it escape run() kills the thread without a word - the
             # window would keep waiting for a fit that will never arrive
-            print(f"Fit failed: {e}")
-            self.aborted.emit()
+            self.failed.emit(str(e))
             return
         if locs is None:  # handle aborted process
             self.aborted.emit()
             return
-        if not self.fit_z:
-            # With a z fit to follow, FitZWorker applies them after it, so
-            # that they land on the final coordinates either way.
-            locs = lib.apply_lateral_transforms(locs, self.lateral_transforms)
-            self.applied_lateral_transforms = lib.describe_lateral_transforms(
-                self.spline_calibration
-            ) + lib.describe_lateral_transforms(self.lateral_transforms)
-        self.progressMade.emit(self.N + 1, self.N)
         dt = time.time() - t0
-        self.finished.emit(locs, dt, self.fit_z, self.calibrate_z)
+        self.finished.emit(locs, info, dt, self.fit_z, self.calibrate_z)
+
+
+class MultiEmitterFitWorker(QtCore.QThread):
+    """Fit overlapping emitters in a whole movie, frame by frame (see
+    ``localize.localize_multi_emitter``), and report the progress. Its
+    signals are those of ``FitWorker``, so the window finishes both
+    alike."""
+
+    phaseStarted = QtCore.pyqtSignal(str, int)
+    progressMade = QtCore.pyqtSignal(int, int)
+    # the PSF sigma (nm) the fit uses, once estimated or given
+    psfSigmaFound = QtCore.pyqtSignal(float)
+    # localizations, their metadata, elapsed time, and that neither a z fit
+    # nor a z calibration follows
+    finished = QtCore.pyqtSignal(pd.DataFrame, object, float, bool, bool)
+    aborted = QtCore.pyqtSignal()
+    failed = QtCore.pyqtSignal(str)
+
+    def __init__(
+        self,
+        movie,
+        info: list[dict],
+        camera_info: dict,
+        parameters: localize.MultiEmitterParameters,
+        rois: list,
+        frame_bounds: list | None,
+        camera_calibration: dict | None,
+        lateral_transforms: list | None,
+        calibration_3d: dict | None = None,
+        spline_calibration: dict | None = None,
+    ) -> None:
+        super().__init__()
+        self.movie = movie
+        self.info = info
+        self.camera_info = camera_info
+        self.parameters = parameters
+        self.rois = rois
+        self.frame_bounds = frame_bounds
+        self.camera_calibration = camera_calibration
+        self.lateral_transforms = lateral_transforms or []
+        # astigmatic z from the fitted sigmas, see localize_multi_emitter
+        self.calibration_3d = calibration_3d
+        # the PSF of the "spline" model
+        self.spline_calibration = spline_calibration
+
+    def run(self) -> None:
+        t0 = time.time()
+        try:
+            locs, info = localize.localize_multi_emitter(
+                self.movie,
+                self.info,
+                camera_info=self.camera_info,
+                parameters=self.parameters,
+                roi=self.rois or None,
+                frame_bounds=self.frame_bounds,
+                camera_calibration=self.camera_calibration,
+                calibration_3d=self.calibration_3d,
+                spline_calibration=self.spline_calibration,
+                lateral_transforms=self.lateral_transforms or None,
+                parallel=True,
+                # the emitters are fitted on the CPU, their z on a GPU
+                # if there is one
+                fit_z_gpu=self.calibration_3d is not None and CUDA_AVAILABLE,
+                progress=_SignalProgress(
+                    on_value=self.progressMade.emit,
+                    on_phase=self.phaseStarted.emit,
+                ),
+                abort_callback=self.isInterruptionRequested,
+                psf_sigma_callback=self.psfSigmaFound.emit,
+            )
+        except Exception as e:
+            # letting it escape run() kills the thread without a word
+            self.failed.emit(str(e))
+            return
+        if locs is None:  # aborted
+            self.aborted.emit()
+            return
+        self.finished.emit(locs, info, time.time() - t0, False, False)
+
+
+def _no_linked_spots_message(split_fov: bool) -> str:
+    """Explain a multichannel fit that has nothing to fit because no
+    reference detection was found in every other channel (or region).
+
+    Parameters
+    ----------
+    split_fov : bool
+        Whether the channels are regions of one split field of view.
+
+    Returns
+    -------
+    message : str
+        The text for the "Fit failed" dialog.
+    """
+    where = "region" if split_fov else "channel"
+    return (
+        f"None of the spots identified in the reference {where} was also "
+        f"found in every other {where}, so there is nothing to fit "
+        "jointly.\n\n"
+        "Check that the channel registration matches these movies and that "
+        "every channel was identified with a similar min. net gradient, or "
+        f"set 'Identify on' to '{IDENTIFY_MODE_SUM}' in the Parameters "
+        "dialog."
+    )
 
 
 class MultichannelSplineFitWorker(QtCore.QThread):
@@ -12942,11 +18906,17 @@ class MultichannelSplineFitWorker(QtCore.QThread):
     simultaneously. The reference channel's identifications are mapped into
     every channel via the calibration's stored affine transforms."""
 
+    # as FitWorker: a fit phase started (label, maximum), and the items
+    # finished in it (done, maximum)
+    phaseStarted = QtCore.pyqtSignal(str, int)
     progressMade = QtCore.pyqtSignal(int, int)
+    # cross-channel linking: reference detections checked (done, maximum)
     linkMade = QtCore.pyqtSignal(int, int)
     linkFinished = QtCore.pyqtSignal(int, int)
-    finished = QtCore.pyqtSignal(pd.DataFrame, float, bool, bool)
+    # as FitWorker: localizations, metadata, elapsed time, z fit/calibration
+    finished = QtCore.pyqtSignal(pd.DataFrame, object, float, bool, bool)
     aborted = QtCore.pyqtSignal()
+    failed = QtCore.pyqtSignal(str)  # why the fit failed
 
     def __init__(
         self,
@@ -12965,10 +18935,13 @@ class MultichannelSplineFitWorker(QtCore.QThread):
         eps: float | None = None,
         max_it: int | None = None,
         camera_calibration: dict | None = None,
+        info: list[dict] | None = None,
     ) -> None:
         super().__init__()
         self.movies = movies
         self.camera_infos = camera_infos
+        # metadata of the reference channel's identifications
+        self.info = info
         # One loaded calibration, applied to every channel. Split-FOV really
         # is one sensor; separate cameras per channel would each need their
         # own maps, which the GUI has no way to load yet - the API
@@ -12993,24 +18966,30 @@ class MultichannelSplineFitWorker(QtCore.QThread):
         self.use_gpu = use_gpu
         self.eps = eps
         self.max_it = max_it
-        # Link photons across channels (shared amplitude, model 11). When False
-        # and the calibration has 2 to 6 channels, fit the photon-decoupled
-        # link-XYZ model: per-channel
-        # free photons/background
+        # Link photons across channels (shared amplitude, model 11). When
+        # False and the calibration has 2 to 6 channels, fit the
+        # photon-decoupled link-XYZ model: per-channel free
+        # photons/background
         self.link_photons = link_photons
-        # Split-FOV: ``movies``/``camera_infos`` hold a single entry (one loaded
-        # movie); the channels are regions of that movie, handled by
+        # Split-FOV: ``movies``/``camera_infos`` hold a single entry (one
+        # loaded movie); the channels are regions of that movie, handled by
         # ``fit_spline_split_fov`` (which confines to the reference region).
         # ``regions`` (optional) places the channels at the current ROIs.
         self.split_fov = split_fov
         self.regions = regions
         self.N = len(identifications)
 
-    def on_progress(self, n_done: int) -> None:
-        self.progressMade.emit(n_done, self.N)
+    def on_phase(self, label: str, maximum: int) -> None:
+        """Report the start of a fit phase, see ``FitWorker.on_phase``."""
+        self.phaseStarted.emit(label, maximum)
 
-    def on_link_progress(self, n_done: int) -> None:
-        self.linkMade.emit(n_done, self.N)
+    def on_progress(self, n_done: int, maximum: int) -> None:
+        """Report the fit progress, see ``FitWorker.on_progress``."""
+        self.progressMade.emit(n_done, maximum)
+
+    def on_link_progress(self, n_done: int, maximum: int) -> None:
+        """Report the cross-channel linking progress to the window."""
+        self.linkMade.emit(n_done, maximum)
 
     def _link_across_channels(self, n_channels: int) -> bool:
         """Restrict the reference detections to those found in every channel.
@@ -13037,7 +19016,7 @@ class MultichannelSplineFitWorker(QtCore.QThread):
             ids_per_channel,
             transforms,
             self.box,
-            progress_callback=self.on_link_progress,
+            progress=_SignalProgress(on_value=self.on_link_progress),
         )
         self.linkFinished.emit(n_kept, n_total)
         if n_kept == 0:
@@ -13073,7 +19052,7 @@ class MultichannelSplineFitWorker(QtCore.QThread):
                 self.calibration,
                 self.box,
                 regions=self.regions,
-                progress_callback=self.on_link_progress,
+                progress=_SignalProgress(on_value=self.on_link_progress),
             )
         )
         self.linkFinished.emit(n_kept, n_total)
@@ -13085,93 +19064,94 @@ class MultichannelSplineFitWorker(QtCore.QThread):
 
     def run(self) -> None:
         t0 = time.time()
+        progress = _SignalProgress(
+            on_value=self.on_progress, on_phase=self.on_phase
+        )
         try:
             n_channels = int(
                 self.calibration.get("n_channels", len(self.movies))
             )
             if not self._link_across_channels(n_channels):
-                where = "regions" if self.split_fov else "channels"
-                print(
-                    f"Multichannel spline fit: no detection is linked across "
-                    f"all {where} - check the channel registration."
-                )
-                self.aborted.emit()
+                self.failed.emit(_no_linked_spots_message(self.split_fov))
                 return
             if self.split_fov:
-                locs = localize.fit_spline_split_fov(
+                locs, info = localize.fit_spline_split_fov(
                     self.movies[0],
-                    self.camera_infos[0],
-                    self.identifications,
-                    self.box,
-                    self.calibration,
+                    camera_info=self.camera_infos[0],
+                    identifications=self.identifications,
+                    box=self.box,
+                    calibration=self.calibration,
                     regions=self.regions,
                     mle=self.mle,
                     use_gpu=self.use_gpu,
                     link_photons=self.link_photons,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     camera_calibration=self.camera_calibration,
+                    info=self.info,
                 )
             elif not self.link_photons and (
                 2 <= n_channels <= precision._LINK_XYZ_MAX_CHANNELS
             ):
-                # Photon decoupling (globLoc link-XYZ): free per-channel photons
-                # and background, shared x/y/z. Supersedes the ratiometric scan.
-                locs = localize.fit_spline_multichannel(
+                # Photon decoupling (globLoc link-XYZ): free per-channel
+                # photons and background, shared x/y/z. Supersedes the
+                # ratiometric scan.
+                locs, info = localize.fit_spline_multichannel(
                     self.movies,
-                    self.camera_infos,
-                    self.identifications,
-                    self.box,
-                    self.calibration,
+                    camera_infos=self.camera_infos,
+                    identifications=self.identifications,
+                    box=self.box,
+                    calibration=self.calibration,
                     mle=self.mle,
                     use_gpu=self.use_gpu,
                     link_photons=False,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     camera_calibrations=self.camera_calibrations,
+                    info=self.info,
                 )
             elif self.calibration.get("photon_ratios") is not None:
                 # Ratiometric color assignment: the calibration carries
                 # candidate per-channel photon ratios (one per dye/color). Each
                 # localization is assigned the max-likelihood ratio as `color`.
-                locs = localize.fit_spline_multichannel_ratiometric(
+                locs, info = localize.fit_spline_multichannel_ratiometric(
                     self.movies,
-                    self.camera_infos,
-                    self.identifications,
-                    self.box,
-                    self.calibration,
+                    camera_infos=self.camera_infos,
+                    identifications=self.identifications,
+                    box=self.box,
+                    calibration=self.calibration,
                     mle=self.mle,
                     use_gpu=self.use_gpu,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     camera_calibrations=self.camera_calibrations,
+                    info=self.info,
                 )
             else:
-                locs = localize.fit_spline_multichannel(
+                locs, info = localize.fit_spline_multichannel(
                     self.movies,
-                    self.camera_infos,
-                    self.identifications,
-                    self.box,
-                    self.calibration,
+                    camera_infos=self.camera_infos,
+                    identifications=self.identifications,
+                    box=self.box,
+                    calibration=self.calibration,
                     mle=self.mle,
                     use_gpu=self.use_gpu,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     camera_calibrations=self.camera_calibrations,
+                    info=self.info,
                 )
         except Exception as e:
-            print(f"Multichannel spline fit failed: {e}")
-            self.aborted.emit()
+            self.failed.emit(str(e))
             return
-        self.progressMade.emit(self.N + 1, self.N)
         dt = time.time() - t0
         # fit_z / calibrate_z are always False for the multichannel spline
         # path (z comes from the fit; there is no astigmatism step)
-        self.finished.emit(locs, dt, False, False)
+        self.finished.emit(locs, info, dt, False, False)
 
 
 class MultichannelGaussianFitWorker(QtCore.QThread):
@@ -13182,11 +19162,17 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
     it plugs into the window's existing fit slots. It needs no PSF calibration,
     only a channel registration (see :mod:`picasso.registration`)."""
 
+    # as FitWorker: a fit phase started (label, maximum), and the items
+    # finished in it (done, maximum)
+    phaseStarted = QtCore.pyqtSignal(str, int)
     progressMade = QtCore.pyqtSignal(int, int)
+    # cross-channel linking: reference detections checked (done, maximum)
     linkMade = QtCore.pyqtSignal(int, int)
     linkFinished = QtCore.pyqtSignal(int, int)
-    finished = QtCore.pyqtSignal(pd.DataFrame, float, bool, bool)
+    # as FitWorker: localizations, metadata, elapsed time, z fit/calibration
+    finished = QtCore.pyqtSignal(pd.DataFrame, object, float, bool, bool)
     aborted = QtCore.pyqtSignal()
+    failed = QtCore.pyqtSignal(str)  # why the fit failed
 
     def __init__(
         self,
@@ -13205,6 +19191,7 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
         camera_calibration: dict | None = None,
         split_fov: bool = False,
         regions: list | None = None,
+        info: list[dict] | None = None,
     ) -> None:
         """Set up a joint fit of every channel.
 
@@ -13249,10 +19236,13 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
         regions : list, optional
             Split-FOV only: the channel ROIs in use, reference first. None uses
             the registration's own.
+        info : list of dicts, optional
+            Metadata of the reference channel's identifications.
         """
         super().__init__()
         self.movies = movies
         self.camera_infos = camera_infos
+        self.info = info
         # One loaded calibration applied to every channel, as for the spline
         # worker; the API takes a per-channel list.
         self.camera_calibration = camera_calibration
@@ -13278,25 +19268,37 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
         self.regions = regions
         self.N = len(identifications)
 
-    def on_progress(self, n_done: int) -> None:
+    def on_phase(self, label: str, maximum: int) -> None:
+        """Report the start of a fit phase to the window.
+
+        Parameters
+        ----------
+        label : str
+            Label of the phase, e.g. "Cutting spots".
+        maximum : int
+            Number of items of the phase; 0 means unknown.
+        """
+        self.phaseStarted.emit(label, maximum)
+
+    def on_progress(self, n_done: int, maximum: int) -> None:
         """Report fit progress to the window.
 
         Parameters
         ----------
-        n_done : int
-            Spots fitted so far, out of ``self.N``.
+        n_done, maximum : int
+            Items finished in the current phase, out of ``maximum``.
         """
-        self.progressMade.emit(n_done, self.N)
+        self.progressMade.emit(n_done, maximum)
 
-    def on_link_progress(self, n_done: int) -> None:
+    def on_link_progress(self, n_done: int, maximum: int) -> None:
         """Report cross-channel linking progress to the window.
 
         Parameters
         ----------
-        n_done : int
-            Reference detections checked so far, out of ``self.N``.
+        n_done, maximum : int
+            Reference detections checked so far, out of ``maximum``.
         """
-        self.linkMade.emit(n_done, self.N)
+        self.linkMade.emit(n_done, maximum)
 
     def _link_across_channels(self, n_channels: int) -> bool:
         """Restrict the reference detections to those found in every channel.
@@ -13330,7 +19332,7 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
             ids_per_channel,
             transforms,
             self.box,
-            progress_callback=self.on_link_progress,
+            progress=_SignalProgress(on_value=self.on_link_progress),
         )
         self.linkFinished.emit(n_kept, n_total)
         if n_kept == 0:
@@ -13373,7 +19375,7 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
                 self.channel_registration,
                 self.box,
                 regions=self.regions,
-                progress_callback=self.on_link_progress,
+                progress=_SignalProgress(on_value=self.on_link_progress),
             )
         )
         self.linkFinished.emit(n_kept, n_total)
@@ -13391,62 +19393,61 @@ class MultichannelGaussianFitWorker(QtCore.QThread):
         raised.
         """
         t0 = time.time()
+        progress = _SignalProgress(
+            on_value=self.on_progress, on_phase=self.on_phase
+        )
         try:
             n_channels = int(
                 self.channel_registration.get("n_channels", len(self.movies))
             )
             if not self._link_across_channels(n_channels):
-                where = "regions" if self.split_fov else "channels"
-                print(
-                    "Multichannel Gaussian fit: no detection is linked across "
-                    f"all {where} - check the channel registration."
-                )
-                self.aborted.emit()
+                self.failed.emit(_no_linked_spots_message(self.split_fov))
                 return
             if self.split_fov:
-                locs = localize.fit_gauss_split_fov(
+                result = localize.fit_gauss_split_fov(
                     self.movies[0],
-                    self.camera_infos[0],
-                    self.identifications,
-                    self.box,
-                    self.channel_registration,
+                    camera_info=self.camera_infos[0],
+                    identifications=self.identifications,
+                    box=self.box,
+                    channel_registration=self.channel_registration,
                     regions=self.regions,
                     mle=self.mle,
                     link_photons=self.link_photons,
                     use_gpu=self.use_gpu,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     abort_callback=self.isInterruptionRequested,
                     camera_calibration=self.camera_calibration,
+                    info=self.info,
                 )
             else:
-                locs = localize.fit_gauss_multichannel(
+                result = localize.fit_gauss_multichannel(
                     self.movies,
-                    self.camera_infos,
-                    self.identifications,
-                    self.box,
-                    self.channel_registration,
+                    camera_infos=self.camera_infos,
+                    identifications=self.identifications,
+                    box=self.box,
+                    channel_registration=self.channel_registration,
                     mle=self.mle,
                     link_photons=self.link_photons,
                     use_gpu=self.use_gpu,
                     tolerance=self.eps,
                     max_iterations=self.max_it,
-                    progress_callback=self.on_progress,
+                    progress=progress,
                     abort_callback=self.isInterruptionRequested,
                     camera_calibrations=self.camera_calibrations,
+                    info=self.info,
                 )
         except Exception as e:
-            print(f"Multichannel Gaussian fit failed: {e}")
+            self.failed.emit(str(e))
+            return
+        if result is None:
             self.aborted.emit()
             return
-        if locs is None:
-            self.aborted.emit()
-            return
-        self.progressMade.emit(self.N + 1, self.N)
+        locs, info = result
         dt = time.time() - t0
         # this fit has no astigmatism step: it is 2D and its width is fitted
-        self.finished.emit(locs, dt, False, False)
+        self.finished.emit(locs, info, dt, False, False)
 
 
 #: Workers that fit every channel at once. They share the window's fit slots,
@@ -13459,10 +19460,11 @@ _MULTICHANNEL_FIT_WORKERS = (
 
 class FitZWorker(QtCore.QThread):
     """Fit the z coordinates to fitted localizations based on the
-    calibration file using multiprocessing."""
+    calibration file in a pool of worker processes (on the CPU)."""
 
     progressMade = QtCore.pyqtSignal(int, int)
-    finished = QtCore.pyqtSignal(pd.DataFrame, float)
+    # localizations, their metadata, elapsed time
+    finished = QtCore.pyqtSignal(pd.DataFrame, object, float)
     aborted = QtCore.pyqtSignal()
 
     def __init__(
@@ -13485,20 +19487,22 @@ class FitZWorker(QtCore.QThread):
         self.fitting_method = fitting_method
         self.gpu = gpu
         self.lateral_transforms = lateral_transforms or []
-        # What the fit actually did with the lateral corrections, for the
-        # metadata and the status bar (see Window._record_applied_lateral).
-        self.applied_lateral_transforms = []
+        # the lateral corrections the fit skipped, for the status bar (see
+        # Window._report_skipped_lateral)
         self.skipped_lateral_transforms = []
 
-    def on_progress(self, n_done: int) -> None:
-        self.progressMade.emit(n_done, len(self.locs))
+    def on_progress(self, n_done: int, maximum: int) -> None:
+        """Report the z-fit progress to the window.
+
+        Parameters
+        ----------
+        n_done, maximum : int
+            Localizations fitted so far, out of ``maximum``.
+        """
+        self.progressMade.emit(n_done, maximum)
 
     def run(self) -> None:
         t0 = time.time()
-        # we ignore info since we will merge the metadata from 2D
-        # localization as well when saving localizations - except for what
-        # zfit reports about the lateral corrections, which is kept below
-        # because nothing else records it.
         # The separately loaded corrections go through zfit as well, so that
         # they are applied after the ones the 3D calibration carries and a
         # correction present in both is applied once, exactly as when it is
@@ -13516,20 +19520,17 @@ class FitZWorker(QtCore.QThread):
                 pixelsize=self.pixelsize,
                 fitting_method=self.fitting_method,
                 lateral_transforms=self.lateral_transforms,
-                multiprocess=not self.gpu,
+                parallel=not self.gpu,
                 gpu=self.gpu,
-                progress_callback=self.on_progress,
+                progress=_SignalProgress(on_value=self.on_progress),
                 abort_callback=self.isInterruptionRequested,
             )
         if info is not None:
-            self.applied_lateral_transforms = (
-                info[-1].get("Lateral corrections applied") or []
-            )
             self.skipped_lateral_transforms = (
                 info[-1].get("Lateral corrections skipped") or []
             )
         dt = time.time() - t0
-        self.finished.emit(locs, dt)
+        self.finished.emit(locs, info, dt)
 
 
 class ChannelRegistrationWorker(QtCore.QThread):
@@ -13546,7 +19547,7 @@ class ChannelRegistrationWorker(QtCore.QThread):
         source: str,
         movies: list,
         box: int,
-        minimum_ng: float,
+        identification_method: localize.IdentificationMethod | tuple,
         path: str,
         model: str = "affine",
         channel_paths: list | None = None,
@@ -13568,8 +19569,9 @@ class ChannelRegistrationWorker(QtCore.QThread):
             them: the bead builder takes them as the bead images.
         box : int
             Box side length (camera pixels) used to detect and fit.
-        minimum_ng : float
-            Minimum net gradient for a detection.
+        identification_method : NetGradient, WaveletParameters or tuple
+            How the spots are detected, shared or one per channel, see
+            ``localize.IdentificationParameters``.
         path : str
             Where to save the resulting registration (YAML).
         model : str, optional
@@ -13598,7 +19600,7 @@ class ChannelRegistrationWorker(QtCore.QThread):
         self.source = source
         self.movies = movies
         self.box = box
-        self.minimum_ng = minimum_ng
+        self.identification_method = identification_method
         self.path = path
         self.model = model
         self.channel_paths = channel_paths
@@ -13620,7 +19622,7 @@ class ChannelRegistrationWorker(QtCore.QThread):
                 registration.calibrate_channel_registration_from_beads(
                     self.movies,
                     box=self.box,
-                    minimum_ng=self.minimum_ng,
+                    identification_method=self.identification_method,
                     model=self.model,
                     regions=self.regions,
                     multi_fov=self.multi_fov,
@@ -13634,7 +19636,7 @@ class ChannelRegistrationWorker(QtCore.QThread):
                 registration.calibrate_channel_registration_from_signal(
                     self.movies,
                     box=self.box,
-                    minimum_ng=self.minimum_ng,
+                    identification_method=self.identification_method,
                     model=self.model,
                     frame_bounds=self.frame_bounds,
                     max_frames=self.max_frames,
@@ -13642,8 +19644,8 @@ class ChannelRegistrationWorker(QtCore.QThread):
                     regions=self.regions,
                     channel_paths=self.channel_paths,
                     path=self.path,
-                    progress_callback=lambda n: self.statusChanged.emit(
-                        f"Registered {n} channel(s)..."
+                    progress=_status_progress(
+                        self.statusChanged.emit, "Channel registration: "
                     ),
                 )
         except Exception as e:
@@ -13667,7 +19669,7 @@ class SplineCalibrationWorker(QtCore.QThread):
         info: list[dict],
         camera_info: dict,
         box: int,
-        minimum_ng: float,
+        identification_method: localize.IdentificationMethod | tuple,
         step: float,
         frames_per_step: int,
         frame_order: str,
@@ -13684,14 +19686,20 @@ class SplineCalibrationWorker(QtCore.QThread):
         infos=None,
         camera_infos=None,
         z_binning: int = 1,
+        bead_positions: pd.DataFrame | None = None,
     ) -> None:
         super().__init__()
         self.bead_diagnostics: list[dict] = []
+        # the identified spots to cut the beads' boxes at, or None to detect
+        # the beads (see ``spline.calibrate_spline``)
+        self.bead_positions = bead_positions
         self.movie = movie
         self.info = info
         self.camera_info = camera_info
         self.box = box
-        self.minimum_ng = minimum_ng
+        # the beads are detected like the spots of the movie (wavelet
+        # segmentation or net gradient), see ``Window.parameters``
+        self.identification_method = identification_method
         self.step = step
         self.frames_per_step = frames_per_step
         self.frame_order = frame_order
@@ -13715,6 +19723,8 @@ class SplineCalibrationWorker(QtCore.QThread):
         self.path = path
 
     def run(self) -> None:
+        # "Calibrating spline" in 3 steps, in the status bar
+        progress = _status_progress(self.statusChanged.emit)
         try:
             if self.movies:
                 calibration, diagnostics = (
@@ -13723,7 +19733,7 @@ class SplineCalibrationWorker(QtCore.QThread):
                         infos=self.infos,
                         camera_infos=self.camera_infos,
                         box=self.box,
-                        minimum_ng=self.minimum_ng,
+                        identification_method=self.identification_method,
                         d=self.step,
                         frames_per_step=self.frames_per_step,
                         frame_bounds=self.frame_bounds,
@@ -13736,6 +19746,8 @@ class SplineCalibrationWorker(QtCore.QThread):
                         reference=0,
                         path=self.path,
                         return_diagnostics=True,
+                        progress=progress,
+                        bead_positions=self.bead_positions,
                     )
                 )
             elif self.regions:
@@ -13744,7 +19756,7 @@ class SplineCalibrationWorker(QtCore.QThread):
                     info=self.info,
                     camera_info=self.camera_info,
                     box=self.box,
-                    minimum_ng=self.minimum_ng,
+                    identification_method=self.identification_method,
                     d=self.step,
                     regions=self.regions,
                     frames_per_step=self.frames_per_step,
@@ -13757,6 +19769,8 @@ class SplineCalibrationWorker(QtCore.QThread):
                     model=self.registration_model,
                     path=self.path,
                     return_diagnostics=True,
+                    progress=progress,
+                    bead_positions=self.bead_positions,
                 )
             else:
                 calibration, diagnostics = spline.calibrate_spline(
@@ -13764,7 +19778,7 @@ class SplineCalibrationWorker(QtCore.QThread):
                     info=self.info,
                     camera_info=self.camera_info,
                     box=self.box,
-                    minimum_ng=self.minimum_ng,
+                    identification_method=self.identification_method,
                     d=self.step,
                     frames_per_step=self.frames_per_step,
                     frame_bounds=self.frame_bounds,
@@ -13776,6 +19790,8 @@ class SplineCalibrationWorker(QtCore.QThread):
                     roi=self.roi,
                     path=self.path,
                     return_diagnostics=True,
+                    progress=progress,
+                    bead_positions=self.bead_positions,
                 )
         except Exception as e:  # surface any failure to the GUI
             self.failed.emit(str(e))
@@ -13821,7 +19837,7 @@ class AffineCalibrationWorker(QtCore.QThread):
         target_path: str,
         calibration_path: str,
         box: int,
-        minimum_ng: float,
+        identification_method: localize.IdentificationMethod,
         prompt_for_path,
         pixelsize_prompt,
         transform_type: str = "astigmatism",
@@ -13834,7 +19850,7 @@ class AffineCalibrationWorker(QtCore.QThread):
         self.transform_type = transform_type
         self.model = model
         self.box = box
-        self.minimum_ng = minimum_ng
+        self.identification_method = identification_method
         # Window._prompt_for_path: path -> metadata prompt callback
         self._prompt_for_path = prompt_for_path
         self._pixelsize_prompt = pixelsize_prompt
@@ -13861,12 +19877,15 @@ class AffineCalibrationWorker(QtCore.QThread):
         # io.load_movie returns None when the user cancels the info prompt
         return io.load_movie(path, prompt_info=prompt)
 
-    def run(self) -> None:
+    def _load_movies(self) -> tuple | None:
+        """The reference movie, its metadata and the target movie; None,
+        after emitting ``canceled`` or ``failed``, if a prompt was
+        canceled or a movie could not be loaded."""
         try:
             loaded_ref = self._load(self.ref_path, "reference")
             if loaded_ref is None:
                 self.canceled.emit()
-                return
+                return None
             movie_ref, info_ref = loaded_ref
             label = (
                 "cylindrical lens"
@@ -13876,18 +19895,18 @@ class AffineCalibrationWorker(QtCore.QThread):
             loaded_target = self._load(self.target_path, label)
             if loaded_target is None:
                 self.canceled.emit()
-                return
+                return None
             movie_target, _ = loaded_target
-            # An existing calibration of any kind is appended to; a path
-            # that does not exist yet starts a standalone affine
-            # calibration (the 2D case, where there is nothing to append to).
-            if os.path.exists(self.calibration_path):
-                calibration = io.load_any_calibration(self.calibration_path)
-            else:
-                calibration = {}
         except Exception as e:  # noqa: BLE001 - reported to the GUI
             self.failed.emit(f"Could not load inputs:\n{e}")
+            return None
+        return movie_ref, info_ref, movie_target
+
+    def run(self) -> None:
+        movies = self._load_movies()
+        if movies is None:
             return
+        movie_ref, info_ref, movie_target = movies
 
         pixelsize = lib.get_from_metadata(info_ref, "Pixelsize", default=None)
         if pixelsize is None:
@@ -13896,14 +19915,30 @@ class AffineCalibrationWorker(QtCore.QThread):
                 self.canceled.emit()
                 return
 
+        # An existing calibration of any kind is appended to; a path
+        # that does not exist yet starts a standalone affine
+        # calibration (the 2D case, where there is nothing to append to).
+        # One from before Picasso 1.0 (camera pixels) is converted to nm
+        # with the pixel size of the bead images.
+        try:
+            if os.path.exists(self.calibration_path):
+                calibration = io.load_any_calibration(
+                    self.calibration_path, pixelsize=pixelsize
+                )
+            else:
+                calibration = {}
+        except Exception as e:  # noqa: BLE001 - reported to the GUI
+            self.failed.emit(f"Could not load inputs:\n{e}")
+            return
+
         self.statusChanged.emit("Fitting affine transform ...")
         try:
             calibration, qc = localize.fit_lateral_transform(
                 movie_ref,
                 movie_target,
-                calibration,
+                calibration=calibration,
                 box=self.box,
-                minimum_ng=self.minimum_ng,
+                identification_method=self.identification_method,
                 pixelsize=pixelsize,
                 transform_type=self.transform_type,
                 ref_path=self.ref_path,
@@ -13930,13 +19965,24 @@ class QualityWorker(QtCore.QThread):
         locs: pd.DataFrame,
         info: list[dict],
         path: str,
-        pixelsize: QtWidgets.QDoubleSpinBox,
+        pixelsize: float,
     ) -> None:
         super().__init__()
         self.locs = locs
-        self.info = info
+        # The movie's metadata has no pixel size until the localizations
+        # are saved (see ``Window.save_locs``), but undrifting needs it,
+        # so take it from the Parameters dialog.
+        self.info = info + [{"Pixelsize": pixelsize}]
         self.path = path
         self.pixelsize = pixelsize
+
+    def _progress(self, step: str) -> _SignalProgress:
+        """A tracker showing the phases of one check in the status bar,
+        e.g. "Checking Quality (2/4) NeNA: Calculating NeNA 10 / 20 ..."."""
+        return _status_progress(
+            lambda message: self.progressMade.emit(message, 0, ""),
+            f"Checking Quality {step}: ",
+        )
 
     def run(self) -> None:
         # Sanity of locs
@@ -13950,34 +19996,20 @@ class QualityWorker(QtCore.QThread):
         # NeNA
         self.progressMade.emit("Checking Quality (2/4) NeNA ..", 0, "")
 
-        def nena_callback(x):
-            self.progressMade.emit(
-                f"Checking Quality (2/4) NeNA: {x} %",
-                0,
-                "",
-            )
-
-        nena_px = localize.check_nena(sane_locs, self.info, nena_callback)
-        nena_nm = float(self.pixelsize.value() * nena_px)
-        self.progressMade.emit("", 1, f"{nena_px:.2f} px / {nena_nm:.2f} nm")
+        nena_nm = localize.check_nena(
+            sane_locs, self.info, progress=self._progress("(2/4) NeNA")
+        )
+        self.progressMade.emit("", 1, f"{nena_nm:.2f} nm")
 
         # Drift
         self.progressMade.emit("Checking Quality (3/4) Drift ..", 0, "")
-
-        def drift_callback(x):
-            self.progressMade.emit(
-                f"Checking Quality (3/4) Drift {x} %",
-                0,
-                "",
-            )
-
         drift_x, drift_y = localize.check_drift(
-            sane_locs, self.info, callback=drift_callback
+            sane_locs, self.info, progress=self._progress("(3/4) Drift")
         )
         self.progressMade.emit(
             "",
             2,
-            f"X: {drift_x:.3f} px / Y: {drift_y:.3f} px",
+            f"X: {drift_x:.2f} nm / Y: {drift_y:.2f} nm",
         )
 
         # Kinetics
@@ -13990,7 +20022,7 @@ class QualityWorker(QtCore.QThread):
             None,
             drift=(drift_x, drift_y),
             len_mean=len_mean,
-            nena=nena_px,
+            nena=nena_nm,
         )
         self.finished.emit("Quality parameters complete.")
 

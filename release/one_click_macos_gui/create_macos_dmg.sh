@@ -2,8 +2,8 @@
 # =============================================================================
 # create_macos_dmg.sh
 # Builds a macOS DMG installer for Picasso
-# Requirements: PyInstaller, create-dmg (brew install create-dmg)
-# Usage: bash create_macos_dmg.sh
+# Requirements: conda, create-dmg >= 1.3.0 (brew install create-dmg)
+# Usage: bash create_macos_dmg.sh, from this folder
 # =============================================================================
 
 set -e  # Exit immediately on any error
@@ -12,9 +12,12 @@ set -e  # Exit immediately on any error
 eval "$(conda shell.bash hook)"
 
 APP_NAME="Picasso"
-VERSION=$(python3 -c "from picasso.version import __version__; print(__version__)")
+# read without importing picasso, as the build environment does not exist yet
+VERSION=$(python3 -c "exec(open('../../picasso/version.py').read()); print(__version__)")
 MAIN_BUNDLE_NAME="Picasso.app"
 DMG_NAME="Picasso-v$VERSION-macOS-Apple-Silicon"
+# the DMG with readme.txt, for the GitHub release
+ZIP_NAME="Picasso-Apple-Silicon-$VERSION"
 PYINSTALLER_FILE="../pyinstaller/picasso_pyinstaller.py"
 DIST_DIR="../pyinstaller/dist"
 BUILD_DIR="../pyinstaller/build"
@@ -37,8 +40,11 @@ declare -a TOOLS=(
 # Step 0: Create a conda environment and prepare the package
 # -----------------------------------------------------------------------------
 echo ">>> Setting up conda environment and preparing package..."
-# Create conda environment (if not already created)
+# Create the conda environment. A previous run that failed part-way
+# (set -e) leaves the environment behind, and conda refuses to create
+# an existing one, so remove any leftover first.
 echo "Creating conda environment 'installer'..."
+conda env remove -n installer -y > /dev/null 2>&1 || true
 conda create -n installer python=3.14.4 -y
 conda activate installer
 pip install build
@@ -70,7 +76,7 @@ pyinstaller "$PYINSTALLER_FILE" \
     --copy-metadata imageio \
     --collect-submodules matplotlib.backends \
     --name picasso \
-    --icon ../logos/localize.icns \
+    --icon ../logos/picasso.icns \
     --osx-bundle-identifier org.jungmannlab.picasso \
     --distpath "$DIST_DIR" \
     --workpath "$BUILD_DIR" \
@@ -136,7 +142,19 @@ if [ -d "$H5PY_DYLIBS" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 1c: Re-sign the main bundle (ad-hoc). PyInstaller signs the bundle
+# Step 1c: Third-party license notices. The app redistributes Python,
+# PyQt6/Qt and every other bundled library, whose licenses require shipping
+# their notices with it. Collected while the build environment is still
+# active so the list matches the frozen packages, and written before the
+# re-signing below, which seals the bundle's resources. A copy also goes
+# next to the apps in the DMG (Step 3).
+# ---------------------------------------------------------------------------
+LICENSES_FILE="$MAIN_RESOURCES/THIRD-PARTY-LICENSES.txt"
+echo ">>> Collecting third-party licenses..."
+python ../collect_third_party_licenses.py "$LICENSES_FILE"
+
+# ---------------------------------------------------------------------------
+# Step 1d: Re-sign the main bundle (ad-hoc). PyInstaller signs the bundle
 # when it builds, but the HDF5 dylib swap above invalidates that signature.
 # An invalid signature on Apple Silicon triggers PAC/codesigning faults at
 # load time, including crashes inside CoreFoundation. --deep --force resigns
@@ -144,6 +162,17 @@ fi
 # ---------------------------------------------------------------------------
 echo ">>> Re-signing $MAIN_APP_PATH (ad-hoc)..."
 codesign --force --deep --sign - "$MAIN_APP_PATH"
+
+# ---------------------------------------------------------------------------
+# Step 1e: Test the app before packaging it (../smoke_test.py): a short
+# analysis on the command line and every GUI opened offscreen. A failure
+# stops the build (set -e), so a broken app never goes into a DMG. Set
+# PICASSO_SKIP_SMOKE_TEST=1 to skip the test.
+# ---------------------------------------------------------------------------
+if [ -z "$PICASSO_SKIP_SMOKE_TEST" ]; then
+    echo ">>> Testing $MAIN_APP_PATH..."
+    python ../smoke_test.py --frozen "$MAIN_EXECUTABLE"
+fi
 
 # -----------------------------------------------------------------------------
 # Step 2: Create separate .app bundles for each tool
@@ -181,7 +210,16 @@ if [ -d "\$INTERNAL_DIR" ]; then
     export DYLD_LIBRARY_PATH="\$INTERNAL_DIR:\$DYLD_LIBRARY_PATH"
 fi
 
-exec "\$MAIN_EXEC" $argument "\$@"
+# Launch natively. LaunchServices starts a script-only bundle under
+# Rosetta unless its Info.plist says otherwise (see LSArchitecturePriority
+# below), and a translated shell passes an x86_64 spawn preference on to
+# every descendant: the arm64-only Picasso binary still runs natively,
+# but the "uname -p" that Python's platform.processor() spawns then
+# answers "i386", rubicon-objc (used by wgpu) believes it is on Intel and
+# looks up objc_msgSendSuper_stret, which does not exist on arm64 - and
+# GPU rendering silently falls back to the CPU. "arch -arm64" resets the
+# preference even if a user ticked "Open using Rosetta".
+exec arch -arm64 "\$MAIN_EXEC" $argument "\$@"
 EOF
     chmod +x "$launcher_script"
     
@@ -223,6 +261,14 @@ EOF
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <!-- a bundle whose executable is a shell script has no Mach-O
+         architecture, and LaunchServices then runs it under Rosetta;
+         declare arm64 so the launcher (and everything it spawns) is
+         native - see the note in the launcher script -->
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
 </dict>
 </plist>
 EOF
@@ -238,15 +284,22 @@ echo ">>> Staging DMG contents..."
 rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR"
 
-# Copy the main .app bundle
-cp -r "$MAIN_APP_PATH" "$STAGING_DIR/$MAIN_BUNDLE_NAME"
+# Copy the main .app bundle. ditto keeps the bundle's symlinks (PyInstaller
+# links Contents/Resources to Contents/Frameworks, and each Qt .framework
+# links its Versions/Current), its extended attributes and its signature;
+# macOS's "cp -r" is "cp -RL", which copies every linked file again and
+# made the app twice as large (1.6 GB instead of ~0.8 GB).
+ditto "$MAIN_APP_PATH" "$STAGING_DIR/$MAIN_BUNDLE_NAME"
 
 # Copy all tool-specific .app bundles
 for tool_def in "${TOOLS[@]}"; do
     IFS=':' read -r display_name argument icon_name <<< "$tool_def"
     app_name="Picasso ${display_name}.app"
-    cp -r "$DIST_DIR/$app_name" "$STAGING_DIR/$app_name"
+    ditto "$DIST_DIR/$app_name" "$STAGING_DIR/$app_name"
 done
+
+# Third-party licenses, visible without opening the bundle
+cp "$LICENSES_FILE" "$STAGING_DIR/THIRD-PARTY-LICENSES.txt"
 
 # Note: Applications symlink is created automatically by create-dmg via --app-drop-link
 
@@ -255,23 +308,38 @@ done
 # -----------------------------------------------------------------------------
 echo ">>> Building DMG with create-dmg..."
 
-# Remove any previous DMG
-rm -f "${DMG_NAME}.dmg"
+# Remove any previous DMG, and the read-write scratch image a failed
+# create-dmg run leaves behind
+rm -f "${DMG_NAME}.dmg" rw.*."${DMG_NAME}.dmg"
 
 # Build the DMG
 # Note: With multiple apps, we'll let create-dmg handle the layout automatically
-# or you can manually position each icon if you prefer more control
+# or you can manually position each icon if you prefer more control.
+# create-dmg lays the window out through a Finder AppleScript after
+# mounting the image; with an image of this size (~0.8 GB) Finder has not
+# registered the volume within the tool's default 2 s wait and the script
+# died with "Can't get disk (-1728)" on macOS 26, hence the longer wait
+# (create-dmg >= 1.3.0) and the hdiutil retries.
 create-dmg \
     --volname "$APP_NAME $VERSION" \
-    --volicon "../logos/localize.icns" \
+    --volicon "../logos/picasso.icns" \
     --window-pos 200 120 \
     --window-size 800 500 \
     --icon-size 80 \
     --text-size 12 \
     --app-drop-link 650 250 \
     --no-internet-enable \
+    --applescript-sleep-duration 15 \
+    --hdiutil-retries 5 \
     "${DMG_NAME}.dmg" \
     "$STAGING_DIR"
+
+# -----------------------------------------------------------------------------
+# Step 4b: Zip the DMG with readme.txt, for the GitHub release
+# -----------------------------------------------------------------------------
+echo ">>> Zipping ${DMG_NAME}.dmg with readme.txt..."
+rm -f "${ZIP_NAME}.zip"
+zip "${ZIP_NAME}.zip" "${DMG_NAME}.dmg" readme.txt
 
 # -----------------------------------------------------------------------------
 # Step 5: Cleanup staging directory
@@ -283,6 +351,7 @@ echo ""
 echo "============================================="
 echo " Build complete!"
 echo " Output: ${DMG_NAME}.dmg"
+echo "         ${ZIP_NAME}.zip (with readme.txt, for the GitHub release)"
 echo ""
 echo " The DMG contains:"
 echo "   - Picasso.app (main bundle)"
