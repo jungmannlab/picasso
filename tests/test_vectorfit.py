@@ -1242,9 +1242,11 @@ class TestGui:
         finally:
             dialog.deleteLater()
 
-    def test_selecting_it_shows_its_settings(self, qt_offscreen):
+    def test_selecting_it_shows_its_settings(self, qt_offscreen, gpu_support):
         from picasso.gui import localize as localize_gui
 
+        # "Use GPU" is ticked by default where VectorFit can use the GPU
+        gpu_support("No CUDA-capable GPU was found.")
         dialog = self._dialog()
         try:
             dialog.show()
